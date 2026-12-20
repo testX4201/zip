@@ -89,6 +89,8 @@ enum Compose {
   @Published var prefs = false
   var verifyConnection = CommandLine.arguments.contains("--check-fireworks")
   @Published var pinned = false
+  @Published var expanded = false
+  var presentPanel: ((Bool) -> Void)?
   @Published var input = ""
   @Published var mode = Mode.ask
   @Published var photo: Snapshot?
@@ -144,7 +146,7 @@ enum Compose {
     picker.onSelect = { [weak self] filter in
       guard let self, self.choosing else { return }
       self.choosing = false
-      self.window?.makeKeyAndOrderFront(nil)
+      self.presentPanel?(true)
       if let filter {
         self.capture(filter)
       } else {
@@ -239,22 +241,6 @@ enum Compose {
     info = ""
     if !input.isEmpty { liveEdit() }
   }
-  func visibility() {
-    guard let w = window else { return }
-    if working || listening || live.active {
-      stop()
-      w.makeKeyAndOrderFront(nil)
-      return
-    }
-    if w.isKeyWindow && w.isVisible && !w.isMiniaturized {
-      w.orderOut(nil)
-    } else {
-      NSApp.activate(ignoringOtherApps: true)
-      w.deminiaturize(nil)
-      w.makeKeyAndOrderFront(nil)
-      focusTick += 1
-    }
-  }
   func connect(_ secret: String, _ selected: Model, _ test: String) {
     if isConnected { clear() } else { stop() }
     key = secret
@@ -284,7 +270,7 @@ enum Compose {
     }
   }
   func stop() {
-    if engineTurn != nil { window?.level = pinned ? .floating : .normal }
+    if engineTurn != nil { window?.level = .floating }
     engineTurn = nil
     stopEngine()
     live.clear(off: true)
@@ -354,6 +340,7 @@ enum Compose {
     if open.runModal() == .OK, let u = open.url {
       do { setPhoto(try Snapshot.load(u)) } catch { failure = SightError.file.localizedDescription }
     }
+    presentPanel?(true)
   }
   func chooseWindow() {
     stop()

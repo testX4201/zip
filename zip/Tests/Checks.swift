@@ -78,11 +78,26 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
   override func stopLoading() {}
 }
 @main struct Checks {
-  @MainActor static func main() async throws {
+  @MainActor static func main() {
     let _ = NSApplication.shared
     NSApp.setActivationPolicy(.accessory)
     NSApp.appearance = NSAppearance(named: .darkAqua)
-    NSApp.finishLaunching()
+    Task { @MainActor in
+      do {
+        try await checks()
+        exit(0)
+      } catch {
+        print("Check failed", error.localizedDescription)
+        exit(1)
+      }
+    }
+    NSApp.run()
+  }
+  @MainActor static func checks() async throws {
+    if CommandLine.arguments.contains("--menu-only") {
+      try await checkMenu(Session())
+      return
+    }
     let sample = fixture()
     let boxes = try Snapshot.read(sample)
     let date = Compose.offline("14 Jan", boxes: boxes)
@@ -252,6 +267,7 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
     precondition(!s.working && s.turns.isEmpty && s.info == "Cancelled.")
     print("PASS  Native refusal cancels launch before the OpenSky driver")
     s.clear()
+    try await checkMenu(s)
     if CommandLine.arguments.contains("--render") {
       try await render(s, "home")
       s.sample()

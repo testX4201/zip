@@ -1,0 +1,420 @@
+import AppKit
+import Combine
+import SwiftUI
+
+// Keep a single session and one keyboard-capable surface. The status item,
+// shortcut, approval view and expanded workspace all use that same surface.
+@MainActor final class ZipPanel: NSPanel {
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { false }
+  var escape: (() -> Void)?
+  override func cancelOperation(_ sender: Any?) { escape?() }
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if event.keyCode == 53 && event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
+    {
+      escape?()
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
+  }
+}
+
+@MainActor final class ZipController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+  let session: Session
+  let panel = ZipPanel(
+    contentRect: CGRect(x: 0, y: 0, width: 390, height: 102),
+    styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: false)
+  private(set) var item: NSStatusItem?
+  private var observers = Set<AnyCancellable>()
+  private var layoutSize = CGSize(width: 390, height: 102)
+  private var anchor: CGRect?
+  private var menuOpen = false
+  private var pendingDismiss: Task<Void, Never>?
+  private var anchoring: Task<Void, Never>?
+  private var focusGuard: Task<Void, Never>?
+  private var lastReturnedApp: (pid: pid_t, at: Double)?
+  private var showingFirstTime = true
+  private var focusedApp: NSRunningApplication?
+  init(session: Session) {
+    self.session = session
+    super.init()
+  }
+  func applicationDidFinishLaunching(_ note: Notification) {
+    install()
+    if session.verifyConnection { session.prefs = true }
+    // The status item lives in a temporary window until macOS has placed it.
+    // Wait briefly for valid screen coordinates on a cold launch.
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      for _ in 0..<12 {
+        if self.buttonRect() != nil { break }
+        try? await Task.sleep(for: .milliseconds(25))
+      }
+      if self.showingFirstTime { self.show() }
+    }
+  }
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    show()
+    return false
+  }
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+  func applicationWillTerminate(_ notification: Notification) { uninstall() }
+  func install() {
+    guard item == nil else { return }
+    let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    item = status
+    if let button = status.button {
+      button.target = self
+      button.action = #selector(pressed(_:))
+      button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+      button.setAccessibilityLabel("Zip")
+      button.imagePosition = .imageOnly
+    }
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    panel.hidesOnDeactivate = false
+    panel.isReleasedWhenClosed = false
+    panel.animationBehavior = .none
+    panel.isFloatingPanel = true
+    panel.becomesKeyOnlyIfNeeded = false
+    panel.level = .floating
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    panel.appearance = NSAppearance(named: .darkAqua)
+    panel.title = "Zip"
+    panel.delegate = self
+    panel.escape = { [weak self] in self?.escape() }
+    session.window = panel
+    session.presentPanel = { [weak self] activate in
+      self?.show(activate: activate, keepAnchor: true)
+    }
+    let host = NSHostingView(
+      rootView: ZipSurface(session) { [weak self] size in
+        self?.resize(size)
+      })
+    host.sizingOptions = []
+    panel.contentView = host
+    installCommands()
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(shortcut), name: .zipShortcut, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(screensChanged),
+      name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    Publishers.CombineLatest4(
+      session.$listening, session.$working, session.$approval, session.live.$waiting
+    )
+    .receive(on: RunLoop.main).sink { [weak self] _ in self?.updateIcon() }.store(in: &observers)
+    updateIcon()
+  }
+  func uninstall() {
+    anchoring?.cancel()
+    pendingDismiss?.cancel()
+    focusGuard?.cancel()
+    lastReturnedApp = nil
+    NotificationCenter.default.removeObserver(self)
+    observers.removeAll()
+    session.stop()
+    session.presentPanel = nil
+    session.window = nil
+    panel.delegate = nil
+    panel.orderOut(nil)
+    panel.contentView = nil
+    if let item { NSStatusBar.system.removeStatusItem(item) }
+    item = nil
+  }
+  private lazy var wing: NSImage = {
+    let renderer = ImageRenderer(content: Wing().fill(.black).frame(width: 18, height: 15))
+    renderer.scale = 3
+    let image =
+      renderer.nsImage ?? NSImage(
+        systemSymbolName: "paperplane.fill", accessibilityDescription: "Zip")!
+    image.size = NSSize(width: 18, height: 15)
+    image.isTemplate = true
+    return image
+  }()
+  private func updateIcon() {
+    guard let button = item?.button else { return }
+    let symbol = session.approval != nil ? "hand.raised.fill" : session.listening ? "waveform" : nil
+    button.image =
+      symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: "Zip") } ?? wing
+    let state =
+      session.approval != nil
+      ? "Review action"
+      : session.listening
+        ? "Listening" : session.working || session.live.waiting ? "Working" : "Ask Zip"
+    button.toolTip = state + (session.hotkey.enabled ? "  ⌥⇧Space" : "")
+  }
+  static func placement(size: CGSize, below rect: CGRect, in area: CGRect) -> CGRect {
+    let margin: CGFloat = 9
+    let left = min(
+      max(rect.midX - size.width / 2, area.minX + margin),
+      max(area.minX + margin, area.maxX - size.width - margin))
+    let top = min(area.maxY, rect.minY) - 7
+    return CGRect(
+      x: round(left), y: round(max(area.minY + margin, top - size.height)), width: size.width,
+      height: size.height)
+  }
+  private func buttonRect() -> CGRect? {
+    guard let button = item?.button, let window = button.window else { return nil }
+    let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+    guard rect.width > 0 && rect.height > 0,
+      NSScreen.screens.contains(where: { display in
+        rect.midX >= display.frame.minX && rect.midX < display.frame.maxX
+          && rect.maxY >= display.visibleFrame.maxY - 2 && rect.maxY <= display.frame.maxY + 4
+      })
+    else { return nil }
+    return rect
+  }
+  private func layout() {
+    let rect = anchor ?? buttonRect()
+    let screen =
+      rect.flatMap { r in
+        NSScreen.screens.first { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }
+      } ?? NSScreen.main
+    guard let screen else { return }
+    let area = screen.visibleFrame
+    let fallback = CGRect(x: area.maxX - 96, y: area.maxY, width: 22, height: 22)
+    let target = Self.placement(size: layoutSize, below: rect ?? fallback, in: area)
+    if panel.frame != target {
+      let restoreKey = panel.isKeyWindow
+      panel.setFrame(target, display: true)
+      panel.invalidateShadow()
+      if restoreKey && panel.isVisible {
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+      }
+    }
+  }
+  private func resize(_ size: CGSize) {
+    let next = CGSize(width: ceil(size.width), height: ceil(size.height))
+    guard next.width > 80, next.height > 35, next != layoutSize else { return }
+    layoutSize = next
+    DispatchQueue.main.async { [weak self] in self?.layout() }
+  }
+  @objc private func screensChanged(_ n: Notification) {
+    anchor = nil
+    if panel.isVisible { layout() }
+  }
+  func show(activate: Bool = true, keepAnchor: Bool = false) {
+    pendingDismiss?.cancel()
+    focusGuard?.cancel()
+    if !keepAnchor { anchor = buttonRect() }
+    anchoring?.cancel()
+    if anchor == nil {
+      anchoring = Task { @MainActor [weak self] in
+        for _ in 0..<16 {
+          do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+          guard let self, self.panel.isVisible else { return }
+          if let rect = self.buttonRect() {
+            self.anchor = rect
+            self.layout()
+            return
+          }
+        }
+      }
+    }
+    if showingFirstTime {
+      showingFirstTime = false
+      panel.contentView?.layoutSubtreeIfNeeded()
+    }
+    layout()
+    panel.level = .floating
+    if activate {
+      let returned = lastReturnedApp
+      lastReturnedApp = nil
+      if let app = NSWorkspace.shared.frontmostApplication,
+        app.processIdentifier != ProcessInfo.processInfo.processIdentifier
+      {
+        focusedApp = app
+      }
+      NSApp.activate(ignoringOtherApps: true)
+      panel.makeKeyAndOrderFront(nil)
+      session.focusTick += 1
+      if let returned, ProcessInfo.processInfo.systemUptime - returned.at < 0.45 {
+        focusGuard = Task { @MainActor [weak self] in
+          try? await Task.sleep(for: .milliseconds(95))
+          guard let self, !Task.isCancelled, self.panel.isVisible, !self.panel.isKeyWindow,
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == returned.pid
+          else { return }
+          self.pendingDismiss?.cancel()
+          NSApp.activate(ignoringOtherApps: true)
+          self.panel.makeKeyAndOrderFront(nil)
+          self.session.focusTick += 1
+        }
+      }
+    } else {
+      panel.orderFrontRegardless()
+    }
+  }
+  func dismiss(returnFocus: Bool = false) {
+    pendingDismiss?.cancel()
+    focusGuard?.cancel()
+    if session.approval != nil || session.listening || session.working || session.live.waiting
+      || session.live.committed || session.pendingSubmission != nil
+    {
+      session.stop()
+    }
+    session.prefs = false
+    panel.orderOut(nil)
+    if !session.pinned { session.expanded = false }
+    if returnFocus, NSApp.isActive, let prior = focusedApp, !prior.isTerminated {
+      lastReturnedApp = (prior.processIdentifier, ProcessInfo.processInfo.systemUptime)
+      _ = prior.activate(options: [])
+    }
+    focusedApp = nil
+  }
+  func windowDidResignKey(_ notification: Notification) {
+    pendingDismiss?.cancel()
+    pendingDismiss = Task { @MainActor [weak self] in
+      do { try await Task.sleep(for: .milliseconds(135)) } catch { return }
+      guard let self, self.panel.isVisible, !self.panel.isKeyWindow, !self.session.pinned,
+        !self.menuOpen, !self.session.choosing, !self.session.prefs, self.session.approval == nil,
+        !self.session.working, NSApp.modalWindow == nil
+      else { return }
+      self.dismiss()
+    }
+  }
+  func escape() {
+    if session.approval != nil {
+      session.approve(false)
+      return
+    }
+    if session.prefs {
+      session.prefs = false
+      session.focusTick += 1
+      return
+    }
+    if session.working || session.listening || session.live.waiting || session.live.committed
+      || session.choosing
+    {
+      session.stop()
+      return
+    }
+    if session.expanded {
+      session.expanded = false
+      return
+    }
+    dismiss(returnFocus: true)
+  }
+  @objc func shortcut() {
+    if session.working || session.listening || session.live.waiting || session.live.committed
+      || session.choosing
+    {
+      session.stop()
+      show()
+      return
+    }
+    toggle()
+  }
+  func toggle() {
+    if session.working && !panel.isVisible {
+      // While a guarded action owns the target, reopening must interrupt it.
+      session.stop()
+      show()
+      return
+    }
+    if panel.isVisible && (panel.isKeyWindow || !session.pinned) {
+      dismiss(returnFocus: true)
+    } else {
+      show()
+    }
+  }
+  @objc private func pressed(_ sender: NSStatusBarButton) {
+    if NSApp.currentEvent?.type == .rightMouseUp
+      || NSApp.currentEvent?.modifierFlags.contains(.control) == true
+    {
+      menuOpen = true
+      defer { menuOpen = false }
+      contextMenu().popUp(
+        positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 2), in: sender)
+    } else {
+      toggle()
+    }
+  }
+  @discardableResult private func entry(
+    _ menu: NSMenu, _ name: String, _ action: Selector, _ key: String = ""
+  ) -> NSMenuItem {
+    let row = menu.addItem(withTitle: name, action: action, keyEquivalent: key)
+    row.target = self
+    return row
+  }
+  func contextMenu() -> NSMenu {
+    let m = NSMenu()
+    if session.working || session.listening || session.live.waiting || session.live.committed
+      || session.choosing
+    {
+      entry(m, "Stop", #selector(stop))
+      m.addItem(.separator())
+    }
+    entry(m, "Ask Zip", #selector(ask))
+    if session.approval == nil && !session.working && !session.choosing && !session.prefs {
+      entry(m, "Open workspace", #selector(workspace))
+      entry(m, "New conversation", #selector(fresh), "n")
+      m.addItem(.separator())
+      entry(
+        m, session.isConnected ? "Fireworks settings…" : "Connect Fireworks…",
+        #selector(connection), ",")
+    }
+    m.addItem(.separator())
+    entry(m, "Quit Zip", #selector(quit), "q")
+    return m
+  }
+  private func installCommands() {
+    let bar = NSMenu()
+    let app = NSMenu(title: "Zip")
+    let edit = NSMenu(title: "Edit")
+    for submenu in [app, edit] {
+      let root = NSMenuItem()
+      root.submenu = submenu
+      bar.addItem(root)
+    }
+    entry(app, "New conversation", #selector(fresh), "n")
+    entry(app, "Connect Fireworks…", #selector(connection), ",")
+    entry(app, "Choose Window…", #selector(choose), "o").keyEquivalentModifierMask = [
+      .shift, .command,
+    ]
+    entry(app, "Attach Image…", #selector(attach), "o")
+    entry(app, "Hide Zip", #selector(hide), "w")
+    entry(app, "Quit Zip", #selector(quit), "q")
+    for (name, action, key) in [
+      ("Undo", "undo:", "z"), ("Redo", "redo:", "Z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
+      ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a"),
+    ] {
+      edit.addItem(withTitle: name, action: Selector(action), keyEquivalent: key)
+    }
+    NSApp.mainMenu = bar
+  }
+  @objc private func hide() { dismiss(returnFocus: true) }
+  @objc private func ask() { show() }
+  @objc private func workspace() {
+    session.expanded = true
+    show()
+  }
+  @objc private func stop() {
+    session.stop()
+    show()
+  }
+  @objc private func fresh() {
+    guard !session.prefs else { return }
+    session.clear()
+    show()
+  }
+  @objc private func choose() {
+    guard !session.prefs && !session.working else { return }
+    show()
+    session.chooseWindow()
+  }
+  @objc private func attach() {
+    guard !session.prefs && !session.working else { return }
+    show()
+    session.chooseFile()
+  }
+  @objc private func connection() {
+    guard session.approval == nil else { return }
+    session.stop()
+    session.prefs = true
+    show()
+  }
+  @objc private func quit() { NSApp.terminate(nil) }
+}

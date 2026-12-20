@@ -134,7 +134,11 @@ struct Connect: View {
         }
       }.controlSize(.large)
     }.padding(26).frame(width: 456).fixedSize(horizontal: true, vertical: true)
-      .onAppear { focused = true }.onDisappear {
+      .task {
+        // Let the field editor from the prompt resign before claiming focus.
+        try? await Task.sleep(for: .milliseconds(65))
+        if !Task.isCancelled { focused = true }
+      }.onDisappear {
         action?.cancel()
         key = ""
       }

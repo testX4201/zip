@@ -130,7 +130,8 @@ extension Session {
           working = false
           stream = ""
           current = ""
-          window?.level = pinned ? .floating : .normal
+          window?.level = .floating
+          if window?.isVisible == false { presentPanel?(false) }
           focusTick += 1
         }
       }
@@ -188,8 +189,7 @@ extension Session {
       }
       let image = step["action"] as? String == "open" ? nil : photo
       stream = "Waiting for you…"
-      NSApp.activate(ignoringOtherApps: true)
-      window?.makeKeyAndOrderFront(nil)
+      presentPanel?(true)
       let decision = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
         approvalWait = c
         approval = Approval(
@@ -214,7 +214,7 @@ extension Session {
     try source.check()
     switch op {
     case "activate":
-      window?.level = .normal
+      window?.orderOut(nil)
       try await source.activateWindow()
       return true
     case "guard":

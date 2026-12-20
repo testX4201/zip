@@ -1,15 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct HostWindow: NSViewRepresentable {
-  let attach: (NSWindow) -> Void
-  func makeNSView(context: Context) -> NSView {
-    let v = NSView()
-    DispatchQueue.main.async { if let window = v.window { attach(window) } }
-    return v
-  }
-  func updateNSView(_ view: NSView, context: Context) {}
-}
 struct LaunchAction: ButtonStyle {
   var main: Bool
   func makeBody(configuration: Configuration) -> some View {
@@ -304,13 +295,12 @@ struct Composer: View {
         .overlay(
           RoundedRectangle(cornerRadius: 32).strokeBorder(.white.opacity(0.16)).allowsHitTesting(
             false))
-    }.onAppear { focused = true }
-      .onChange(of: s.focusTick) { focused = true }
-      .onChange(of: s.input) { s.liveEdit() }
-      .onChange(of: s.mode) {
-        s.switchMode()
-        focused = true
-      }
+    }.task {
+      try? await Task.sleep(for: .milliseconds(45))
+      if !Task.isCancelled { focused = true }
+    }
+    .onChange(of: s.focusTick) { focused = true }
+    .onChange(of: s.mode) { focused = true }
   }
 }
 struct WorkspaceView: View {
@@ -350,10 +340,10 @@ struct WorkspaceView: View {
             s.prefs = true
           }.buttonStyle(.glassProminent).foregroundStyle(.white)
         }
-        HeaderButton(s.pinned ? "pin.fill" : "pin", "Keep on top") {
+        HeaderButton(s.pinned ? "pin.fill" : "pin", "Keep open when switching apps") {
           s.pinned.toggle()
-          s.window?.level = s.pinned ? .floating : .normal
         }
+        HeaderButton("arrow.down.right.and.arrow.up.left", "Compact view") { s.expanded = false }
         HeaderButton("square.and.pencil", "Clear and start over") {
           s.clear()
           s.focusTick += 1
@@ -448,37 +438,6 @@ struct WorkspaceView: View {
               ], startPoint: .top, endPoint: .bottom)
           }.frame(width: proxy.size.width, height: proxy.size.height).clipped()
         }.ignoresSafeArea()
-      }.background(
-        HostWindow(attach: { w in
-          s.window = w
-          w.titlebarAppearsTransparent = true
-          w.isMovableByWindowBackground = true
-          w.collectionBehavior.insert(.fullScreenAuxiliary)
-        })
-      )
-      .preferredColorScheme(.dark)
-      .sheet(item: $s.approval, onDismiss: { if s.approvalWait != nil { s.approve(false) } }) {
-        item in
-        ReviewPanel(approval: item, decide: s.approve).preferredColorScheme(.dark)
       }
-      .sheet(isPresented: $s.prefs) {
-        Connect(
-          model: s.model, testEngine: s.verifyConnection ? s.engine : nil, onUse: s.connect,
-          back: { s.prefs = false }
-        ).preferredColorScheme(
-          .dark)
-      }
-      .onReceive(NotificationCenter.default.publisher(for: .zipShortcut)) { _ in
-        if !s.prefs { s.visibility() }
-      }
-      .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { n in
-        if (n.object as? NSWindow) == s.window { s.clear() }
-      }
-      .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) {
-        n in if (n.object as? NSWindow) == s.window { s.stop() }
-      }
-      .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification))
-    { _ in s.stop() }
-      .onExitCommand { s.stop() }
   }
 }
