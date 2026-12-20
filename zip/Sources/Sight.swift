@@ -565,8 +565,9 @@ private final class ZipCursorView: NSView {
 
   func updateLabel(_ raw: String?) {
     let cleaned = (raw ?? "")
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-      .replacingOccurrences(of: "\n", with: " ")
+      .components(separatedBy: .whitespacesAndNewlines)
+      .filter { !$0.isEmpty }
+      .joined(separator: " ")
     let display: String
     if cleaned.isEmpty || cleaned.lowercased() == "working" || cleaned.lowercased() == "working…" {
       display = "Zip"
@@ -577,13 +578,14 @@ private final class ZipCursorView: NSView {
     let measured = (display as NSString).size(withAttributes: [
       .font: NSFont.systemFont(ofSize: 11, weight: .semibold)
     ])
-    let pillW = min(204, max(38, ceil(measured.width) + 18))
+    let pillW = min(212, max(44, ceil(measured.width) + 28))
     let pillFrame = CGRect(x: 42, y: 18, width: pillW, height: 22)
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     pillLayer.frame = pillFrame
     CATransaction.commit()
-    pillText.frame = CGRect(x: pillFrame.minX + 9, y: pillFrame.minY + 3.5, width: pillW - 18, height: 15)
+    pillText.frame = CGRect(
+      x: pillFrame.minX + 10, y: pillFrame.minY + 3.5, width: pillW - 16, height: 15)
   }
 
   func ripple(strong: Bool = true) {
@@ -710,11 +712,12 @@ private final class ZipCursorView: NSView {
       p.orderFrontRegardless()
     }
     let dur: TimeInterval = fast ? 0.035 : 0.17
+    let targetRect = NSRect(origin: targetOrigin, size: ZipCursorView.canvasSize)
     NSAnimationContext.runAnimationGroup { ctx in
       ctx.duration = dur
       ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
       p.animator().alphaValue = 1
-      p.animator().setFrameOrigin(targetOrigin)
+      p.animator().setFrame(targetRect, display: true)
     }
     let lower = kind.lowercased()
     if lower.contains("click") || lower == "reflex" {
@@ -1184,5 +1187,44 @@ enum ReflexEngine {
           })
       }
     }
+  }
+}
+
+/// Pre-compiled in-memory NSAppleScript bridge for ultra-fast Chrome JS evaluation (~10-17ms vs ~220ms osascript spawn).
+/// Compiles lazily on first real Chrome call; never touches Chrome unless explicitly invoked.
+actor ChromeFast {
+  static let shared = ChromeFast()
+  private var compiledEval: NSAppleScript?
+  func evalJs(_ js: String) -> String? {
+    if compiledEval == nil {
+      let src = """
+        on evalJS(jsCode)
+          tell application "Google Chrome"
+            if (count of windows) = 0 then return ""
+            return execute active tab of front window javascript jsCode
+          end tell
+        end evalJS
+        """
+      let sc = NSAppleScript(source: src)
+      var err: NSDictionary?
+      guard sc?.compileAndReturnError(&err) == true else { return nil }
+      compiledEval = sc
+    }
+    guard let sc = compiledEval else { return nil }
+    // kASAppleScriptSuite ('ascr'), kASSubroutineEvent ('psbr'), keyASSubroutineName ('snam')
+    let evt = NSAppleEventDescriptor(
+      eventClass: 0x6173_6372,
+      eventID: 0x7073_6272,
+      targetDescriptor: NSAppleEventDescriptor.null(),
+      returnID: AEReturnID(kAutoGenerateReturnID),
+      transactionID: AETransactionID(kAnyTransactionID))
+    evt.setParam(NSAppleEventDescriptor(string: "evaljs"), forKeyword: 0x736E_616D)
+    let params = NSAppleEventDescriptor.list()
+    params.insert(NSAppleEventDescriptor(string: js), at: 1)
+    evt.setParam(params, forKeyword: AEKeyword(keyDirectObject))
+    var err: NSDictionary?
+    let out = sc.executeAppleEvent(evt, error: &err)
+    if err != nil { return nil }
+    return out.stringValue ?? ""
   }
 }

@@ -259,6 +259,9 @@ import SwiftUI
       NSApp.activate(ignoringOtherApps: true)
       panel.makeKeyAndOrderFront(nil)
       session.focusTick += 1
+      if Bundle.main.bundleIdentifier != "dev.zip.test" {
+        Provider.prewarm()
+      }
       if let returned, ProcessInfo.processInfo.systemUptime - returned.at < 0.45 {
         focusGuard = Task { @MainActor [weak self] in
           try? await Task.sleep(for: .milliseconds(95))

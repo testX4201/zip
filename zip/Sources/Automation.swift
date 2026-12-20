@@ -324,6 +324,9 @@ extension Session {
       guard let text = m["text"] as? String else { throw Problem.malformed }
       try await ClipboardPaste.paste(text)
       return true
+    case "chrome_eval":
+      guard let code = m["code"] as? String else { throw Problem.malformed }
+      return await ChromeFast.shared.evalJs(code) ?? NSNull()
     case "mark":
       guard let mark = m["mark"] as? Packet else { throw Problem.malformed }
       guide.mark(mark, source: source)

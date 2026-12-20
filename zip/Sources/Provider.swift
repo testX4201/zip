@@ -140,6 +140,7 @@ struct EventStream {
 }
 struct Provider {
   static let endpoint = URL(string: "https://api.fireworks.ai/inference/v1/chat/completions")!
+  private static var lastPrewarm: TimeInterval = 0
   static let remote: URLSession = {
     let c = URLSessionConfiguration.ephemeral
     c.urlCache = nil
@@ -150,6 +151,15 @@ struct Provider {
     c.timeoutIntervalForResource = 120
     return URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
   }()
+  static func prewarm() {
+    let now = ProcessInfo.processInfo.systemUptime
+    guard now - lastPrewarm > 30 else { return }
+    lastPrewarm = now
+    var req = URLRequest(url: URL(string: "https://api.fireworks.ai/")!)
+    req.httpMethod = "HEAD"
+    req.timeoutInterval = 2.5
+    remote.dataTask(with: req) { _, _, _ in }.resume()
+  }
   static func request(
     key: String, model: Model, system: String, prompt: String, image: Data?, limit: Int,
     noThinking: Bool

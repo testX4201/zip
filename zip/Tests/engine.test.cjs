@@ -560,7 +560,12 @@ test("autonomous mode runs browser, memory, shell, paste, caption and reflex end
     if (op === "inference") {
       turn++;
       if (turn === 1) {
-        assert.ok(arg.body.messages[0].content.includes("Discord | @Friend"));
+        // System prompt must stay frozen (no dynamic tabs) for 90%+ Fireworks KV prefix caching!
+        assert.ok(!arg.body.messages[0].content.includes("Discord | @Friend"));
+        const uText = Array.isArray(arg.body.messages[1].content)
+          ? arg.body.messages[1].content.map((p) => p.text || "").join("\n")
+          : String(arg.body.messages[1].content);
+        assert.ok(uText.includes("Discord | @Friend"));
         return {
           status: 200,
           json: {
@@ -1204,4 +1209,203 @@ test("browser switch_tab/open_url focus Chrome by default and browser click/type
     { screen_x: 640, screen_y: 220, kind: "click", label: "Recompile" },
     { screen_x: 420, screen_y: 380, kind: "type", label: "Typing…" },
   ]);
+});
+
+test("Hyper-Speed: frozen KV system prompt, browser(batch), Parallel Dual-Brain macro injection, and needsInitialScreen", async () => {
+  const { needsInitialScreen } = require("../agent.cjs");
+  assert.equal(needsInitialScreen("Check React releases on GitHub"), false);
+  assert.equal(
+    needsInitialScreen("Check FastAPI latest release highlight on GitHub"),
+    false,
+  );
+  assert.equal(needsInitialScreen("Search arXiv for DeepSeek-R1"), false);
+  assert.equal(needsInitialScreen("What is on my screen right now?"), true);
+  assert.equal(needsInitialScreen("Play Human Benchmark Aim Trainer"), true);
+
+  const steps = [];
+  const sysPrompts = [];
+  let mainTurn = 0;
+  let macroCalls = 0;
+  let frameCalls = 0;
+  const native = {
+    front: () => ({ pid: 100 }),
+    focus: () => null,
+    controls: () => null,
+    cursor: () => ({ x: 10, y: 10 }),
+    permitted: () => true,
+    chrome: {
+      listTabs: async () => [],
+      openUrl: async (a) => {
+        steps.push(["open_url", a.url]);
+        return {
+          opened: true,
+          url: a.url,
+          text: "arXiv home",
+          inputs: [{ sel: 'input[name="query"]', label: "Search" }],
+        };
+      },
+      typeEl: async (a) => {
+        steps.push(["type", a.selector, a.text, a.submit]);
+        return {
+          typed: true,
+          url: "https://arxiv.org/search/?query=DeepSeek",
+          after_text: "DeepSeek-R1: Incentivizing Reasoning",
+          screen_x: 310,
+          screen_y: 120,
+        };
+      },
+      readPage: async () => {
+        steps.push(["read_page"]);
+        return {
+          url: "https://arxiv.org/search/?query=DeepSeek",
+          title: "Search | arXiv",
+          text: "DeepSeek-R1 (2501.12948)",
+        };
+      },
+    },
+    driver: {
+      strokes: () => 0,
+      clicks: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  process.env.ZIP_NO_SITE_CACHE = "1";
+  try {
+    const res = await runJob(
+      {
+        text: "Analyze and compare the latest DeepSeek paper on https://arxiv.org/",
+        model: "real-dual-brain-sim",
+        target: displayTarget,
+        trust: "auto",
+        hostPid: 999,
+      },
+      native,
+      async (op, arg) => {
+        if (op === "frame") {
+          frameCalls++;
+          return "data:image/jpeg;base64,abc";
+        }
+        if (op === "inference") {
+          // Background Macro-Reasoner call has no tools and reasoning_effort:"medium"
+          if (!arg.body.tools && arg.body.reasoning_effort === "medium") {
+            macroCalls++;
+            return {
+              status: 200,
+              json: {
+                choices: [
+                  {
+                    finish_reason: "stop",
+                    message: {
+                      role: "assistant",
+                      content:
+                        "- Open arXiv search directly\n- Verify arXiv ID 2501.12948",
+                    },
+                  },
+                ],
+              },
+            };
+          }
+          mainTurn++;
+          sysPrompts.push(arg.body.messages[0].content);
+          // Turn 0 Micro-Actor must run at reasoning_effort:"none" (fast!)
+          assert.equal(arg.body.reasoning_effort, "none");
+          if (mainTurn === 1) {
+            return {
+              status: 200,
+              json: {
+                usage: {
+                  prompt_tokens: 1200,
+                  prompt_tokens_details: { cached_tokens: 0 },
+                },
+                choices: [
+                  {
+                    finish_reason: "tool_calls",
+                    message: {
+                      role: "assistant",
+                      tool_calls: [
+                        {
+                          id: "batch1",
+                          type: "function",
+                          function: {
+                            name: "browser",
+                            arguments: JSON.stringify({
+                              action: "batch",
+                              steps: [
+                                {
+                                  action: "open_url",
+                                  url: "https://arxiv.org/",
+                                },
+                                {
+                                  action: "type",
+                                  selector: 'input[name="query"]',
+                                  text: "DeepSeek-R1",
+                                  submit: true,
+                                },
+                                { action: "read_page" },
+                              ],
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            };
+          }
+          // Turn 1 tool output must include the background Macro-Reasoner strategy!
+          const toolMsg = arg.body.messages.find((m) => m.role === "tool");
+          assert.ok(toolMsg.content.includes("[Background macro strategy]"));
+          assert.ok(toolMsg.content.includes("2501.12948"));
+          return {
+            status: 200,
+            json: {
+              usage: {
+                prompt_tokens: 1400,
+                prompt_tokens_details: { cached_tokens: 1200 },
+              },
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: {
+                    role: "assistant",
+                    content:
+                      "Found DeepSeek-R1 (2501.12948) via batch + dual-brain.",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return true;
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    // Pure web prompt skips unneeded initial screenshot!
+    assert.equal(frameCalls, 0);
+    // Background Macro-Reasoner ran in parallel & injected into Turn 1
+    assert.equal(macroCalls, 1);
+    assert.equal(res.metrics.dual_brain, true);
+    assert.equal(res.metrics.cached_tokens, 1200);
+    // System prompt is 100% byte-for-byte frozen across turns (KV cache!)
+    assert.equal(sysPrompts.length, 2);
+    assert.equal(sysPrompts[0], sysPrompts[1]);
+    // All 3 chained batch steps executed in ONE single turn!
+    assert.deepEqual(steps, [
+      ["open_url", "https://arxiv.org/"],
+      ["type", 'input[name="query"]', "DeepSeek-R1", true],
+      ["read_page"],
+    ]);
+    assert.ok(res.text.includes("2501.12948"));
+  } finally {
+    delete process.env.ZIP_NO_SITE_CACHE;
+  }
 });
