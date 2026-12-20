@@ -1,0 +1,187 @@
+import SwiftUI
+
+struct Wing: Shape {
+  func path(in r: CGRect) -> Path {
+    var p = Path()
+    p.move(to: .init(x: 1, y: 29))
+    p.addCurve(
+      to: .init(x: 124, y: 0), control1: .init(x: 44, y: 24), control2: .init(x: 83, y: 16))
+    p.addCurve(
+      to: .init(x: 69, y: 42), control1: .init(x: 112, y: 27), control2: .init(x: 93, y: 40))
+    p.addLine(to: .init(x: 29, y: 46))
+    p.addCurve(to: .init(x: 1, y: 29), control1: .init(x: 13, y: 47), control2: .init(x: 5, y: 42))
+    p.closeSubpath()
+    p.move(to: .init(x: 15, y: 55))
+    p.addLine(to: .init(x: 89, y: 47))
+    p.addCurve(
+      to: .init(x: 46, y: 73), control1: .init(x: 80, y: 66), control2: .init(x: 65, y: 73))
+    p.addLine(to: .init(x: 40, y: 73))
+    p.addCurve(
+      to: .init(x: 15, y: 55), control1: .init(x: 27, y: 73), control2: .init(x: 19, y: 66))
+    p.closeSubpath()
+    p.move(to: .init(x: 30, y: 82))
+    p.addLine(to: .init(x: 66, y: 81))
+    p.addCurve(
+      to: .init(x: 47, y: 100), control1: .init(x: 62, y: 89), control2: .init(x: 56, y: 96))
+    p.addCurve(
+      to: .init(x: 30, y: 82), control1: .init(x: 38, y: 97), control2: .init(x: 33, y: 91))
+    p.closeSubpath()
+    return p.applying(.init(scaleX: r.width / 124, y: r.height / 100))
+  }
+}
+struct Badge: View {
+  var size: CGFloat = 44
+  var body: some View {
+    Wing().fill(.white).frame(width: size * 0.62, height: size * 0.50)
+      .frame(width: size, height: size)
+      .background(
+        LinearGradient(
+          colors: [
+            Color(red: 0.32, green: 0.71, blue: 1), Color(red: 0.075, green: 0.25, blue: 0.99),
+          ], startPoint: .topLeading, endPoint: .bottomTrailing), in: Circle()
+      )
+      .overlay(Circle().strokeBorder(.white.opacity(0.52), lineWidth: 1.3))
+      .shadow(color: .blue.opacity(0.2), radius: 8, y: 4)
+  }
+}
+struct Connect: View {
+  @State private var key = ""
+  @State private var save = false
+  @State private var busy = false
+  @State private var success = false
+  @State private var note = ""
+  @State private var action: Task<Void, Never>?
+  @State var model: Model = .flash
+  var testEngine: Engine?
+  var onUse: ((String, Model, String) -> Void)?
+  var back: (() -> Void)?
+  @MainActor private func report(_ message: String) {
+    if testEngine != nil {
+      print("[ZipCheck] " + message)
+      fflush(stdout)
+    }
+  }
+  @FocusState private var focused: Bool
+  var body: some View {
+    VStack(alignment: .leading, spacing: 18) {
+      HStack(spacing: 12) {
+        Badge(size: 50)
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Connect Zip").font(.system(size: 26, weight: .bold))
+          Text("Fireworks AI").foregroundStyle(.secondary).font(.system(size: 14, weight: .medium))
+        }
+        Spacer()
+        if let back {
+          Button("Back", systemImage: "xmark", action: back).labelStyle(.iconOnly).buttonStyle(
+            .glass
+          ).disabled(busy)
+        }
+      }
+      Picker("Model", selection: $model) {
+        ForEach(Model.allCases) { m in Text(m.label).tag(m) }
+      }.disabled(busy || success)
+      VStack(alignment: .leading, spacing: 8) {
+        HStack {
+          Text("Fireworks API key").fontWeight(.semibold)
+          Spacer()
+          Link(
+            "Get a key ↗",
+            destination: URL(string: "https://app.fireworks.ai/settings/users/api-keys")!)
+        }
+        SecureField("Paste your key here", text: $key)
+          .textFieldStyle(.plain).font(.system(size: 16)).focused($focused)
+          .padding(.horizontal, 15).frame(height: 46)
+          .background(.background.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
+          .overlay(
+            RoundedRectangle(cornerRadius: 14).stroke(
+              focused ? Color.accentColor.opacity(0.78) : Color.secondary.opacity(0.3),
+              lineWidth: 1.5)
+          )
+          .disabled(busy || success).onSubmit { connect() }
+      }
+      Toggle("Remember in macOS Keychain", isOn: $save).disabled(busy || success)
+      Text(
+        testEngine != nil
+          ? "Test text, vision and a simulated click on fictional invoices using Fireworks credits. Only test results and timing go to the developer. Once connected, partial prompts, transcripts and included images go to Fireworks. Audio stays on your Mac."
+          : "Fireworks receives partial prompts, transcripts and attached images. During a desktop task, Zip also sends updated views of the selected window and tool results. Requests use API credits. Audio stays on this Mac."
+      ).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      if !note.isEmpty {
+        HStack {
+          if busy { ProgressView().controlSize(.small) }
+          Text(note).font(.callout).foregroundStyle(success ? Color.green : Color.primary)
+            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }
+      }
+      HStack(spacing: 12) {
+        if !success {
+          Button("Use saved key") {
+            if let k = Vault.read() {
+              key = k
+              connect()
+            } else {
+              note = "No saved key available."
+            }
+          }.disabled(busy).buttonStyle(.glass)
+        }
+        Spacer()
+        if busy {
+          Button("Cancel") { action?.cancel() }.buttonStyle(.glass)
+        } else {
+          Button(testEngine != nil ? "Test & connect" : "Connect") { connect() }.buttonStyle(
+            .glassProminent
+          )
+          .keyboardShortcut(.defaultAction).disabled(key.isEmpty)
+        }
+      }.controlSize(.large)
+    }.padding(26).frame(width: 456).fixedSize(horizontal: true, vertical: true)
+      .onAppear { focused = true }.onDisappear {
+        action?.cancel()
+        key = ""
+      }
+  }
+  func connect() {
+    guard !busy && !success && !key.isEmpty else { return }
+    let secret = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    key = ""
+    busy = true
+    action = Task { @MainActor in
+      defer { busy = false }
+      do {
+        var result = try await probe(secret, model) { s in
+          note = s
+          report(s)
+        }
+        try Task.checkCancellation()
+        if let testEngine {
+          report("Streaming checks passed · " + result)
+          note = "Checking Opensky with a simulated invoice…"
+          do {
+            let elapsed = try await testInvoiceLoop(
+              testEngine, secret, model, session: Provider.remote, progress: report)
+            report(
+              "PASS · Opened invoice and verified the hidden code in " + String(elapsed) + " ms")
+            result += "  ·  Tools passed"
+          } catch {
+            try Task.checkCancellation()
+            report("Tools incomplete · " + ((error as? JobError)?.detail ?? messageFor(error)))
+            result += "  ·  Tool check incomplete"
+          }
+        }
+        try Task.checkCancellation()
+        if save && !Vault.store(secret) {
+          note = "Passed, but Keychain couldn’t save the key. Retry or turn off Remember."
+          report(note)
+          return
+        }
+        note = "Passed · " + result
+        report(note + " · " + model.label + (save ? " · remembered" : " · session only"))
+        success = true
+        onUse?(secret, model, result)
+      } catch {
+        note = messageFor(error)
+        report(note)
+        focused = true
+      }
+    }
+  }
+}

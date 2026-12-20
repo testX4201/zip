@@ -1,0 +1,290 @@
+import AppKit
+import SwiftUI
+
+final class FixtureServer: URLProtocol, @unchecked Sendable {
+  override class func canInit(with r: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for r: URLRequest) -> URLRequest { r }
+  override func startLoading() {
+    if request.value(forHTTPHeaderField: "Accept") != "text/event-stream" {
+      precondition(request.url == Provider.endpoint)
+      precondition(
+        request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic_secret_98765432")
+      var body = request.httpBody ?? Data()
+      if let input = request.httpBodyStream {
+        input.open()
+        defer { input.close() }
+        var bytes = [UInt8](repeating: 0, count: 4096)
+        while true {
+          let count = input.read(&bytes, maxLength: bytes.count)
+          if count <= 0 { break }
+          body.append(contentsOf: bytes.prefix(count))
+        }
+      }
+      precondition(!String(decoding: body, as: UTF8.self).contains("synthetic_secret_98765432"))
+      let payload = try! JSONSerialization.jsonObject(with: body) as! Packet
+      let tools = payload["tools"] as! [Packet]
+      precondition((tools.first?["function"] as? Packet)?["name"] as? String == "desktop")
+      let messages = payload["messages"] as! [Packet]
+      let final = messages.contains { ($0["role"] as? String) == "tool" }
+      let demo = String(decoding: body, as: UTF8.self).contains(
+        "Click Open for the earliest unpaid invoice")
+      var answer: Packet = ["role": "assistant"]
+      if demo && final {
+        // A local Vision read substitutes for the second model call. The
+        // reference changes each test and is only present in the new image.
+        let parts = messages.last!["content"] as! [Packet]
+        let url = (parts.last!["image_url"] as! Packet)["url"] as! String
+        let data = Data(base64Encoded: String(url.split(separator: ",").last!))!
+        let boxes = try! Snapshot.read(data)
+        answer["content"] =
+          boxes.first(where: { $0.text.contains("LETO-") })?.text ?? "Code missing"
+      } else if demo {
+        let args = #"{"steps":[{"action":"click","x":839,"y":538,"effect":"none"}]}"#
+        answer["tool_calls"] = [
+          ["id": "button", "type": "function", "function": ["name": "desktop", "arguments": args]]
+            as Packet
+        ]
+      } else if final {
+        answer["content"] = "Marked the date."
+      } else {
+        let args =
+          #"{"steps":[{"action":"label","text":"14 Jan","x":460,"y":530,"effect":"none"}]}"#
+        answer["tool_calls"] = [
+          ["id": "first", "type": "function", "function": ["name": "desktop", "arguments": args]]
+            as Packet
+        ]
+      }
+      let choice: Packet = ["message": answer, "finish_reason": final ? "stop" : "tool_calls"]
+      let response = HTTPURLResponse(
+        url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+        headerFields: ["Content-Type": "application/json"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(
+        self, didLoad: try! JSONSerialization.data(withJSONObject: ["choices": [choice]]))
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+    let response = HTTPURLResponse(
+      url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+      headerFields: ["Content-Type": "text/event-stream"])!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    let chunks = [
+      #"data: {"choices":[{"delta":{"content":"Hello "}}]}"#,
+      #"data: {"choices":[{"delta":{"content":"Leto."},"finish_reason":"stop"}]}"#,
+    ]
+    for chunk in chunks { client?.urlProtocol(self, didLoad: Data((chunk + "\n\n").utf8)) }
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
+}
+@main struct Checks {
+  @MainActor static func main() async throws {
+    let _ = NSApplication.shared
+    NSApp.setActivationPolicy(.accessory)
+    NSApp.appearance = NSAppearance(named: .darkAqua)
+    NSApp.finishLaunching()
+    let sample = fixture()
+    let boxes = try Snapshot.read(sample)
+    let date = Compose.offline("14 Jan", boxes: boxes)
+    print("OCR", boxes.count, boxes.map { $0.text })
+    precondition(date != nil && date!.rect.midX > 0.36 && date!.rect.midX < 0.62)
+    precondition(LabelBox.resolve("2 and press", in: boxes) == nil)
+    precondition(LabelBox.resolve("0", in: boxes) == nil)
+    precondition(LabelBox.resolve(String(date!.id), in: boxes) == date)
+    var parser = EventStream()
+    for v in [
+      #"data: {"choices":[{"delta":{"reasoning_content":"ignored"}}]}"#,
+      #"data: {"choices":[{"delta":{"content":"Le"}}]}"#,
+      #"data: {"choices":[{"delta":{"content":"to"},"finish_reason":"stop"}]}"#,
+    ] {
+      _ = try parser.read(v)
+    }
+    let reply = try parser.verified()
+    precondition(reply == "Leto")
+    do {
+      _ = try EventStream().verified()
+      fatalError("Truncated stream")
+    } catch {}
+    let sandboxKey = "synthetic_secret_98765432"
+    let req = try Provider.request(
+      key: sandboxKey, model: .flash, system: "fixture", prompt: "what?", image: sample, limit: 128,
+      noThinking: true)
+    precondition(req.url?.host == "api.fireworks.ai" && req.url?.scheme == "https")
+    precondition(!String(decoding: req.httpBody!, as: UTF8.self).contains(sandboxKey))
+    precondition(req.value(forHTTPHeaderField: "Authorization") == "Bearer " + sandboxKey)
+    print("PASS  Vision, target checks, signed API header, event stream, incomplete stream")
+    var c = Cadence()
+    var start = 0.0
+    for i in 0...20 {
+      let t = Double(i) * 0.04
+      if c.delay(now: t, speaking: true) < 0.001 {
+        start = t
+        break
+      }
+    }
+    precondition(start > 0 && start < 0.51)
+    print("PASS  Continuous input queued a preview after", start, "sec")
+    let live = Live()
+    live.start()
+    var calls = 0
+    var finished = ""
+    live.complete = { q, r in finished = r.text }
+    let fn: Live.Infer = { q, emit in
+      calls += 1
+      try await Task.sleep(for: .milliseconds(120))
+      emit(q)
+      try await Task.sleep(for: .milliseconds(120))
+      return Reply(text: q, first: 120, elapsed: 240)
+    }
+    live.schedule("which unpaid", speaking: true, run: fn)
+    try await Task.sleep(for: .milliseconds(355))
+    precondition(live.preview == "which unpaid" && live.accept("which unpaid"))
+    try await Task.sleep(for: .milliseconds(300))
+    precondition(calls == 1 && finished == "which unpaid" && !live.active)
+    live.start()
+    live.schedule("first draft", speaking: false, run: fn)
+    live.clear(off: true)
+    try await Task.sleep(for: .milliseconds(350))
+    precondition(calls == 1 && !live.waiting)
+    live.start()
+    live.schedule("answer early", speaking: false) { q, emit in
+      try? await Task.sleep(for: .milliseconds(1790))
+      emit("obsolete")
+      return Reply(text: "obsolete", first: 1790, elapsed: 1790)
+    }
+    try await Task.sleep(for: .milliseconds(300))
+    live.schedule("answer early and briefly", speaking: false, run: fn)
+    try await Task.sleep(for: .milliseconds(2020))
+    precondition(live.preview == "answer early and briefly" && calls == 2)
+    print("PASS  Partial streaming, Enter reuses stream, stop before dispatch, stale reply ignored")
+    let s = Session()
+    s.sample()
+    s.liveEdit()
+    try await Task.sleep(for: .milliseconds(900))
+    precondition(s.point?.text == "14 Jan")
+    s.run()
+    try await Task.sleep(for: .milliseconds(1000))
+    precondition(s.turns.last?.answer == "14 Jan")
+    print("PASS  Invoice → offline Point → verified selection")
+    s.clear()
+    let conf = URLSessionConfiguration.ephemeral
+    conf.protocolClasses = [FixtureServer.self]
+    s.transport = URLSession(configuration: conf)
+    s.connect(sandboxKey, .flash, "Synthetic")
+    s.input = "draft an invoice reminder"
+    s.liveEdit()
+    try await Task.sleep(for: .milliseconds(1100))
+    precondition(s.intent == .draft && s.live.preview == "Hello Leto." && s.live.sent == 1)
+    s.run()
+    precondition(s.editing == "Hello Leto." && s.turns.count == 1)
+    precondition(Compose.route(.ask, "point to the invoice", attached: true) == .point)
+    s.input = "why is this late?"
+    s.liveEdit()
+    s.stop()
+    try await Task.sleep(for: .milliseconds(310))
+    precondition(!s.live.active && s.turns.count == 1)
+    var callsSeen: [String] = []
+    let target: Packet = [
+      "pid": -1, "name": "Fixture", "bundle": "dev.zip.test",
+      "bounds": ["x": 0, "y": 0, "width": 750, "height": 336],
+    ]
+    let packet: Packet = [
+      "op": "start", "model": Model.flash.rawValue, "text": "do: mark the date", "target": target,
+    ]
+    let completion = try await s.engine.request(packet) { m in
+      let op = m["op"] as! String
+      callsSeen.append(op)
+      switch op {
+      case "frame": return "data:image/jpeg;base64," + sample.base64EncodedString()
+      case "inference":
+        return try await Provider.desktop(
+          m["body"] as! Packet, key: sandboxKey, model: .flash, session: s.transport)
+      case "mark":
+        precondition((m["mark"] as? Packet)?["text"] as? String == "14 Jan")
+        return true
+      default: fatalError("Unexpected request for Mac input")
+      }
+    }
+    precondition(completion["text"] as? String == "Marked the date.")
+    precondition(callsSeen == ["frame", "inference", "mark", "frame", "inference"])
+    print(
+      "PASS  Packaged Opensky loop → native Fireworks HTTP fixture → tool call → second image → answer"
+    )
+    let elapsed = try await testInvoiceLoop(
+      s.engine, sandboxKey, .flash, session: s.transport, progress: { _ in })
+    precondition(elapsed > 0)
+    print("PASS  Synthetic invoice click and fresh code verified by Vision")
+    s.disconnect()
+    print(
+      "PASS  Automatic live mode, simulated Fireworks SSE over URLSession, draft handoff, cancellation"
+    )
+    let original = Snapshot(name: "Fixture", jpeg: sample, source: nil)
+    let part: Packet = ["x": 0.0, "y": 0.0, "w": 100.0, "h": 150.0]
+    let a = try original.fingerprint(part)
+    let b = try original.fingerprint(part)
+    let other = try original.fingerprint(["x": 100.0, "y": 500.0, "w": 100.0, "h": 150.0])
+    precondition(a == b && other != a)
+    s.input = "label Zip · Opensky connected"
+    s.liveEdit()
+    for _ in 0..<80 {
+      if !s.route.isEmpty { break }
+      try await Task.sleep(for: .milliseconds(60))
+    }
+    precondition(s.route == "Show a label" && !s.live.active)
+    s.run()
+    for _ in 0..<65 {
+      if s.turns.last?.local == true { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    precondition(s.turns.last?.answer == "Highlighted on your Mac.")
+    print("PASS  Swift → packaged Opensky parser → real headless runner → local overlay")
+    s.clear()
+    s.input = "open calculator"
+    s.endDictation()
+    s.liveEdit()
+    for _ in 0..<40 {
+      if s.approval != nil { break }
+      try await Task.sleep(for: .milliseconds(65))
+    }
+    precondition(s.approval?.title == "Open calculator?")
+    s.approve(false)
+    try await Task.sleep(for: .milliseconds(350))
+    precondition(!s.working && s.turns.isEmpty && s.info == "Cancelled.")
+    print("PASS  Native refusal cancels launch before the OpenSky driver")
+    s.clear()
+    if CommandLine.arguments.contains("--render") {
+      try await render(s, "home")
+      s.sample()
+      s.liveEdit()
+      try await Task.sleep(for: .milliseconds(820))
+      try await render(s, "point")
+      s.turns = [
+        Turn(
+          mode: .ask, question: "Which unpaid invoice is due first?",
+          answer: "Leto & Co. is due first, on 14 January. The outstanding amount is $2,180.")
+      ]
+      s.isConnected = true
+      s.input = ""
+      try await render(s, "reply")
+    }
+  }
+  @MainActor static func render(_ s: Session, _ file: String) async throws {
+    let size = NSSize(width: 756, height: 536)
+    let v = NSHostingView(rootView: WorkspaceView(s).frame(width: size.width, height: size.height))
+    let w = NSWindow(
+      contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered,
+      defer: false)
+    w.contentView = v
+    w.appearance = NSAppearance(named: .darkAqua)
+    w.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+    w.orderBack(nil)
+    try await Task.sleep(for: .milliseconds(480))
+    v.layoutSubtreeIfNeeded()
+    let b = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
+    v.cacheDisplay(in: v.bounds, to: b)
+    let dir = Bundle.main.bundleURL.deletingLastPathComponent()
+    try b.representation(using: .png, properties: [:])!.write(
+      to: dir.appendingPathComponent(file + ".png"))
+    w.orderOut(nil)
+  }
+}

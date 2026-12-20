@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Zip</string>
+<key>CFBundleDisplayName</key><string>Zip</string>
+<key>CFBundleIdentifier</key><string>dev.zip.mac</string>
+<key>CFBundleExecutable</key><string>Zip</string>
+<key>CFBundleIconFile</key><string>Zip.icns</string>
+<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleVersion</key><string>3</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSMicrophoneUsageDescription</key><string>Zip uses your microphone when you tap Dictate. It stops after 45 seconds or when you tap Stop.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Zip turns your voice into text on this Mac. With Fireworks connected, partial transcripts are sent as you speak.</string>
+<key>NSScreenCaptureUsageDescription</key><string>Zip reads your chosen window for questions and updates it as Opensky completes a task.</string>
+</dict></plist>

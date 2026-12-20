@@ -1,3 +1,9 @@
+# Zip for Mac
+
+This fork adds **[Zip](zip/README.md)**, a native Liquid Glass interface with live Fireworks responses. Zip runs the Opensky engine from this repository. See the [Mac build instructions](zip/README.md#building-from-source) to launch Zip. The original cross-platform Electron app and its documentation follow below.
+
+---
+
 <p align="center">
   <a href="https://saadkamal.github.io/opensky/"><img src="docs/social.png" width="600" alt="Opensky — Your computer, by voice. Open source. Use your ChatGPT plan, your own key or local AI."></a>
 </p>

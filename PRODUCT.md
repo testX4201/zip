@@ -1,5 +1,7 @@
 # The Opensky product guide
 
+**Zip for Mac** is a separate native target in this fork. Its [guide](zip/README.md) describes live input, single-window tasks and action review. The rest of this document describes upstream Opensky.
+
 Everything Opensky does, in one place: what each feature is for, how it behaves, the rules it has to follow, what it looks like, where it works and which files make it happen.
 
 It’s written for someone who joined today. You don’t need to know the code to follow it. If you do want the code, every feature ends with the files and tests behind it.
