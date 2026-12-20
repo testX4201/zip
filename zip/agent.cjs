@@ -135,7 +135,7 @@ function makeChromeBridge() {
     const body = isExpr
       ? `var __r=(${trimmed});`
       : `var __r=(function(){${code}})();`;
-    return `(function(){try{${body}if(__r===undefined)return "undefined";return typeof __r==="string"?__r:JSON.stringify(__r);}catch(e){return "JS_ERR: "+String(e&&e.message||e);}})()`;
+    return `(function(){try{${body}if(__r&&typeof __r.then==="function")return "ERROR: eval_js is synchronous and cannot await Promises (fetch/setTimeout). Use browser(wait/open_url/click/read_page) or shell instead.";if(__r===undefined)return "undefined";return typeof __r==="string"?__r:JSON.stringify(__r);}catch(e){return "JS_ERR: "+String(e&&e.message||e);}})()`;
   }
   const PREVIEW_JS = `(function(){try{var raw=(document.body?document.body.innerText:"").replace(/\\n{3,}/g,"\\n\\n").trim();var txt=raw.length>2600?(raw.slice(0,1200)+"\\n...\\n"+raw.slice(-1400)):raw;return JSON.stringify({title:document.title,url:location.href,ready:document.readyState,text:txt});}catch(e){return JSON.stringify({error:String(e)});}})()`;
   async function switchTab({
@@ -340,7 +340,17 @@ function makeChromeBridge() {
     ]);
     return { status: out };
   }
-  async function evalJs(code, timeout = 8000) {
+  async function focusChrome() {
+    await osa(
+      `tell application "Google Chrome"
+        activate
+      end tell`,
+      [],
+      5000,
+    );
+    return { focused: true };
+  }
+  async function evalJs(code, timeout = 8000, maxChars = 10000) {
     if (!code || typeof code !== "string") throw Error("Missing JS code.");
     const wrapped = wrapJs(code);
     const script = `
@@ -353,12 +363,24 @@ function makeChromeBridge() {
       end run
     `;
     const out = await osa(script, [wrapped], timeout);
-    return out.length > 10000 ? out.slice(0, 10000) + "…[truncated]" : out;
+    return out.length > maxChars
+      ? out.slice(0, maxChars) + "…[truncated]"
+      : out;
   }
-  async function clickEl({ selector, text, clicks = 1, wait_ms = 120 } = {}) {
+  async function clickEl({
+    selector,
+    selectors,
+    text,
+    clicks = 1,
+    wait_ms = 120,
+  } = {}) {
     const nClicks = Math.min(5, Math.max(1, Number(clicks) || 1));
+    const batch = Array.isArray(selectors)
+      ? selectors.filter((s) => typeof s === "string" && s.trim()).slice(0, 100)
+      : [];
     const js = `
       const sel = ${JSON.stringify(selector || "")};
+      const batch = ${JSON.stringify(batch)};
       let txt = ${JSON.stringify((text || "").toLowerCase().trim())};
       const nClicks = ${nClicks};
       const visibleBox = (n) => {
@@ -371,41 +393,58 @@ function makeChromeBridge() {
         }
         return null;
       };
+      const fireClick = (el, times) => {
+        const hit = visibleBox(el) || { node: el, r: el.getBoundingClientRect() };
+        hit.node.scrollIntoView({ block: "center", inline: "center" });
+        const r = hit.node.getBoundingClientRect();
+        const opts = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width/2, clientY: r.top + r.height/2, button: 0, buttons: 1, isPrimary: true, pointerId: 1, pointerType: "mouse" };
+        const upOpts = { ...opts, buttons: 0 };
+        for (let i = 0; i < times; i++) {
+          hit.node.dispatchEvent(new PointerEvent("pointerdown", opts));
+          hit.node.dispatchEvent(new MouseEvent("mousedown", opts));
+          hit.node.dispatchEvent(new PointerEvent("pointerup", upOpts));
+          hit.node.dispatchEvent(new MouseEvent("mouseup", upOpts));
+          if (typeof el.click === "function") el.click();
+          else hit.node.dispatchEvent(new MouseEvent("click", upOpts));
+        }
+        if (typeof el.focus === "function") el.focus();
+      };
+      if (batch.length) {
+        let hitCount = 0;
+        for (const s of batch) {
+          let el = null;
+          try { el = document.querySelector(s); } catch {}
+          if (el) { fireClick(el, nClicks); hitCount++; }
+        }
+        return { clicked: hitCount > 0, count: hitCount, requested: batch.length };
+      }
       let el = null;
       if (sel) {
         try { el = document.querySelector(sel); } catch {}
         if (!el && !txt && /^[a-z0-9 _\\-]+$/i.test(sel.trim())) txt = sel.trim().toLowerCase();
       }
       if (!el && txt) {
-        const primary = [...document.querySelectorAll('button,a,input[type=submit],input[type=button],[role=button],[data-aim-target]')];
-        const secondary = [...document.querySelectorAll('[tabindex],div,span')];
+        const primarySel = 'button,a,input[type=submit],input[type=button],[role=button],[role=menuitem],[role=treeitem],[role=option],[data-aim-target]';
+        const overlayRoots = [...document.querySelectorAll('[role=dialog],[role=alertdialog],.modal.show,[role=menu],.dropdown-menu.show')].filter(visibleBox);
+        const overlayPrimary = overlayRoots.flatMap(r => [...r.querySelectorAll(primarySel)]);
+        const primary = [...document.querySelectorAll(primarySel)];
+        const secondary = [...document.querySelectorAll('[tabindex],li,div,span')];
         const matchExact = (arr) => arr.find(n => {
           if (!visibleBox(n)) return false;
-          const t = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
-          return t === txt;
+          const raw = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
+          if (raw === txt) return true;
+          const lines = raw.split(/\\n+/).map(s => s.trim()).filter(Boolean);
+          return lines.includes(txt);
         });
         const matchPartial = (arr) => arr.find(n => {
           if (!visibleBox(n)) return false;
           const t = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
-          return t.includes(txt) && t.length < 100;
+          return t.includes(txt) && t.length < 100 && !new RegExp('[a-z0-9]_' + txt.replace(/[.*+?^$()|[\\]\\\\]/g, '\\\\$&')).test(t);
         });
-        el = matchExact(primary) || matchPartial(primary) || matchExact(secondary) || matchPartial(secondary);
+        el = matchExact(overlayPrimary) || matchPartial(overlayPrimary) || matchExact(primary) || matchPartial(primary) || matchExact(secondary) || matchPartial(secondary);
       }
       if (!el) return { clicked: false, error: "Element not found" };
-      const hit = visibleBox(el) || { node: el, r: el.getBoundingClientRect() };
-      hit.node.scrollIntoView({ block: "center", inline: "center" });
-      const r = hit.node.getBoundingClientRect();
-      const opts = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width/2, clientY: r.top + r.height/2, button: 0, buttons: 1, isPrimary: true, pointerId: 1, pointerType: "mouse" };
-      const upOpts = { ...opts, buttons: 0 };
-      for (let i = 0; i < nClicks; i++) {
-        hit.node.dispatchEvent(new PointerEvent("pointerdown", opts));
-        hit.node.dispatchEvent(new MouseEvent("mousedown", opts));
-        hit.node.dispatchEvent(new PointerEvent("pointerup", upOpts));
-        hit.node.dispatchEvent(new MouseEvent("mouseup", upOpts));
-        if (typeof el.click === "function") el.click();
-        else hit.node.dispatchEvent(new MouseEvent("click", upOpts));
-      }
-      if (typeof el.focus === "function") el.focus();
+      fireClick(el, nClicks);
       return { clicked: true, clicks: nClicks, tag: el.tagName.toLowerCase(), text: (el.innerText || "").trim().slice(0, 60) };
     `;
     const raw = await evalJs(js);
@@ -468,24 +507,53 @@ function makeChromeBridge() {
     }
     return parsed;
   }
-  async function typeEl({ selector, text = "", submit = false } = {}) {
+  async function typeEl({
+    selector,
+    text = "",
+    submit = false,
+    replace = true,
+  } = {}) {
     const js = `
       const sel = ${JSON.stringify(selector || "")};
       const val = ${JSON.stringify(String(text))};
       const doSubmit = ${Boolean(submit)};
-      const el = sel ? document.querySelector(sel) : (document.activeElement || document.querySelector('input,textarea,[contenteditable=true]'));
+      const doReplace = ${Boolean(replace)};
+      const el = sel
+        ? document.querySelector(sel)
+        : (document.activeElement && document.activeElement !== document.body
+            ? document.activeElement
+            : document.querySelector('[role=dialog] input,[role=dialog] textarea,.modal.show input,.cm-content,[contenteditable=true],textarea,input'));
       if (!el) return { typed: false, error: "Input element not found" };
       el.focus();
+      let method = "value";
       if ("value" in el && el.tagName !== "DIV") {
         const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-        if (setter) setter.call(el, val);
-        else el.value = val;
+        const nextVal = doReplace ? val : (el.value || "") + val;
+        if (setter) setter.call(el, nextVal);
+        else el.value = nextVal;
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
       } else {
-        document.execCommand("selectAll", false, null);
-        document.execCommand("insertText", false, val);
+        const beforeText = el.innerText || "";
+        if (doReplace) {
+          el.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", keyCode: 65, which: 65, metaKey: true, bubbles: true, cancelable: true }));
+          document.execCommand("selectAll", false, null);
+        }
+        let pasted = false;
+        try {
+          const dt = new DataTransfer();
+          dt.setData("text/plain", val);
+          const ev = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt });
+          el.dispatchEvent(ev);
+          pasted = ev.defaultPrevented || (el.innerText || "") !== beforeText;
+        } catch {}
+        if (pasted) {
+          method = "paste";
+        } else {
+          method = "execCommand";
+          document.execCommand("insertText", false, val);
+        }
       }
       if (doSubmit) {
         const ev = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
@@ -494,24 +562,43 @@ function makeChromeBridge() {
         el.dispatchEvent(new KeyboardEvent("keyup", ev));
         if (el.form && typeof el.form.requestSubmit === "function") el.form.requestSubmit();
       }
-      return { typed: true, tag: el.tagName.toLowerCase(), length: val.length };
+      return {
+        typed: true,
+        tag: el.tagName.toLowerCase(),
+        method,
+        length: val.length,
+        preview: ("value" in el && el.tagName !== "DIV" ? String(el.value) : (el.innerText || "")).slice(0, 180)
+      };
     `;
     const raw = await evalJs(js);
+    let parsed;
     try {
-      return JSON.parse(raw);
+      parsed = JSON.parse(raw);
     } catch {
       return { raw };
     }
+    if (parsed?.typed && submit) {
+      await pause(140);
+      try {
+        const after = JSON.parse(await evalJs(PREVIEW_JS));
+        if (after?.text) parsed.after_text = after.text.slice(0, 1000);
+        if (after?.url) parsed.url = after.url;
+      } catch {}
+    }
+    return parsed;
   }
   async function readPage() {
     const js = `
       const vw = window.innerWidth || 1, vh = window.innerHeight || 1;
       const raw = (document.body ? document.body.innerText : "").replace(/\\n{3,}/g, "\\n\\n").trim();
-      const text = raw.length > 3600 ? (raw.slice(0, 1800) + "\\n...\\n" + raw.slice(-1800)) : raw;
+      const text = raw.length > 3000 ? (raw.slice(0, 1500) + "\\n...\\n" + raw.slice(-1500)) : raw;
       const els = [];
+      const itemSel = 'button,input,textarea,select,[role="button"],[role="menuitem"],[role="treeitem"],[role="option"],[role="tab"],[contenteditable="true"],a';
+      const overlayNodes = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"],.modal.show,[role="menu"],.dropdown-menu.show')].flatMap(r => [...r.querySelectorAll(itemSel)]);
       const nodes = [
-        ...document.querySelectorAll('[data-aim-target],[class*="view-"]'),
-        ...document.querySelectorAll('button,input,textarea,[role="button"],[role="tab"],[contenteditable="true"],a')
+        ...overlayNodes,
+        ...document.querySelectorAll('[data-aim-target],[class*="view-"],.cm-content'),
+        ...document.querySelectorAll(itemSel)
       ];
       const seenNodes = new Set();
       const cssHint = (el) => {
@@ -534,12 +621,12 @@ function makeChromeBridge() {
       for (const el of nodes) {
         if (seenNodes.has(el)) continue;
         seenNodes.add(el);
-        if (els.length >= 45) break;
+        if (els.length >= 65) break;
         const r = visibleRect(el);
         if (r.width < 6 || r.height < 6 || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
         const label = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.value || "").replace(/\\s+/g, " ").trim().slice(0, 60);
         const sel = cssHint(el);
-        if (!label && el.tagName !== "INPUT" && el.tagName !== "TEXTAREA" && !sel.startsWith("[data-")) continue;
+        if (!label && el.tagName !== "INPUT" && el.tagName !== "TEXTAREA" && el.tagName !== "SELECT" && !sel.startsWith("[data-") && !sel.includes("cm-content")) continue;
         els.push({
           tag: el.tagName.toLowerCase(),
           sel,
@@ -548,15 +635,20 @@ function makeChromeBridge() {
           vy: Math.round(((r.top + r.height / 2) / vh) * 1000)
         });
       }
+      const canvases = [...document.querySelectorAll("canvas")].filter(c => {
+        const r = c.getBoundingClientRect();
+        return r.width >= 40 && r.height >= 40;
+      }).length;
       return {
         title: document.title,
         url: location.href,
         viewport: { w: vw, h: vh, scrollY: Math.round(window.scrollY) },
+        ...(canvases ? { canvases } : {}),
         text,
         interactive: els
       };
     `;
-    const raw = await evalJs(js);
+    const raw = await evalJs(js, 8000, 28000);
     try {
       return JSON.parse(raw);
     } catch {
@@ -569,6 +661,7 @@ function makeChromeBridge() {
     switchTab,
     openUrl,
     closeTab,
+    focusChrome,
     evalJs,
     clickEl,
     typeEl,
@@ -671,7 +764,7 @@ function agentTools() {
       function: {
         name: "browser",
         description:
-          "Direct fast Google Chrome control: list_tabs, switch_tab (by index or title/url query, returns page text preview!), open_url (waits for ready & returns text preview!), close_tab, read_page (text + clickable buttons + CSS selectors), click (by CSS selector or visible text, returns after_text), type (into input/textarea/contenteditable with optional submit), keys (send keyboard letters + optional Enter to keyboard-driven games/apps), or eval_js (run JS expression or block in active tab).",
+          "Direct fast Google Chrome control: list_tabs, switch_tab (by index or title/url query, returns page text preview!), open_url (waits for ready & returns text preview!), close_tab, focus (bring Chrome to front for vision/paste), wait (cancellable wait_ms + updated page preview for async compiles/spinners), read_page (text + clickable buttons/menus/modals + CSS selectors), click (by CSS selector or visible text, prioritizes open modals/menus, returns after_text), type (into input/textarea/CodeMirror/contenteditable with optional replace & submit), keys (send keyboard letters + optional Enter to keyboard-driven games/apps), or eval_js (run synchronous JS expression or block in active tab — do not return Promises).",
         parameters: {
           type: "object",
           properties: {
@@ -682,6 +775,8 @@ function agentTools() {
                 "switch_tab",
                 "open_url",
                 "close_tab",
+                "focus",
+                "wait",
                 "read_page",
                 "click",
                 "type",
@@ -693,10 +788,18 @@ function agentTools() {
             query: { type: "string" },
             url: { type: "string" },
             reuse: { type: "boolean" },
+            focus: { type: "boolean" },
             wait_ms: { type: "integer" },
             selector: { type: "string" },
+            selectors: {
+              type: "array",
+              items: { type: "string" },
+              description:
+                "Optional batch of CSS selectors to click in one turn (grids/checkboxes).",
+            },
             clicks: { type: "integer" },
             text: { type: "string" },
+            replace: { type: "boolean" },
             submit: { type: "boolean" },
             code: { type: "string" },
             window: { type: "integer" },
@@ -1368,6 +1471,28 @@ async function runAutonomous(
             out = JSON.stringify(res);
           } else if (act === "close_tab") {
             out = JSON.stringify(await chrome.closeTab(args));
+          } else if (act === "focus") {
+            out = JSON.stringify(
+              chrome.focusChrome
+                ? await chrome.focusChrome()
+                : { focused: true },
+            );
+            needsFreshFrame = true;
+          } else if (act === "wait") {
+            const ms = Math.min(
+              15000,
+              Math.max(100, Number(args.wait_ms) || 1500),
+            );
+            await pause(ms, undefined, { signal });
+            const page = chrome.readPage
+              ? await chrome.readPage().catch(() => null)
+              : null;
+            out = JSON.stringify({
+              waited_ms: ms,
+              ...(page?.url ? { url: page.url, title: page.title } : {}),
+              ...(page?.text ? { text: page.text.slice(0, 1200) } : {}),
+              ...(page?.canvases ? { canvases: page.canvases } : {}),
+            });
           } else if (act === "read_page") {
             out = JSON.stringify(await chrome.readPage());
           } else if (act === "click") {

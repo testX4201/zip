@@ -209,9 +209,10 @@ struct Snapshot: Identifiable {
       let sw = max(8, min(area.width - sx, area.width * roi.width / 1000))
       let sh = max(8, min(area.height - sy, area.height * roi.height / 1000))
       config.sourceRect = CGRect(x: sx, y: sy, width: sw, height: sh)
+      config.scalesToFit = true
       let scale = min(maxDim / max(sw, sh), CGFloat(filter.pointPixelScale))
-      config.width = max(16, Int(sw * scale))
-      config.height = max(16, Int(sh * scale))
+      config.width = max(160, Int(sw * scale))
+      config.height = max(100, Int(sh * scale))
     } else {
       let scale = min(maxDim / max(area.width, area.height), CGFloat(filter.pointPixelScale))
       config.width = max(16, Int(area.width * scale))
@@ -553,10 +554,12 @@ enum ReflexEngine {
     let rh = max(16, min(bounds.height - (ry - bounds.minY), bounds.height * roi.height / 1000))
     let config = SCStreamConfiguration()
     config.sourceRect = CGRect(x: rx - bounds.minX, y: ry - bounds.minY, width: rw, height: rh)
-    let sw = mode == "color_wait" ? 32 : min(320, Int(rw / 2))
-    let sh = mode == "color_wait" ? 32 : min(220, Int(rh / 2))
-    config.width = max(16, sw)
-    config.height = max(16, sh)
+    config.scalesToFit = true
+    let aspect = max(0.25, min(4.0, rw / max(1, rh)))
+    let sw = mode == "color_wait" ? 160 : min(360, max(180, Int(rw / 2)))
+    let sh = mode == "color_wait" ? 100 : max(100, Int(Double(sw) / Double(aspect)))
+    config.width = sw
+    config.height = sh
     config.showsCursor = false
     config.capturesAudio = false
 
@@ -569,7 +572,14 @@ enum ReflexEngine {
     let own = ProcessInfo.processInfo.processIdentifier
 
     if mode == "color_wait" {
-      for _ in 0..<max(1, count) {
+      let center = CGPoint(x: rx + rw / 2, y: ry + rh / 2)
+      var baseline = sampleAverageRGB(
+        try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config))
+      if trigger != "change", let base = baseline, base.b > base.r + 35 && base.b > base.g + 15 {
+        click(at: center)
+        try await Task.sleep(for: .milliseconds(160))
+      }
+      for round in 0..<max(1, count) {
         try Task.checkCancellation()
         var triggered = false
         while ProcessInfo.processInfo.systemUptime < deadline {
@@ -579,10 +589,14 @@ enum ReflexEngine {
           let img = try await SCScreenshotManager.captureImage(
             contentFilter: filter, configuration: config)
           if let avg = sampleAverageRGB(img) {
-            let isGreen = avg.g > 150 && avg.g > avg.r + 35 && avg.g > avg.b + 25
-            if isGreen {
-              let pt = CGPoint(x: rx + rw / 2, y: ry + rh / 2)
-              click(at: pt)
+            let matched: Bool
+            if trigger == "change", let base = baseline {
+              matched = abs(avg.r - base.r) + abs(avg.g - base.g) + abs(avg.b - base.b) > 75
+            } else {
+              matched = avg.g > 110 && avg.g > avg.r + 35 && avg.g > avg.b + 20
+            }
+            if matched {
+              click(at: center)
               let ms = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
               latencies.append(ms)
               clicks += 1
@@ -590,10 +604,24 @@ enum ReflexEngine {
               break
             }
           }
-          try await Task.sleep(for: .milliseconds(6))
+          try await Task.sleep(for: .milliseconds(5))
         }
         if !triggered { break }
-        try await Task.sleep(for: .milliseconds(160))
+        if round + 1 < count {
+          try await Task.sleep(for: .milliseconds(220))
+          if trigger != "change" {
+            let postImg = try await SCScreenshotManager.captureImage(
+              contentFilter: filter, configuration: config)
+            if let post = sampleAverageRGB(postImg), post.b > post.r + 35 && post.b > post.g + 15 {
+              click(at: center)
+              try await Task.sleep(for: .milliseconds(160))
+            }
+          } else {
+            baseline = sampleAverageRGB(
+              try await SCScreenshotManager.captureImage(
+                contentFilter: filter, configuration: config))
+          }
+        }
       }
       let avg = latencies.isEmpty ? 0 : latencies.reduce(0, +) / latencies.count
       return [
@@ -681,49 +709,117 @@ enum ReflexEngine {
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     else { return nil }
     ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-    // Estimate background color from outer border pixels
+    // Estimate dominant non-white arena background color from left/right outer strips
     var br = 0
     var bg = 0
     var bb = 0
     var bn = 0
-    for x in stride(from: 2, to: w - 2, by: 4) {
-      for y in [2, h - 3] {
+    for y in stride(from: 6, to: h - 6, by: 3) {
+      for x in [4, 8, w - 9, w - 5] {
         let o = (y * w + x) * 4
-        br += Int(buf[o])
-        bg += Int(buf[o + 1])
-        bb += Int(buf[o + 2])
+        let r = Int(buf[o])
+        let g = Int(buf[o + 1])
+        let b = Int(buf[o + 2])
+        if r > 235 && g > 235 && b > 235 { continue }
+        if r < 20 && g < 20 && b < 20 { continue }
+        br += r
+        bg += g
+        bb += b
         bn += 1
       }
     }
-    guard bn > 0 else { return nil }
+    guard bn >= 6 else { return nil }
     br /= bn
     bg /= bn
     bb /= bn
-    // Find bright high-contrast pixels inside interior (skip top 14% header text area)
-    let yMin = Int(Double(h) * 0.16)
-    let yMax = Int(Double(h) * 0.94)
+    // Restrict scan to rows whose left and right edges match the arena color (excludes white page footers/headers)
+    var validRows = [Bool](repeating: false, count: h)
+    var firstArenaY = h
+    var lastArenaY = 0
+    for y in 4..<(h - 4) {
+      let lo = (y * w + 6) * 4
+      let ro = (y * w + (w - 7)) * 4
+      let ld = abs(Int(buf[lo]) - br) + abs(Int(buf[lo + 1]) - bg) + abs(Int(buf[lo + 2]) - bb)
+      let rd = abs(Int(buf[ro]) - br) + abs(Int(buf[ro + 1]) - bg) + abs(Int(buf[ro + 2]) - bb)
+      if ld < 85 && rd < 85 {
+        validRows[y] = true
+        if y < firstArenaY { firstArenaY = y }
+        if y > lastArenaY { lastArenaY = y }
+      }
+    }
+    guard lastArenaY - firstArenaY >= 30 else { return nil }
+    let yMin = firstArenaY + Int(Double(lastArenaY - firstArenaY) * 0.14)
+    let yMax = lastArenaY - 4
     let xMin = Int(Double(w) * 0.04)
     let xMax = Int(Double(w) * 0.96)
-    var sx = 0.0
-    var sy = 0.0
-    var cnt = 0
+    let cell = max(6, min(w, lastArenaY - firstArenaY) / 14)
+    let cols = max(1, (w + cell - 1) / cell)
+    let rows = max(1, (h + cell - 1) / cell)
+    var grid = [Int](repeating: 0, count: cols * rows)
+    var totalBright = 0
     for y in yMin..<yMax {
+      if !validRows[y] { continue }
+      let gy = y / cell
       for x in xMin..<xMax {
         let o = (y * w + x) * 4
         let r = Int(buf[o])
         let g = Int(buf[o + 1])
         let b = Int(buf[o + 2])
-        // Crisp white/light bullseye ring against colored background
-        if r > 205 && g > 205 && b > 205 && (abs(r - br) + abs(g - bg) + abs(b - bb) > 120) {
+        // Positive brightness contrast over arena background (captures entire bullseye disk & rings!)
+        let dr = r - br
+        let dg = g - bg
+        let db = b - bb
+        if dr > 25 && dg > 25 && (dr + dg + db) > 95 {
+          grid[gy * cols + (x / cell)] += 1
+          totalBright += 1
+        }
+      }
+    }
+    let area = (yMax - yMin) * (xMax - xMin)
+    guard totalBright >= 24 && totalBright < area / 3 else { return nil }
+    // Score 3x3 cell windows and prefer compact filled circular targets over thin wide text
+    var bestScore = 0
+    var bestCx = 0
+    var bestCy = 0
+    for gy in 0..<rows {
+      for gx in 0..<cols {
+        var score = 0
+        for dy in max(0, gy - 1)...min(rows - 1, gy + 1) {
+          for dx in max(0, gx - 1)...min(cols - 1, gx + 1) {
+            score += grid[dy * cols + dx]
+          }
+        }
+        if score > bestScore {
+          bestScore = score
+          bestCx = gx * cell + cell / 2
+          bestCy = gy * cell + cell / 2
+        }
+      }
+    }
+    guard bestScore >= 24 else { return nil }
+    let rad = max(cell * 2, min(w, lastArenaY - firstArenaY) / 7)
+    let lx0 = max(xMin, bestCx - rad)
+    let lx1 = min(xMax, bestCx + rad)
+    let ly0 = max(yMin, bestCy - rad)
+    let ly1 = min(yMax, bestCy + rad)
+    var sx = 0.0
+    var sy = 0.0
+    var cnt = 0
+    for y in ly0..<ly1 {
+      if !validRows[y] { continue }
+      for x in lx0..<lx1 {
+        let o = (y * w + x) * 4
+        let dr = Int(buf[o]) - br
+        let dg = Int(buf[o + 1]) - bg
+        let db = Int(buf[o + 2]) - bb
+        if dr > 25 && dg > 25 && (dr + dg + db) > 95 {
           sx += Double(x)
           sy += Double(y)
           cnt += 1
         }
       }
     }
-    // Require compact cluster (not full white page)
-    let area = (yMax - yMin) * (xMax - xMin)
-    guard cnt >= 18 && cnt < area / 4 else { return nil }
+    guard cnt >= 24 else { return nil }
     return CGPoint(x: (sx / Double(cnt)) / Double(w), y: (sy / Double(cnt)) / Double(h))
   }
 }

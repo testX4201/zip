@@ -897,6 +897,23 @@ test("autonomous mode recovers from finish_reason length and dispatches browser 
         actions.push(["keys", a.text, a.submit]);
         return { sent: true, keys: a.text.length };
       },
+      focusChrome: async () => {
+        actions.push(["focus"]);
+        return { focused: true };
+      },
+      typeEl: async (a) => {
+        actions.push(["type", a.selector, a.replace, a.text.length]);
+        return { typed: true, method: "paste", length: a.text.length };
+      },
+      readPage: async () => {
+        actions.push(["read_page"]);
+        return {
+          title: "Overleaf",
+          url: "https://www.overleaf.com",
+          text: "Compiled",
+          canvases: 2,
+        };
+      },
     },
     driver: {
       strokes: () => 0,
@@ -969,6 +986,40 @@ test("autonomous mode recovers from finish_reason length and dispatches browser 
                           }),
                         },
                       },
+                      {
+                        id: "b3",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "focus",
+                          }),
+                        },
+                      },
+                      {
+                        id: "b4",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "type",
+                            selector: ".cm-content",
+                            text: "\\section{Proof}",
+                            replace: true,
+                          }),
+                        },
+                      },
+                      {
+                        id: "b5",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "wait",
+                            wait_ms: 100,
+                          }),
+                        },
+                      },
                     ],
                   },
                 },
@@ -998,5 +1049,8 @@ test("autonomous mode recovers from finish_reason length and dispatches browser 
   assert.deepEqual(actions, [
     ["click", "[data-cell-idx='4']", 2],
     ["keys", "SMILE", true],
+    ["focus"],
+    ["type", ".cm-content", true, 15],
+    ["read_page"],
   ]);
 });
