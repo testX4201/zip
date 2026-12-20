@@ -111,7 +111,7 @@ struct Approval: Identifiable {
     switch m["op"] as? String {
     case "result": finish(id, .success(m))
     case "error": finish(id, .failure(JobError(m["text"] as? String ?? "Stopped.")))
-    case "progress", "pulse", "caption", "memory":
+    case "progress", "pulse", "cursor", "caption", "memory":
       guard let notify = events[id] else { return }
       Task { @MainActor in notify(m) }
     default:
@@ -335,7 +335,7 @@ extension Provider {
       else { throw Problem.malformed }
     }
     let requestedEffort = body["reasoning_effort"] as? String
-    let requestedMaxTokens = min(4096, max(16, body["max_tokens"] as? Int ?? 900))
+    let requestedMaxTokens = min(8192, max(16, body["max_tokens"] as? Int ?? 900))
     let attempts: [String?] =
       requestedEffort != nil ? [requestedEffort, nil] : ["none", nil]
     for (idx, effort) in attempts.enumerated() {

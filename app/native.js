@@ -12,6 +12,7 @@ const {
 } = require("./input-guard");
 const { normalizeShortcut } = require("./commands");
 const mac = process.platform === "darwin";
+const SYNTHETIC_EVENT_USER_DATA = 0x5a495021;
 const keys = {
   enter: [36, 13],
   tab: [48, 9],
@@ -82,8 +83,25 @@ function quartz() {
     "uint32_t CGEventSourceCounterForEventType(int, uint32_t)",
   );
   const emit = (e, place = 0) => {
+    if (typeof field === "function") field(e, 42, SYNTHETIC_EVENT_USER_DATA);
     post(place, e);
     release(e);
+  };
+  const buttonSpec = (button) =>
+    button === "right"
+      ? { down: 3, up: 4, drag: 7, id: 1 }
+      : button === "middle"
+        ? { down: 25, up: 26, drag: 27, id: 2 }
+        : { down: 1, up: 2, drag: 6, id: 0 };
+  const postMouse = (type, p, btnId, flagsMask, delta, clickState) => {
+    const e = mouse(null, type, p, btnId);
+    if (clickState) field(e, 1, clickState);
+    if (delta) {
+      field(e, 4, Math.round(delta.x || 0));
+      field(e, 5, Math.round(delta.y || 0));
+    }
+    if (flagsMask) flags(e, flagsMask);
+    emit(e);
   };
   return {
     typing: () => idle(1, 10) < 0.032,
@@ -92,7 +110,20 @@ function quartz() {
     clicks: () => [1, 3, 25].reduce((sum, type) => sum + counter(1, type), 0),
     // The same for keys. What Opensky types isn't in here.
     strokes: () => counter(1, 10),
-    move: (p) => emit(mouse(null, 5, p, 0)),
+    move: (p, flagsMask = 0, delta = null) =>
+      postMouse(5, p, 0, flagsMask, delta, 0),
+    mouseDown: (p, button = "left", flagsMask = 0) => {
+      const b = buttonSpec(button);
+      postMouse(b.down, p, b.id, flagsMask, null, 1);
+    },
+    mouseDrag: (p, button = "left", flagsMask = 0, delta = null) => {
+      const b = buttonSpec(button);
+      postMouse(b.drag, p, b.id, flagsMask, delta, 1);
+    },
+    mouseUp: (p, button = "left", flagsMask = 0) => {
+      const b = buttonSpec(button);
+      postMouse(b.up, p, b.id, flagsMask, null, 1);
+    },
     click(p, button, count) {
       const right = button === "right";
       for (let i = 1; i <= count; i++)
@@ -102,10 +133,20 @@ function quartz() {
           emit(e);
         }
     },
-    scroll: (dy) => emit(wheel(null, 0, 1, "int", -dy)),
-    key(code, down, mask) {
+    scroll(dy, dx = 0, flagsMask = 0) {
+      const y = Math.round(Number(dy) || 0);
+      const x = Math.round(Number(dx) || 0);
+      const e =
+        x !== 0
+          ? wheel(null, 0, 2, "int", -y, "int", -x)
+          : wheel(null, 0, 1, "int", -y);
+      if (flagsMask) flags(e, flagsMask);
+      emit(e);
+    },
+    key(code, down, mask, autorepeat = false) {
       const e = keyboard(null, code, down);
       flags(e, mask);
+      if (autorepeat) field(e, 8, 1);
       emit(e);
     },
     // Takes the key events that macText prepares. They enter after the hardware
@@ -199,6 +240,17 @@ function windows() {
     move: (p) => {
       if (!move(p.x, p.y)) throw Error("Windows could not move the pointer.");
     },
+    mouseDown: (p, button = "left") => {
+      if (!move(p.x, p.y)) throw Error("Windows could not move the pointer.");
+      mouse(button === "right" ? 8 : button === "middle" ? 32 : 2, 0, 0, 0, 0);
+    },
+    mouseDrag: (p) => {
+      if (!move(p.x, p.y)) throw Error("Windows could not move the pointer.");
+    },
+    mouseUp: (p, button = "left") => {
+      if (!move(p.x, p.y)) throw Error("Windows could not move the pointer.");
+      mouse(button === "right" ? 16 : button === "middle" ? 64 : 4, 0, 0, 0, 0);
+    },
     // Keep the pointer on one spot for a moment. A click goes wherever it is
     // when the app gets to it, and a hand on the mouse would move that.
     pin({ x, y }) {
@@ -225,15 +277,40 @@ function windows() {
   };
 }
 const driver = mac ? quartz() : windows();
+driver.SYNTHETIC_EVENT_MARKER = 0x5a495021;
+const modifierFlags = {
+  primary: 1 << 20,
+  meta: 1 << 20,
+  shift: 1 << 17,
+  ctrl: 1 << 18,
+  alt: 1 << 19,
+};
+driver.modifierMask = (list = []) => {
+  let mask = 0;
+  for (const raw of list) {
+    const k = normalizeShortcut(String(raw || ""));
+    if (Object.hasOwn(modifierFlags, k)) mask |= modifierFlags[k];
+  }
+  return mask;
+};
+driver.resolveKey = (raw) => {
+  const k = normalizeShortcut(String(raw || ""));
+  if (!Object.hasOwn(keys, k)) return null;
+  return {
+    name: k,
+    code: keys[k][mac ? 0 : 1],
+    modifier: modifierFlags[k] || 0,
+  };
+};
+driver.keyState = (raw, down, flagsMask = 0, autorepeat = false) => {
+  const resolved = driver.resolveKey(raw);
+  if (!resolved) throw Error("Unsupported key: " + raw);
+  driver.key(resolved.code, Boolean(down), flagsMask, Boolean(autorepeat));
+  return resolved;
+};
 driver.press = (value) => {
   const chord = normalizeShortcut(value).split("+");
-  const modifiers = {
-    primary: 1 << 20,
-    meta: 1 << 20,
-    shift: 1 << 17,
-    ctrl: 1 << 18,
-    alt: 1 << 19,
-  };
+  const modifiers = modifierFlags;
   if (
     chord.length > 5 ||
     chord.some(
@@ -266,4 +343,6 @@ driver.press = (value) => {
   }
   if (releaseError) throw releaseError;
 };
+driver.SYNTHETIC_EVENT_USER_DATA = SYNTHETIC_EVENT_USER_DATA;
+driver.scroll2D = driver.scroll;
 module.exports = driver;

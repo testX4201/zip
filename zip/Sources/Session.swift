@@ -189,6 +189,7 @@ enum Compose {
   var approvalWait: CheckedContinuation<Bool, Never>?
   var engineTurn: UUID?
   let engine = Engine()
+  let inputGuard = PhysicalInputGuard()
   var pendingWindowCommand: String?
   var classify: Task<Void, Never>?
   var pendingSubmission: String?

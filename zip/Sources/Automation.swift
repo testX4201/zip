@@ -56,6 +56,7 @@ extension Session {
     pending?.resume(returning: answer)
   }
   func stopEngine(reset: Bool = false) {
+    inputGuard.stop()
     cursor.hide()
     hudActive = false
     hudText = ""
@@ -127,7 +128,14 @@ extension Session {
     speculative.promote()
     speculativeStatus = ""
     stop()
-    if kind == "agent" { cursor.wake(label: "Working") }
+    if kind == "agent" {
+      cursor.wake(label: "Working")
+      inputGuard.start { [weak self] in
+        guard let self, self.working else { return }
+        self.stopEngine()
+        self.info = "Cancelled."
+      }
+    }
     stepCount = 0
     hudText = kind == "agent" ? "Looking…" : "Preparing…"
     hudActive = kind == "agent" && selectedTrust == "auto"
@@ -152,6 +160,7 @@ extension Session {
           hudActive = false
           hudText = ""
           stepCount = 0
+          inputGuard.stop()
           cursor.hide()
           leaveHUD?()
           window?.level = .floating
@@ -192,7 +201,9 @@ extension Session {
                   normalizedX: x, y: y, source: source,
                   kind: packet["kind"] as? String ?? "click",
                   label: packet["label"] as? String,
-                  fast: packet["fast"] as? Bool ?? false)
+                  fast: packet["fast"] as? Bool ?? false,
+                  continuous: packet["continuous"] as? Bool ?? false,
+                  penDown: packet["pen_down"] as? Bool ?? false)
               }
             case "cursor":
               if let sx = (packet["screen_x"] as? NSNumber)?.doubleValue,
@@ -202,7 +213,9 @@ extension Session {
                   toGlobal: CGPoint(x: sx, y: sy),
                   kind: packet["kind"] as? String ?? "click",
                   label: packet["label"] as? String,
-                  fast: packet["fast"] as? Bool ?? false)
+                  fast: packet["fast"] as? Bool ?? false,
+                  continuous: packet["continuous"] as? Bool ?? false,
+                  penDown: packet["pen_down"] as? Bool ?? false)
               }
             case "caption":
               if self.captionsEnabled, let text = packet["text"] as? String, !text.isEmpty {
@@ -327,6 +340,9 @@ extension Session {
     case "chrome_eval":
       guard let code = m["code"] as? String else { throw Problem.malformed }
       return await ChromeFast.shared.evalJs(code) ?? NSNull()
+    case "safari_eval":
+      guard let code = m["code"] as? String else { throw Problem.malformed }
+      return await SafariFast.shared.evalJs(code) ?? NSNull()
     case "mark":
       guard let mark = m["mark"] as? Packet else { throw Problem.malformed }
       guide.mark(mark, source: source)
@@ -355,6 +371,15 @@ extension Session {
       guard let step = m["step"] as? Packet else { throw Problem.malformed }
       try source.verify(step)
       return true
+    case "file_drop":
+      guard let paths = m["paths"] as? [String],
+        let x = (m["x"] as? NSNumber)?.doubleValue,
+        let y = (m["y"] as? NSNumber)?.doubleValue
+      else { throw Problem.malformed }
+      let fx = (m["from_x"] as? NSNumber)?.doubleValue
+      let fy = (m["from_y"] as? NSNumber)?.doubleValue
+      return try await FileDragHelper.drop(
+        paths: paths, x: x, y: y, fromX: fx, fromY: fy, source: source)
     case "reflex_native":
       guard let mode = m["mode"] as? String, let roiDict = m["roi"] as? Packet else {
         throw Problem.malformed

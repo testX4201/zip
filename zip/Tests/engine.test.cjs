@@ -1409,3 +1409,1193 @@ test("Hyper-Speed: frozen KV system prompt, browser(batch), Parallel Dual-Brain 
     delete process.env.ZIP_NO_SITE_CACHE;
   }
 });
+
+test("motion.cjs: aspect-corrected circles, Catmull-Rom splines, stars, rects, SVG paths, and canvas_roi", () => {
+  const {
+    compileStroke,
+    resolveDrawBounds,
+    sampleSvgPath,
+    parseHoldKeys,
+  } = require("../motion.cjs");
+  // Widescreen 16:9 display (1600x900): circle must stay geometrically round in pixels!
+  const wide = { x: 0, y: 0, width: 1600, height: 900 };
+  const [circle] = compileStroke(
+    { type: "circle", cx: 500, cy: 500, r: 200 },
+    wide,
+  );
+  assert.ok(circle.length >= 40);
+  const xs = circle.map((p) => p.x);
+  const ys = circle.map((p) => p.y);
+  const rxPx = (Math.max(...xs) - Math.min(...xs)) / 2;
+  const ryPx = (Math.max(...ys) - Math.min(...ys)) / 2;
+  // Expected radius = 0.2 * min(1600, 900) = 180 px on BOTH axes
+  assert.ok(Math.abs(rxPx - 180) < 2.5, `rxPx=${rxPx}`);
+  assert.ok(Math.abs(ryPx - 180) < 2.5, `ryPx=${ryPx}`);
+
+  // Centripetal Catmull-Rom smooth polyline passes through waypoints without overshoot
+  const [smooth] = compileStroke(
+    {
+      type: "polyline",
+      points: [
+        [100, 500],
+        [300, 200],
+        [600, 700],
+        [900, 400],
+      ],
+      smooth: true,
+    },
+    wide,
+  );
+  assert.ok(smooth.length >= 30);
+  assert.ok(Math.hypot(smooth[0].x - 160, smooth[0].y - 450) < 2);
+  assert.ok(Math.hypot(smooth.at(-1).x - 1440, smooth.at(-1).y - 360) < 2);
+
+  // Sharp rectangle preserves corner markers & closes cleanly
+  const [rect] = compileStroke(
+    { type: "rect", x: 200, y: 200, w: 300, h: 400 },
+    wide,
+  );
+  const corners = rect.filter((p) => p.corner);
+  assert.equal(corners.length, 3);
+  assert.ok(
+    Math.hypot(rect[0].x - rect.at(-1).x, rect[0].y - rect.at(-1).y) < 1,
+  );
+
+  // 5-point star points straight up (-90 deg) with alternating outer/inner radii
+  const [star] = compileStroke(
+    { type: "star", cx: 500, cy: 500, r: 200, inner_r: 80, points: 5 },
+    wide,
+  );
+  assert.ok(Math.abs(star[0].x - 800) < 1);
+  assert.ok(Math.abs(star[0].y - (450 - 180)) < 1);
+
+  // SVG path with multi-subpaths, cubic/quad Beziers, compact arc flags ("01"), and Z
+  const svgStrokes = sampleSvgPath(
+    "M 100 100 L 300 100 Q 400 200 300 300 T 300 500 Z M 500 500 C 550 400 650 400 700 500 A 80 80 0 01 860 500",
+    wide,
+  );
+  assert.equal(svgStrokes.length, 2);
+  assert.ok(svgStrokes[0].length > 20);
+  assert.ok(svgStrokes[1].length > 20);
+
+  // Dot stroke compiles to a micro-dab so canvas apps register visible ink
+  const [dot] = compileStroke({ type: "dot", x: 500, y: 500 }, wide);
+  assert.equal(dot.length, 2);
+
+  // canvas_roi scopes 0..1000 strokes inside the target box
+  const roiBounds = resolveDrawBounds(wide, { x: 250, y: 100, w: 500, h: 800 });
+  assert.deepEqual(roiBounds, { x: 400, y: 90, width: 800, height: 720 });
+  const [roiLine] = compileStroke(
+    { type: "line", x: 0, y: 0, x2: 1000, y2: 1000 },
+    roiBounds,
+    wide,
+  );
+  assert.ok(Math.hypot(roiLine[0].x - 400, roiLine[0].y - 90) < 1);
+  assert.ok(Math.hypot(roiLine.at(-1).x - 1200, roiLine.at(-1).y - 810) < 1);
+
+  // Simultaneous movement + modifier keys sort modifiers first
+  assert.deepEqual(parseHoldKeys("d+shift+w"), ["shift", "d", "w"]);
+  assert.deepEqual(parseHoldKeys("ArrowUp+ArrowRight"), ["up", "right"]);
+
+  // Multi-statement eval_js snippets return their expression value cleanly
+  const { wrapJs } = require("../agent.cjs");
+  assert.equal((0, eval)(wrapJs("var c = 21; c * 2")), "42");
+  assert.equal((0, eval)(wrapJs("const f = () => { return 7; }; f()")), "7");
+  assert.equal((0, eval)(wrapJs("const x = 5; return x + 1;")), "6");
+});
+
+test("autonomous desktop continuous draw, drag with modifiers/hold_keys, and move_path", async () => {
+  const { needsInitialScreen } = require("../agent.cjs");
+  assert.equal(inspect("Draw a smiley face on the canvas").kind, "agent");
+  assert.equal(inspect("Sketch a house and a star").kind, "agent");
+  assert.equal(inspect("Hold the right arrow key for 2 seconds").kind, "agent");
+  assert.equal(needsInitialScreen("Draw a smiley face on the canvas"), true);
+  assert.equal(needsInitialScreen("Hold space for 800ms"), true);
+
+  let cursor = { x: 100, y: 100 };
+  let clickCount = 0;
+  let strokeCount = 0;
+  const heldButtons = new Set();
+  const heldKeys = new Set();
+  const log = [];
+  const pulses = [];
+  let clock = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42 }),
+    focus: () => ({
+      window: "canvas",
+      frame: displayTarget.bounds,
+      field: null,
+    }),
+    cursor: async () => cursor,
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    motionNow: () => clock,
+    motionDelay: async (ms) => {
+      clock += Number(ms) || 0;
+    },
+    driver: {
+      clicks: () => clickCount,
+      strokes: () => strokeCount,
+      typing: () => false,
+      pressing: () => heldButtons.size > 0,
+      move: (p, flags, delta) => {
+        cursor = p;
+        log.push(["move", Math.round(p.x), Math.round(p.y), flags || 0, delta]);
+      },
+      mouseDown: (p, btn, flags) => {
+        cursor = p;
+        clickCount++;
+        heldButtons.add(btn);
+        log.push(["mouseDown", btn, flags || 0]);
+      },
+      mouseDrag: (p, btn, flags, delta) => {
+        cursor = p;
+        log.push(["mouseDrag", btn, flags || 0, delta]);
+      },
+      mouseUp: (p, btn, flags) => {
+        cursor = p;
+        heldButtons.delete(btn);
+        log.push(["mouseUp", btn, flags || 0]);
+      },
+      keyState: (k, down, flags, autorepeat) => {
+        if (down) {
+          strokeCount++;
+          heldKeys.add(k);
+        } else {
+          heldKeys.delete(k);
+        }
+        log.push(["keyState", k, down, flags || 0, Boolean(autorepeat)]);
+      },
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  let turn = 0;
+  const res = await runJob(
+    {
+      text: "Draw a smiley face and pan the canvas",
+      model: "fixture",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+    },
+    native,
+    async (op) => {
+      if (op === "frame") return "data:image/jpeg;base64,abc";
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "draw1",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [
+                              {
+                                action: "draw",
+                                strokes: [
+                                  { type: "circle", cx: 500, cy: 500, r: 150 },
+                                  { type: "dot", x: 450, y: 450 },
+                                  {
+                                    type: "svg",
+                                    d: "M 440 540 Q 500 600 560 540",
+                                  },
+                                ],
+                              },
+                              {
+                                action: "drag",
+                                x: 600,
+                                y: 500,
+                                x2: 400,
+                                y2: 500,
+                                button: "left",
+                                modifiers: ["shift"],
+                                hold_keys: ["space"],
+                                duration_ms: 120,
+                              },
+                              {
+                                action: "move_path",
+                                points: [
+                                  [300, 300],
+                                  [450, 200],
+                                  [600, 300],
+                                ],
+                                smooth: true,
+                                duration_ms: 100,
+                              },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: "Drew smiley and panned.",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+    (op, payload) => {
+      if (op === "pulse") pulses.push(payload);
+    },
+  );
+
+  assert.equal(res.text, "Drew smiley and panned.");
+  // 3 draw strokes + 1 drag = 4 mouseDowns and 4 matching mouseUps; nothing left held!
+  const downs = log.filter(([k]) => k === "mouseDown");
+  const ups = log.filter(([k]) => k === "mouseUp");
+  const drags = log.filter(([k]) => k === "mouseDrag");
+  assert.equal(downs.length, 4);
+  assert.equal(ups.length, 4);
+  assert.ok(drags.length > 50);
+  // Shift flag (1<<17) was active during the drag and both shift & space were released afterward!
+  const shiftDrag = drags.filter(([, , flags]) => (flags & (1 << 17)) !== 0);
+  assert.ok(shiftDrag.length >= 5);
+  assert.equal(heldButtons.size, 0);
+  assert.equal(heldKeys.size, 0);
+  // Continuous cursor overlay pulses emitted with continuous:true & pen_down toggles
+  assert.ok(pulses.some((p) => p.continuous === true && p.pen_down === true));
+  assert.ok(pulses.some((p) => p.continuous === true && p.pen_down === false));
+});
+
+test("autonomous desktop mouse_hold, stateful mouse_down/move_path/mouse_up, key_hold (w+d autorepeat), and key_repeat", async () => {
+  let cursor = { x: 200, y: 200 };
+  let clickCount = 0;
+  let strokeCount = 0;
+  const heldButtons = new Set();
+  const heldKeys = new Set();
+  const log = [];
+  let clock = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42 }),
+    focus: () => ({ window: "game", frame: displayTarget.bounds, field: null }),
+    cursor: async () => cursor,
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    motionNow: () => clock,
+    motionDelay: async (ms) => {
+      clock += Number(ms) || 0;
+    },
+    driver: {
+      clicks: () => clickCount,
+      strokes: () => strokeCount,
+      typing: () => false,
+      pressing: () => heldButtons.size > 0,
+      move: (p) => {
+        cursor = p;
+        log.push(["move"]);
+      },
+      mouseDown: (p, btn) => {
+        cursor = p;
+        clickCount++;
+        heldButtons.add(btn);
+        log.push(["mouseDown", btn]);
+      },
+      mouseDrag: (p, btn) => {
+        cursor = p;
+        log.push(["mouseDrag", btn]);
+      },
+      mouseUp: (p, btn) => {
+        cursor = p;
+        heldButtons.delete(btn);
+        log.push(["mouseUp", btn]);
+      },
+      keyState: (k, down, _flags, autorepeat) => {
+        if (down) {
+          strokeCount++;
+          heldKeys.add(k);
+        } else {
+          heldKeys.delete(k);
+        }
+        log.push(["key", k, down, Boolean(autorepeat)]);
+      },
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  let turn = 0;
+  const res = await runJob(
+    {
+      text: "Hold mouse and move diagonally in the game",
+      model: "fixture",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+    },
+    native,
+    async (op) => {
+      if (op === "frame") return "data:image/jpeg;base64,abc";
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "hold1",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [
+                              {
+                                action: "mouse_hold",
+                                x: 400,
+                                y: 400,
+                                button: "left",
+                                duration_ms: 250,
+                              },
+                              {
+                                action: "mouse_down",
+                                x: 300,
+                                y: 300,
+                                button: "right",
+                              },
+                              { action: "wait", ms: 40 },
+                              {
+                                action: "move_path",
+                                points: [[500, 350]],
+                                duration_ms: 80,
+                              },
+                              { action: "mouse_up", button: "right" },
+                              {
+                                action: "key_hold",
+                                text: "w+d",
+                                duration_ms: 350,
+                                autorepeat: true,
+                                interval_ms: 50,
+                              },
+                              {
+                                action: "key_repeat",
+                                text: "space",
+                                count: 4,
+                                interval_ms: 30,
+                              },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: "Continuous controls done.",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(res.text, "Continuous controls done.");
+  assert.equal(heldButtons.size, 0);
+  assert.equal(heldKeys.size, 0);
+  // Stateful right mouse_down -> move_path emitted right mouseDrag events!
+  assert.ok(log.some((e) => e[0] === "mouseDrag" && e[1] === "right"));
+  // key_hold("w+d") sent initial presses, autorepeat events, and clean releases
+  const repeats = log.filter((e) => e[0] === "key" && e[3] === true);
+  assert.ok(repeats.length >= 4);
+  const spaceDowns = log.filter(
+    (e) => e[0] === "key" && e[1] === "space" && e[2] === true,
+  );
+  const spaceUps = log.filter(
+    (e) => e[0] === "key" && e[1] === "space" && e[2] === false,
+  );
+  assert.equal(spaceDowns.length, 4);
+  assert.equal(spaceUps.length, 4);
+});
+
+test("continuous gestures halt on pointer takeover with guaranteed button/key release, and reject bad batches upfront", async () => {
+  let cursor = { x: 200, y: 200 };
+  let clickCount = 0;
+  let strokeCount = 0;
+  let dragSteps = 0;
+  const heldButtons = new Set();
+  const heldKeys = new Set();
+  const events = [];
+  let clock = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42 }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => cursor,
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    motionNow: () => clock,
+    motionDelay: async (ms) => {
+      clock += Number(ms) || 0;
+    },
+    driver: {
+      clicks: () => clickCount,
+      strokes: () => strokeCount,
+      typing: () => false,
+      pressing: () => heldButtons.size > 0,
+      move: (p) => {
+        cursor = p;
+        events.push("move");
+      },
+      mouseDown: (p, btn) => {
+        cursor = p;
+        clickCount++;
+        heldButtons.add(btn);
+        events.push("mouseDown");
+      },
+      mouseDrag: (p, btn) => {
+        cursor = p;
+        dragSteps++;
+        events.push("mouseDrag");
+        // Simulate user grabbing the mouse after 3 drag frames!
+        if (dragSteps === 3) cursor = { x: p.x + 120, y: p.y + 80 };
+      },
+      mouseUp: (_p, btn) => {
+        heldButtons.delete(btn);
+        events.push("mouseUp");
+      },
+      keyState: (k, down) => {
+        if (down) {
+          strokeCount++;
+          heldKeys.add(k);
+        } else {
+          heldKeys.delete(k);
+        }
+        events.push(down ? "keyDown:" + k : "keyUp:" + k);
+      },
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  let turn = 0;
+  let toolOutputs = [];
+  const res = await runJob(
+    {
+      text: "Drag with shift held",
+      model: "fixture",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "frame") return "data:image/jpeg;base64,abc";
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          // Turn 1: malformed second step must fail upfront BEFORE step 1 runs!
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "bad1",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [
+                              {
+                                action: "drag",
+                                x: 100,
+                                y: 100,
+                                x2: 200,
+                                y2: 200,
+                              },
+                              {
+                                action: "draw",
+                                strokes: [
+                                  { type: "circle", cx: 500, cy: 500, r: -5 },
+                                ],
+                              },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        const latestTool = arg.body.messages
+          .filter((m) => m.role === "tool")
+          .at(-1);
+        if (latestTool) toolOutputs.push(latestTool.content);
+        if (turn === 2) {
+          assert.equal(events.length, 0);
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "takeover1",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [
+                              {
+                                action: "drag",
+                                x: 200,
+                                y: 200,
+                                x2: 800,
+                                y2: 200,
+                                modifiers: ["shift"],
+                                duration_ms: 200,
+                              },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: "Stopped safely on takeover.",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(res.text, "Stopped safely on takeover.");
+  assert.match(toolOutputs[0], /ERROR:/);
+  assert.match(toolOutputs[1], /You took over control/);
+  // Even after abrupt takeover mid-drag, both mouse button AND shift key were guaranteed released!
+  assert.equal(heldButtons.size, 0);
+  assert.equal(heldKeys.size, 0);
+  assert.ok(events.includes("mouseUp"));
+  assert.ok(events.includes("keyUp:shift"));
+});
+
+test("Cloudglide-grade file_drop path resolution, missing-file suggestions, and sensitive-file protection", () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const {
+    resolveFileDropPaths,
+    sensitivityReasonForPath,
+  } = require("../agent.cjs");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zip-drop-test-"));
+  const fakeHome = path.join(tmpDir, "home");
+  fs.mkdirSync(path.join(fakeHome, "Desktop"), { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, ".ssh"), { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, "Library", "Keychains"), {
+    recursive: true,
+  });
+  fs.mkdirSync(path.join(fakeHome, "Library", "Mobile Documents", "iCloud"), {
+    recursive: true,
+  });
+
+  const safeReport = path.join(fakeHome, "Desktop", "report-2026.pdf");
+  const secretEnv = path.join(fakeHome, "Desktop", ".env.production");
+  const sshKey = path.join(fakeHome, ".ssh", "id_ed25519");
+  const privKey = path.join(fakeHome, "Desktop", "server.key");
+  const keynoteZip = path.join(fakeHome, "Desktop", "slides.key");
+  const keychain = path.join(
+    fakeHome,
+    "Library",
+    "Keychains",
+    "login.keychain-db",
+  );
+  const icloudDoc = path.join(
+    fakeHome,
+    "Library",
+    "Mobile Documents",
+    "iCloud",
+    "notes.txt",
+  );
+  fs.writeFileSync(safeReport, "PDFDATA");
+  fs.writeFileSync(secretEnv, "API_KEY=123");
+  fs.writeFileSync(sshKey, "PRIVATE KEY");
+  fs.writeFileSync(privKey, "-----BEGIN PRIVATE KEY-----");
+  fs.writeFileSync(
+    keynoteZip,
+    Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]),
+  );
+  fs.writeFileSync(keychain, "KEYCHAIN");
+  fs.writeFileSync(icloudDoc, "hello");
+
+  try {
+    // Safe desktop file & PK-zip Keynote .key & iCloud Mobile Documents are NOT flagged sensitive
+    assert.equal(sensitivityReasonForPath(safeReport, fakeHome), null);
+    assert.equal(sensitivityReasonForPath(keynoteZip, fakeHome), null);
+    assert.equal(sensitivityReasonForPath(icloudDoc, fakeHome), null);
+
+    // Sensitive files ARE flagged
+    assert.match(
+      sensitivityReasonForPath(secretEnv, fakeHome),
+      /hidden|credentials/i,
+    );
+    assert.match(sensitivityReasonForPath(sshKey, fakeHome), /hidden/i);
+    assert.match(sensitivityReasonForPath(privKey, fakeHome), /private key/i);
+    assert.match(sensitivityReasonForPath(keychain, fakeHome), /Library/i);
+    assert.match(
+      sensitivityReasonForPath("/etc/hosts", fakeHome),
+      /system file/i,
+    );
+
+    // Missing file suggests similar names in the same folder
+    assert.throws(
+      () =>
+        resolveFileDropPaths(
+          [path.join(fakeHome, "Desktop", "report.pdf")],
+          fakeHome,
+        ),
+      /report-2026\.pdf/,
+    );
+
+    // Folder is rejected
+    assert.throws(
+      () => resolveFileDropPaths([path.join(fakeHome, "Desktop")], fakeHome),
+      /regular files/i,
+    );
+
+    // Valid safe file resolves cleanly with sensitiveReason: null
+    const resolved = resolveFileDropPaths([safeReport], fakeHome);
+    assert.equal(resolved.length, 1);
+    assert.equal(resolved[0].sensitiveReason, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("multi_click, smooth_scroll (2-axis + zoom modifiers), and phased HTML5 drag (mode: dnd)", async () => {
+  const { createMotionSession } = require("../motion.cjs");
+  let cursor = { x: 100, y: 100 };
+  let clicks = 0;
+  let strokes = 0;
+  let clock = 0;
+  const heldButtons = new Set();
+  const heldKeys = new Set();
+  const events = [];
+
+  const session = createMotionSession({
+    driver: {
+      clicks: () => clicks,
+      strokes: () => strokes,
+      typing: () => false,
+      pressing: () => heldButtons.size > 0,
+      move: (p) => {
+        cursor = p;
+        events.push(["move", Math.round(p.x), Math.round(p.y)]);
+      },
+      mouseDown: (p, btn, flags) => {
+        cursor = p;
+        clicks++;
+        heldButtons.add(btn);
+        events.push([
+          "down",
+          btn,
+          Math.round(p.x),
+          Math.round(p.y),
+          flags || 0,
+        ]);
+      },
+      mouseDrag: (p, btn, flags) => {
+        cursor = p;
+        events.push([
+          "drag",
+          btn,
+          Math.round(p.x),
+          Math.round(p.y),
+          flags || 0,
+        ]);
+      },
+      mouseUp: (p, btn, flags) => {
+        cursor = p;
+        heldButtons.delete(btn);
+        events.push(["up", btn, Math.round(p.x), Math.round(p.y), flags || 0]);
+      },
+      scroll: (dy, dx = 0, flags = 0) => {
+        events.push(["scroll2D", dy, dx, flags || 0]);
+      },
+      keyState: (k, down) => {
+        if (down) {
+          strokes++;
+          heldKeys.add(k);
+        } else {
+          heldKeys.delete(k);
+        }
+        events.push(["key", k, down]);
+      },
+    },
+    bounds: { x: 0, y: 0, width: 1000, height: 1000 },
+    cursorFn: async () => cursor,
+    frontFn: () => ({ pid: 42 }),
+    hostPid: 999,
+    signal: new AbortController().signal,
+    now: () => clock,
+    delay: async (ms) => {
+      clock += Number(ms) || 0;
+    },
+  });
+
+  // 1. Phased HTML5 drag-and-drop (mode: "dnd") includes press dwell + lift + travel + drop dwell!
+  const t0 = clock;
+  const dndSummary = await session.execute({
+    action: "drag",
+    mode: "dnd",
+    x: 200,
+    y: 200,
+    x2: 700,
+    y2: 400,
+  });
+  assert.match(dndSummary, /dnd/i);
+  assert.ok(
+    clock - t0 >= 300,
+    "DnD should include press + pickup + drop dwell",
+  );
+  assert.equal(heldButtons.size, 0);
+  const dndDrags = events.filter((e) => e[0] === "drag");
+  assert.ok(dndDrags.length >= 12);
+
+  // 2. Rapid multi_click burst (8 clicks at x,y + 3-point sequence)
+  events.length = 0;
+  const mc1 = await session.execute({
+    action: "multi_click",
+    x: 500,
+    y: 500,
+    count: 8,
+    interval_ms: 8,
+  });
+  assert.match(mc1, /x8/);
+  assert.equal(events.filter((e) => e[0] === "down").length, 8);
+  assert.equal(events.filter((e) => e[0] === "up").length, 8);
+
+  events.length = 0;
+  const mc2 = await session.execute({
+    action: "multi_click",
+    points: [
+      [100, 100],
+      [200, 200],
+      [300, 300],
+    ],
+    interval_ms: 5,
+  });
+  assert.match(mc2, /x3/);
+  assert.equal(events.filter((e) => e[0] === "down").length, 3);
+
+  // 3. Smooth 2-axis pixel scroll with Cmd zoom modifier
+  events.length = 0;
+  const ss = await session.execute({
+    action: "smooth_scroll",
+    x: 500,
+    y: 500,
+    dy: -120,
+    dx: 40,
+    modifiers: ["cmd"],
+    steps: 6,
+    duration_ms: 90,
+  });
+  assert.match(ss, /smooth_scroll/);
+  const s2d = events.filter((e) => e[0] === "scroll2D");
+  assert.equal(s2d.length, 6);
+  const sumDy = s2d.reduce((a, e) => a + e[1], 0);
+  const sumDx = s2d.reduce((a, e) => a + e[2], 0);
+  assert.equal(sumDy, -120);
+  assert.equal(sumDx, 40);
+  assert.ok(s2d.every((e) => (e[3] & (1 << 20)) !== 0));
+  assert.equal(heldKeys.size, 0);
+});
+
+test("browser normalization, Safari prompt inference, fuzzy app resolution, and synthetic event marker", () => {
+  const {
+    normalizeBrowserName,
+    inferBrowserFromPrompt,
+    resolveMacAppName,
+  } = require("../agent.cjs");
+  const nativeDriver = require("../../app/native");
+
+  assert.equal(nativeDriver.SYNTHETIC_EVENT_USER_DATA, 0x5a495021);
+  assert.equal(typeof nativeDriver.scroll2D, "function");
+
+  assert.equal(normalizeBrowserName("safari"), "Safari");
+  assert.equal(normalizeBrowserName("Chrome"), "Google Chrome");
+  assert.equal(normalizeBrowserName("auto"), null);
+  assert.equal(inferBrowserFromPrompt("Open Wikipedia in Safari"), "Safari");
+  assert.equal(
+    inferBrowserFromPrompt("Test this page in Chrome"),
+    "Google Chrome",
+  );
+  assert.equal(inferBrowserFromPrompt("Compare Safari and Chrome"), null);
+
+  assert.equal(resolveMacAppName("vscode"), "Visual Studio Code");
+  assert.equal(resolveMacAppName("Safari"), "Safari");
+  assert.equal(resolveMacAppName("settings"), "System Settings");
+  assert.equal(resolveMacAppName("Zip"), null);
+  assert.equal(resolveMacAppName("Keychain Access"), null);
+  assert.equal(resolveMacAppName("../etc/passwd"), null);
+});
+
+test("autonomous desktop file_drop triggers mandatory review on sensitive files and runs cleanly on safe files", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zip-fd-run-"));
+  const safeFile = path.join(tmpDir, "demo.txt");
+  const secretFile = path.join(tmpDir, ".env");
+  fs.writeFileSync(safeFile, "hello");
+  fs.writeFileSync(secretFile, "SECRET=1");
+
+  const hostOps = [];
+  let turn = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42 }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 500, y: 500 }),
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  try {
+    const res = await runJob(
+      {
+        text: "Drop demo.txt onto the upload box",
+        model: "fixture",
+        target: displayTarget,
+        trust: "auto",
+        hostPid: 999,
+      },
+      native,
+      async (op, arg) => {
+        hostOps.push([op, arg]);
+        if (op === "frame") return "data:image/jpeg;base64,abc";
+        if (op === "file_drop") return { accepted: true, detail: "accepted" };
+        if (op === "review") return false; // User denies sensitive drop!
+        if (op === "inference") {
+          turn++;
+          if (turn === 1) {
+            return {
+              status: 200,
+              json: {
+                choices: [
+                  {
+                    finish_reason: "tool_calls",
+                    message: {
+                      role: "assistant",
+                      tool_calls: [
+                        {
+                          id: "fd1",
+                          type: "function",
+                          function: {
+                            name: "desktop",
+                            arguments: JSON.stringify({
+                              steps: [
+                                {
+                                  action: "file_drop",
+                                  file_paths: [safeFile],
+                                  x: 500,
+                                  y: 500,
+                                },
+                              ],
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            };
+          }
+          if (turn === 2) {
+            return {
+              status: 200,
+              json: {
+                choices: [
+                  {
+                    finish_reason: "tool_calls",
+                    message: {
+                      role: "assistant",
+                      tool_calls: [
+                        {
+                          id: "fd2",
+                          type: "function",
+                          function: {
+                            name: "desktop",
+                            arguments: JSON.stringify({
+                              steps: [
+                                {
+                                  action: "file_drop",
+                                  file_paths: [secretFile],
+                                  x: 500,
+                                  y: 500,
+                                },
+                              ],
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            };
+          }
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: { role: "assistant", content: "Done." },
+                },
+              ],
+            },
+          };
+        }
+        return true;
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.fail(
+      "Should have thrown Cancelled on denied sensitive file_drop, got: " +
+        res.text,
+    );
+  } catch (err) {
+    assert.equal(err.message, "Cancelled");
+    const drops = hostOps.filter(([op]) => op === "file_drop");
+    const reviews = hostOps.filter(([op]) => op === "review");
+    assert.equal(drops.length, 1);
+    assert.equal(drops[0][1].paths[0], fs.realpathSync(safeFile));
+    assert.equal(reviews.length, 1);
+    assert.match(reviews[0][1].title, /sensitive file/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("desktop normalizes press keys[] aliases, types >200-char multi-chunk text without false takeover, and respects no_screenshot", async () => {
+  const { runJob } = require("../engine.cjs");
+  const { LocalCommands } = require("../../app/commands.js");
+  const pressed = [];
+  const typed = [];
+  let strokes = 0;
+  let frames = 0;
+  let turn = 0;
+  const longText = "alpha beta gamma delta ".repeat(14).trim();
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42, name: "Google Chrome" }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 500, y: 500 }),
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    driver: {
+      clicks: () => 0,
+      strokes: () => strokes,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: (combo) => {
+        strokes++;
+        pressed.push(combo);
+      },
+      type: (text) => {
+        const piece = Array.isArray(text) ? text.join("") : String(text);
+        strokes += piece.length;
+        typed.push(piece);
+      },
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  const res = await runJob(
+    {
+      text: "Press escape and type a paragraph",
+      model: "fixture",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+    },
+    native,
+    async (op) => {
+      if (op === "frame") {
+        frames++;
+        return "data:image/jpeg;base64,abc";
+      }
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "p1",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            no_screenshot: true,
+                            steps: [
+                              { action: "press", keys: ["esc"] },
+                              { action: "type", text: longText },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "Typed full text." },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(res.text, "Typed full text.");
+  assert.deepEqual(pressed, ["escape"]);
+  assert.equal(typed.join(""), longText);
+  assert.ok(typed.length >= 2);
+  // Only Turn-0 initial frame (no extra post-desktop capture thanks to no_screenshot: true)
+  assert.equal(frames, 1);
+});
+
+test("browser sendKeys handles case-insensitive special keys cleanly", async () => {
+  const { makeChromeBridge } = require("../agent.cjs");
+  const evals = [];
+  const bridge = makeChromeBridge(null, "Google Chrome", async (code) => {
+    evals.push(code);
+    return JSON.stringify({
+      sent: true,
+      keys: 1,
+      submit: false,
+      after_text: "ok",
+    });
+  });
+  await bridge.sendKeys({ text: "enter" });
+  assert.ok(evals.length >= 1);
+  assert.match(evals[0], /normSpecial/);
+  assert.match(evals[0], /enter:\s*\["Enter",\s*13\]/);
+});

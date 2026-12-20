@@ -12,9 +12,9 @@ const { runAutonomous, makeChromeBridge } = require("./agent.cjs");
 const local = new LocalCommands();
 const annotations = new Set(["box", "line", "label"]);
 const actVerb =
-  /^(?:do\s*:|act\s*:|open\b|launch\b|type\b|label\b|press\b|click\b|(?:double|right)[ -]click\b|move (?:the )?(?:cursor|pointer)\b|scroll\b|select\b|fill\b|go (?:to|on)\b|navigate\b|visit\b|browse\b|switch\b|search\b|tap\b|check\b|look at\b|inspect\b|read (?:my|the)\b|view\b|sort\b|change\b|set\b|turn (?:on|off)\b|rename\b|close\b|save\b|expand\b|collapse\b|play\b|beat\b|pause\b|filter\b|choose\b|copy\b|paste\b|drag\b|submit\b|add\b|send\b|delete\b|remove\b|move\b|find\b|watch\b|solve\b|write (?:in|into|on|to|a (?:python|bash|shell|swift|js|script|program|file|latex))\b|edit\b|fix\b|compile\b|recompile\b|run\b|execute\b|build\b|test\b|make\b|create\b|recreate\b|start\b|complete\b)/i;
+  /^(?:do\s*:|act\s*:|open\b|launch\b|type\b|label\b|press\b|click\b|(?:double|right)[ -]click\b|move (?:the )?(?:cursor|pointer)\b|scroll\b|select\b|fill\b|go (?:to|on)\b|navigate\b|visit\b|browse\b|switch\b|search\b|tap\b|check\b|look at\b|inspect\b|read (?:my|the)\b|view\b|sort\b|change\b|set\b|turn (?:on|off)\b|rename\b|close\b|save\b|expand\b|collapse\b|play\b|beat\b|pause\b|filter\b|choose\b|copy\b|paste\b|drag\b|draw\b|sketch\b|paint\b|doodle\b|trace\b|sign\b|hold\b|glide\b|swipe\b|scrub\b|pan\b|orbit\b|lasso\b|circle\b|underline\b|submit\b|add\b|send\b|delete\b|remove\b|move\b|find\b|watch\b|solve\b|write (?:in|into|on|to|a (?:python|bash|shell|swift|js|script|program|file|latex))\b|edit\b|fix\b|compile\b|recompile\b|run\b|execute\b|build\b|test\b|make\b|create\b|recreate\b|start\b|complete\b)/i;
 const computerCue =
-  /\b(?:chrome|tabs?|browser|discord|youtube|overleaf|human ?benchmark|gauntle|aim trainer|reaction time|chimp test|number memory|verbal memory|sequence memory|typing test|terminal|finder|notes|slack|gmail|github|website|webpage|https?:\/\/|[a-z0-9-]+\.(?:com|org|io|ai|net|edu|au|dev)\b|my screen|on screen|other apps?|my computer|python script|shell|bash|command line|recompile|cocalc|geogebra)\b/i;
+  /\b(?:chrome|safari|tabs?|browser|discord|youtube|overleaf|human ?benchmark|gauntle|geoguessr|lichess|chess|wordle|aim trainer|reaction time|chimp test|number memory|verbal memory|sequence memory|typing test|mouse clicker|cps test|devtools|terminal|finder|notes|slack|gmail|github|website|webpage|https?:\/\/|[a-z0-9-]+\.(?:com|org|io|ai|net|edu|au|dev)\b|my screen|on screen|other apps?|my computer|python script|shell|bash|command line|recompile|cocalc|geogebra|whiteboard|excalidraw|tldraw|figma|freeform|photopea|sketchpad|jspaint|draw(?:ing)?\s*(?:pad|board|app|canvas)|canvas|slider|scrubber|drop (?:the )?file)\b/i;
 const allowed = (steps) => {
   supported(steps);
   for (const s of steps) {
@@ -164,11 +164,31 @@ function describeStep(s, item) {
     return item?.name ? `Clicking "${item.name}"…` : "Clicking…";
   if (a === "double_click") return "Double-clicking…";
   if (a === "right_click") return "Right-clicking…";
+  if (a === "multi_click")
+    return `Rapid-clicking (${s.count || s.repeat || (Array.isArray(s.points) ? s.points.length : 1)}x)…`;
   if (a === "type") return "Typing…";
   if (a === "press") return "Pressing " + keyNames(s.text) + "…";
   if (a === "scroll") return s.dy >= 0 ? "Scrolling down…" : "Scrolling up…";
+  if (a === "smooth_scroll")
+    return Array.isArray(s.modifiers) && s.modifiers.length
+      ? "Zooming smoothly…"
+      : "Scrolling smoothly…";
   if (a === "open") return "Opening " + s.text + "…";
   if (a === "move") return "Moving pointer…";
+  if (a === "move_path") return "Gliding pointer…";
+  if (a === "drag")
+    return s.mode === "dnd" || s.dnd === true
+      ? "Dragging & dropping…"
+      : "Dragging…";
+  if (a === "file_drop")
+    return `Dropping ${Array.isArray(s.file_paths) ? s.file_paths.length : 1} file(s)…`;
+  if (a === "draw")
+    return `Drawing ${Array.isArray(s.strokes) ? s.strokes.length : 1} stroke${Array.isArray(s.strokes) && s.strokes.length === 1 ? "" : "s"}…`;
+  if (a === "mouse_hold") return "Holding pointer…";
+  if (a === "mouse_down") return "Pressing pointer…";
+  if (a === "mouse_up") return "Releasing pointer…";
+  if (a === "key_hold") return "Holding " + (s.text || "key") + "…";
+  if (a === "key_repeat") return "Repeating " + (s.text || "key") + "…";
   return "Working…";
 }
 async function runJob(

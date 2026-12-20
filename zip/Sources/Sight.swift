@@ -513,6 +513,7 @@ private final class ZipCursorView: NSView {
   static let tip = CGPoint(x: 28, y: 56)
   static let canvasSize = CGSize(width: 260, height: 84)
   private let arrowContainer = CALayer()
+  private let penHalo = CAShapeLayer()
   private let pillLayer = CALayer()
   private let pillText = NSTextField(labelWithString: "Zip")
 
@@ -522,10 +523,25 @@ private final class ZipCursorView: NSView {
     wantsLayer = true
     layer?.backgroundColor = NSColor.clear.cgColor
 
+    let t = Self.tip
+    let haloSize: CGFloat = 14
+    penHalo.frame = CGRect(
+      x: t.x - haloSize / 2, y: t.y - haloSize / 2, width: haloSize, height: haloSize)
+    penHalo.path = CGPath(
+      ellipseIn: CGRect(x: 0, y: 0, width: haloSize, height: haloSize), transform: nil)
+    penHalo.fillColor = NSColor.cyan.withAlphaComponent(0.32).cgColor
+    penHalo.strokeColor = NSColor.cyan.cgColor
+    penHalo.lineWidth = 2.0
+    penHalo.shadowColor = NSColor.cyan.cgColor
+    penHalo.shadowRadius = 7
+    penHalo.shadowOpacity = 0.85
+    penHalo.shadowOffset = .zero
+    penHalo.opacity = 0
+    layer?.addSublayer(penHalo)
+
     arrowContainer.frame = bounds
     let arrow = CAShapeLayer()
     let path = CGMutablePath()
-    let t = Self.tip
     path.move(to: t)
     path.addLine(to: CGPoint(x: t.x, y: t.y - 21))
     path.addLine(to: CGPoint(x: t.x + 6.2, y: t.y - 15.2))
@@ -586,6 +602,13 @@ private final class ZipCursorView: NSView {
     CATransaction.commit()
     pillText.frame = CGRect(
       x: pillFrame.minX + 10, y: pillFrame.minY + 3.5, width: pillW - 16, height: 15)
+  }
+
+  func setPenDown(_ active: Bool) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    penHalo.opacity = active ? 1.0 : 0.0
+    CATransaction.commit()
   }
 
   func ripple(strong: Bool = true) {
@@ -688,7 +711,8 @@ private final class ZipCursorView: NSView {
   }
 
   func move(
-    toGlobal point: CGPoint, kind: String = "move", label: String? = nil, fast: Bool = false
+    toGlobal point: CGPoint, kind: String = "move", label: String? = nil, fast: Bool = false,
+    continuous: Bool = false, penDown: Bool = false
   ) {
     guard Bundle.main.bundleIdentifier != "dev.zip.test" else { return }
     let targetOrigin = origin(forGlobal: point)
@@ -703,40 +727,48 @@ private final class ZipCursorView: NSView {
     }
     let (p, v) = ensurePanel(at: startPoint)
     v.updateLabel(label)
+    v.setPenDown(penDown)
     if firstShow {
       p.setFrameOrigin(origin(forGlobal: startPoint))
-      p.alphaValue = 0
+      p.alphaValue = continuous ? 1 : 0
       p.orderFrontRegardless()
       isVisible = true
     } else {
       p.orderFrontRegardless()
     }
-    let dur: TimeInterval = fast ? 0.035 : 0.17
-    let targetRect = NSRect(origin: targetOrigin, size: ZipCursorView.canvasSize)
-    NSAnimationContext.runAnimationGroup { ctx in
-      ctx.duration = dur
-      ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-      p.animator().alphaValue = 1
-      p.animator().setFrame(targetRect, display: true)
+    if continuous {
+      p.alphaValue = 1
+      p.setFrameOrigin(targetOrigin)
+    } else {
+      let dur: TimeInterval = fast ? 0.035 : 0.17
+      let targetRect = NSRect(origin: targetOrigin, size: ZipCursorView.canvasSize)
+      NSAnimationContext.runAnimationGroup { ctx in
+        ctx.duration = dur
+        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        p.animator().alphaValue = 1
+        p.animator().setFrame(targetRect, display: true)
+      }
+      let lower = kind.lowercased()
+      if lower.contains("click") || lower == "reflex" {
+        v.ripple(strong: true)
+      } else if lower == "type" || lower == "paste" || lower == "scroll" {
+        v.ripple(strong: false)
+      }
     }
-    let lower = kind.lowercased()
-    if lower.contains("click") || lower == "reflex" {
-      v.ripple(strong: true)
-    } else if lower == "type" || lower == "paste" || lower == "scroll" {
-      v.ripple(strong: false)
-    }
-    scheduleAutoHide(seconds: fast ? 2.5 : 4.5)
+    scheduleAutoHide(seconds: (fast || continuous) ? 2.5 : 4.5)
   }
 
   func move(
     normalizedX x: Double, y: Double, source: CaptureTarget?, kind: String = "click",
-    label: String? = nil, fast: Bool = false
+    label: String? = nil, fast: Bool = false, continuous: Bool = false, penDown: Bool = false
   ) {
     guard let screen = NSScreen.screens.first else { return }
     let b = source?.bounds ?? CGRect(origin: .zero, size: screen.frame.size)
     let gx = b.minX + b.width * max(0, min(1000, x)) / 1000
     let gy = b.minY + b.height * max(0, min(1000, y)) / 1000
-    move(toGlobal: CGPoint(x: gx, y: gy), kind: kind, label: label, fast: fast)
+    move(
+      toGlobal: CGPoint(x: gx, y: gy), kind: kind, label: label, fast: fast,
+      continuous: continuous, penDown: penDown)
   }
 
   private func scheduleAutoHide(seconds: Double) {
@@ -751,6 +783,7 @@ private final class ZipCursorView: NSView {
   func hide() {
     hideTimer?.cancel()
     hideTimer = nil
+    cursorView?.setPenDown(false)
     guard let p = panel, isVisible else { return }
     isVisible = false
     NSAnimationContext.runAnimationGroup(
@@ -766,6 +799,13 @@ private final class ZipCursorView: NSView {
   }
 }
 
+enum ZipSyntheticInput {
+  static let marker: Int64 = 0x5A49_5021
+  static func tag(_ event: CGEvent?) {
+    event?.setIntegerValueField(.eventSourceUserData, value: marker)
+  }
+}
+
 enum ClipboardPaste {
   @MainActor static func paste(_ text: String) async throws {
     guard AXIsProcessTrusted() else { throw SightError.denied }
@@ -776,8 +816,10 @@ enum ClipboardPaste {
     let src = CGEventSource(stateID: .hidSystemState)
     let down = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true)
     down?.flags = .maskCommand
+    ZipSyntheticInput.tag(down)
     let up = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false)
     up?.flags = .maskCommand
+    ZipSyntheticInput.tag(up)
     down?.post(tap: .cghidEventTap)
     up?.post(tap: .cghidEventTap)
     try await Task.sleep(for: .milliseconds(90))
@@ -791,12 +833,18 @@ enum ClipboardPaste {
 enum ReflexEngine {
   @MainActor static func click(at point: CGPoint) {
     let src = CGEventSource(stateID: .hidSystemState)
-    CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
-      .post(tap: .cghidEventTap)
-    CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)?
-      .post(tap: .cghidEventTap)
-    CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)?
-      .post(tap: .cghidEventTap)
+    if let m = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+      ZipSyntheticInput.tag(m)
+      m.post(tap: .cghidEventTap)
+    }
+    if let d = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
+      ZipSyntheticInput.tag(d)
+      d.post(tap: .cghidEventTap)
+    }
+    if let u = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
+      ZipSyntheticInput.tag(u)
+      u.post(tap: .cghidEventTap)
+    }
   }
 
   @MainActor static func run(
@@ -1226,5 +1274,283 @@ actor ChromeFast {
     let out = sc.executeAppleEvent(evt, error: &err)
     if err != nil { return nil }
     return out.stringValue ?? ""
+  }
+}
+
+/// Pre-compiled in-memory NSAppleScript bridge for ultra-fast Safari JS evaluation (~10-17ms).
+/// Compiles lazily on first real Safari call; never touches Safari unless explicitly invoked.
+actor SafariFast {
+  static let shared = SafariFast()
+  private var compiledEval: NSAppleScript?
+  func evalJs(_ js: String) -> String? {
+    if compiledEval == nil {
+      let src = """
+        on evalJS(jsCode)
+          tell application "Safari"
+            if (count of windows) = 0 then return ""
+            return do JavaScript jsCode in current tab of front window
+          end tell
+        end evalJS
+        """
+      let sc = NSAppleScript(source: src)
+      var err: NSDictionary?
+      guard sc?.compileAndReturnError(&err) == true else { return nil }
+      compiledEval = sc
+    }
+    guard let sc = compiledEval else { return nil }
+    let evt = NSAppleEventDescriptor(
+      eventClass: 0x6173_6372,
+      eventID: 0x7073_6272,
+      targetDescriptor: NSAppleEventDescriptor.null(),
+      returnID: AEReturnID(kAutoGenerateReturnID),
+      transactionID: AETransactionID(kAnyTransactionID))
+    evt.setParam(NSAppleEventDescriptor(string: "evaljs"), forKeyword: 0x736E_616D)
+    let params = NSAppleEventDescriptor.list()
+    params.insert(NSAppleEventDescriptor(string: js), at: 1)
+    evt.setParam(params, forKeyword: AEKeyword(keyDirectObject))
+    var err: NSDictionary?
+    let out = sc.executeAppleEvent(evt, error: &err)
+    if err != nil { return nil }
+    return out.stringValue ?? ""
+  }
+}
+
+/// Passive Escape barge-in monitor filtering out Zip's synthetic CGEvents (`0x5A495021`).
+@MainActor final class PhysicalInputGuard {
+  private static let ownPID = Int64(ProcessInfo.processInfo.processIdentifier)
+  private var globalKey: Any?
+  private var localKey: Any?
+
+  func start(onEscape: @escaping @MainActor () -> Void) {
+    stop()
+    guard Bundle.main.bundleIdentifier != "dev.zip.test" else { return }
+    globalKey = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { event in
+      guard event.keyCode == 53, !Self.isSynthetic(event) else { return }
+      Task { @MainActor in onEscape() }
+    }
+    localKey = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+      if event.keyCode == 53, !Self.isSynthetic(event) {
+        Task { @MainActor in onEscape() }
+        return nil
+      }
+      return event
+    }
+  }
+
+  func stop() {
+    if let m = globalKey { NSEvent.removeMonitor(m) }
+    if let m = localKey { NSEvent.removeMonitor(m) }
+    globalKey = nil
+    localKey = nil
+  }
+
+  private static func isSynthetic(_ event: NSEvent) -> Bool {
+    guard let cg = event.cgEvent else { return false }
+    if cg.getIntegerValueField(.eventSourceUserData) == ZipSyntheticInput.marker { return true }
+    let pid = cg.getIntegerValueField(.eventSourceUnixProcessID)
+    return pid > 0 && pid == ownPID
+  }
+}
+
+/// Zero-Finder native file drag-and-drop via NSDraggingSession (inspired by Cloudglide's FileDragSource).
+@MainActor final class FileDragSourcePanel: NSObject, NSDraggingSource {
+  enum Phase: Equatable {
+    case idle, pressed, dragging, ended(NSDragOperation)
+  }
+  private(set) var phase: Phase = .idle
+  private let fileURLs: [URL]
+  private let panel: NSPanel
+  private static let side: CGFloat = 56
+
+  init(fileURLs: [URL], center: CGPoint) {
+    self.fileURLs = fileURLs
+    let primaryH = NSScreen.screens.first?.frame.height ?? 900
+    let origin = NSPoint(x: center.x - Self.side / 2, y: primaryH - center.y - Self.side / 2)
+    panel = NSPanel(
+      contentRect: NSRect(origin: origin, size: NSSize(width: Self.side, height: Self.side)),
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    super.init()
+    panel.isReleasedWhenClosed = false
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = false
+    panel.level = .screenSaver
+    panel.hidesOnDeactivate = false
+    panel.becomesKeyOnlyIfNeeded = true
+    panel.ignoresMouseEvents = false
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+    panel.setAccessibilityElement(false)
+    let view = FileDragView(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
+    view.icon = NSWorkspace.shared.icon(forFile: fileURLs.first?.path ?? "/")
+    view.onPress = { [weak self] in if self?.phase == .idle { self?.phase = .pressed } }
+    view.onDrag = { [weak self] ev, v in self?.beginSession(with: ev, from: v) }
+    panel.contentView = view
+  }
+
+  func show() { panel.orderFrontRegardless() }
+  func close() {
+    panel.orderOut(nil)
+    panel.close()
+  }
+
+  private func beginSession(with event: NSEvent, from view: NSView) {
+    guard phase == .idle || phase == .pressed else { return }
+    let sz = NSSize(width: 48, height: 48)
+    let items: [NSDraggingItem] = fileURLs.enumerated().map { idx, url in
+      let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+      let shift = CGFloat(min(idx, 4)) * 4
+      let frame = NSRect(
+        x: view.bounds.midX - sz.width / 2 + shift, y: view.bounds.midY - sz.height / 2 - shift,
+        width: sz.width, height: sz.height)
+      let img = NSWorkspace.shared.icon(forFile: url.path)
+      img.size = sz
+      item.setDraggingFrame(frame, contents: img)
+      return item
+    }
+    let session = view.beginDraggingSession(with: items, event: event, source: self)
+    session.animatesToStartingPositionsOnCancelOrFail = false
+    session.draggingFormation = .pile
+    phase = .dragging
+  }
+
+  func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+    context == .outsideApplication ? [.copy, .link, .generic] : []
+  }
+  func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+    phase = .dragging
+    panel.alphaValue = 0
+    panel.ignoresMouseEvents = true
+  }
+  func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+    phase = .ended(operation)
+  }
+  func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }
+}
+
+@MainActor private final class FileDragView: NSView {
+  var icon: NSImage?
+  var onPress: (() -> Void)?
+  var onDrag: ((NSEvent, NSView) -> Void)?
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override func draw(_ dirtyRect: NSRect) {
+    NSColor.black.withAlphaComponent(0.28).setFill()
+    NSBezierPath(roundedRect: bounds, xRadius: 12, yRadius: 12).fill()
+    guard let icon else { return }
+    icon.draw(in: NSRect(x: bounds.midX - 22, y: bounds.midY - 22, width: 44, height: 44))
+  }
+  override func mouseDown(with event: NSEvent) { onPress?() }
+  override func mouseDragged(with event: NSEvent) { onDrag?(event, self) }
+}
+
+enum FileDragHelper {
+  @MainActor static func drop(
+    paths: [String], x: Double, y: Double, fromX: Double?, fromY: Double?, source: CaptureTarget
+  ) async throws -> Packet {
+    guard AXIsProcessTrusted() else { throw SightError.denied }
+    let urls = paths.map { URL(fileURLWithPath: $0) }
+    guard !urls.isEmpty else { return ["accepted": false, "detail": "No files provided."] }
+    let b = source.bounds
+    let target = CGPoint(
+      x: b.minX + b.width * max(0, min(1000, x)) / 1000,
+      y: b.minY + b.height * max(0, min(1000, y)) / 1000)
+    let start: CGPoint
+    if let fx = fromX, let fy = fromY {
+      start = CGPoint(
+        x: b.minX + b.width * max(0, min(1000, fx)) / 1000,
+        y: b.minY + b.height * max(0, min(1000, fy)) / 1000)
+    } else {
+      let roomLeft = target.x - b.minX
+      let sx = roomLeft >= 184 ? target.x - 160 : min(b.maxX - 28, target.x + 160)
+      start = CGPoint(x: max(b.minX + 28, sx), y: max(b.minY + 28, min(b.maxY - 28, target.y)))
+    }
+    let panel = FileDragSourcePanel(fileURLs: urls, center: start)
+    panel.show()
+    defer { panel.close() }
+    try await Task.sleep(for: .milliseconds(80))
+    let evSrc = CGEventSource(stateID: .privateState)
+    evSrc?.userData = ZipSyntheticInput.marker
+    func post(_ type: CGEventType, _ pt: CGPoint, prev: CGPoint? = nil) {
+      guard let ev = CGEvent(mouseEventSource: evSrc, mouseType: type, mouseCursorPosition: pt, mouseButton: .left) else { return }
+      if let prev {
+        ev.setIntegerValueField(.mouseEventDeltaX, value: Int64((pt.x - prev.x).rounded()))
+        ev.setIntegerValueField(.mouseEventDeltaY, value: Int64((pt.y - prev.y).rounded()))
+      }
+      ev.setIntegerValueField(.mouseEventClickState, value: 1)
+      ZipSyntheticInput.tag(ev)
+      ev.post(tap: .cghidEventTap)
+    }
+    var pressed = false
+    var lastPt = start
+    do {
+      post(.mouseMoved, start)
+      try await Task.sleep(for: .milliseconds(50))
+      post(.leftMouseDown, start)
+      pressed = true
+      try await Task.sleep(for: .milliseconds(110))
+      let dist = hypot(target.x - start.x, target.y - start.y)
+      let ux = dist >= 1 ? (target.x - start.x) / dist : 1
+      let uy = dist >= 1 ? (target.y - start.y) / dist : 0
+      for (i, d) in [2.0, 4.0, 7.0, 11.0].enumerated() {
+        try Task.checkCancellation()
+        let pt = CGPoint(x: start.x + ux * min(d, dist * 0.4), y: start.y + uy * min(d, dist * 0.4))
+        post(.leftMouseDragged, pt, prev: lastPt)
+        lastPt = pt
+        try await Task.sleep(for: .milliseconds(i == 3 ? 140 : 16))
+      }
+      let steps = max(12, min(48, Int((dist / 18).rounded(.up))))
+      let liftEnd = lastPt
+      for i in 1...steps {
+        try Task.checkCancellation()
+        let t = Double(i) / Double(steps)
+        let e = t * t * t * (t * (t * 6 - 15) + 10)
+        let pt = i == steps ? target : CGPoint(
+          x: liftEnd.x + (target.x - liftEnd.x) * e,
+          y: liftEnd.y + (target.y - liftEnd.y) * e)
+        post(.leftMouseDragged, pt, prev: lastPt)
+        lastPt = pt
+        try await Task.sleep(for: .milliseconds(9))
+      }
+      for (ox, oy) in [(3.0, 0.0), (0.0, 3.0), (-3.0, 0.0), (0.0, -3.0), (2.0, 2.0), (0.0, 0.0)] {
+        try Task.checkCancellation()
+        let pt = CGPoint(x: target.x + ox, y: target.y + oy)
+        post(.leftMouseDragged, pt, prev: lastPt)
+        lastPt = pt
+        try await Task.sleep(for: .milliseconds(45))
+      }
+      try await Task.sleep(for: .milliseconds(240))
+      post(.leftMouseUp, target)
+      pressed = false
+    } catch {
+      if pressed {
+        if panel.phase == .dragging {
+          for down in [true, false] {
+            if let esc = CGEvent(keyboardEventSource: evSrc, virtualKey: 53, keyDown: down) {
+              ZipSyntheticInput.tag(esc)
+              esc.post(tap: .cghidEventTap)
+            }
+          }
+          try? await Task.sleep(for: .milliseconds(60))
+        }
+        post(.leftMouseUp, lastPt)
+      }
+      throw error
+    }
+    let deadline = ProcessInfo.processInfo.systemUptime + 1.8
+    var op: NSDragOperation?
+    while ProcessInfo.processInfo.systemUptime < deadline {
+      if case .ended(let resultOp) = panel.phase {
+        op = resultOp
+        break
+      }
+      try? await Task.sleep(for: .milliseconds(15))
+    }
+    let accepted = (op != nil && !(op?.isEmpty ?? true))
+    return [
+      "accepted": accepted,
+      "operation": op?.rawValue ?? 0,
+      "detail": accepted
+        ? "Dropped \(urls.count) file(s); target accepted the drop."
+        : "Target rejected the file drop (make sure a drop zone is visible or use the file picker).",
+    ]
   }
 }
