@@ -200,6 +200,7 @@ enum Compose {
   var transport = Provider.remote
   let picker = WindowPicker()
   let guide = Guide()
+  let cursor = ZipCursor()
   let voice = Voice()
   let live = Live()
   var pausedInput: String?
@@ -397,6 +398,7 @@ enum Compose {
     stream = ""
     current = ""
     guide.dismiss()
+    cursor.hide()
     hudActive = false
     hudText = ""
     stepCount = 0

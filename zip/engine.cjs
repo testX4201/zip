@@ -574,9 +574,12 @@ function serve() {
       Promise.resolve()
         .then(() => {
           if (act === "list_tabs") return bridge.listTabs();
-          if (act === "switch_tab") return bridge.switchTab(m);
-          if (act === "open_url") return bridge.openUrl(m);
+          if (act === "switch_tab")
+            return bridge.switchTab({ ...m, focus: m.focus === true });
+          if (act === "open_url")
+            return bridge.openUrl({ ...m, focus: m.focus === true });
           if (act === "close_tab") return bridge.closeTab(m);
+          if (act === "focus") return bridge.focusChrome(m.window || 1);
           if (act === "read_page") return bridge.readPage();
           if (act === "eval_js") return bridge.evalJs(m.code);
           throw Error("Unknown chrome action");

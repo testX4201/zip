@@ -509,6 +509,260 @@ extension Guide {
   }
 }
 
+private final class ZipCursorView: NSView {
+  static let tip = CGPoint(x: 28, y: 56)
+  static let canvasSize = CGSize(width: 260, height: 84)
+  private let arrowContainer = CALayer()
+  private let pillLayer = CALayer()
+  private let pillText = NSTextField(labelWithString: "Zip")
+
+  @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+  init() {
+    super.init(frame: NSRect(origin: .zero, size: Self.canvasSize))
+    wantsLayer = true
+    layer?.backgroundColor = NSColor.clear.cgColor
+
+    arrowContainer.frame = bounds
+    let arrow = CAShapeLayer()
+    let path = CGMutablePath()
+    let t = Self.tip
+    path.move(to: t)
+    path.addLine(to: CGPoint(x: t.x, y: t.y - 21))
+    path.addLine(to: CGPoint(x: t.x + 6.2, y: t.y - 15.2))
+    path.addLine(to: CGPoint(x: t.x + 16.5, y: t.y - 14.5))
+    path.closeSubpath()
+    arrow.path = path
+    arrow.fillColor = NSColor(calibratedRed: 0.14, green: 0.52, blue: 1.0, alpha: 1.0).cgColor
+    arrow.strokeColor = NSColor.white.cgColor
+    arrow.lineWidth = 2.0
+    arrow.lineJoin = .round
+    arrow.lineCap = .round
+    arrow.shadowColor = NSColor(calibratedRed: 0.08, green: 0.65, blue: 1.0, alpha: 1.0).cgColor
+    arrow.shadowRadius = 7
+    arrow.shadowOpacity = 0.72
+    arrow.shadowOffset = CGSize(width: 0, height: -1)
+    arrowContainer.addSublayer(arrow)
+    layer?.addSublayer(arrowContainer)
+
+    pillLayer.cornerRadius = 11
+    pillLayer.backgroundColor =
+      NSColor(calibratedRed: 0.07, green: 0.42, blue: 0.96, alpha: 0.92).cgColor
+    pillLayer.borderWidth = 1.0
+    pillLayer.borderColor = NSColor.white.withAlphaComponent(0.36).cgColor
+    pillLayer.shadowColor = NSColor.black.cgColor
+    pillLayer.shadowRadius = 6
+    pillLayer.shadowOpacity = 0.34
+    pillLayer.shadowOffset = CGSize(width: 0, height: -1.5)
+    layer?.addSublayer(pillLayer)
+
+    pillText.font = .systemFont(ofSize: 11, weight: .semibold)
+    pillText.textColor = .white
+    pillText.lineBreakMode = .byTruncatingTail
+    pillText.alignment = .left
+    addSubview(pillText)
+    updateLabel(nil)
+  }
+
+  func updateLabel(_ raw: String?) {
+    let cleaned = (raw ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: "\n", with: " ")
+    let display: String
+    if cleaned.isEmpty || cleaned.lowercased() == "working" || cleaned.lowercased() == "working…" {
+      display = "Zip"
+    } else {
+      display = "Zip · " + String(cleaned.prefix(24))
+    }
+    pillText.stringValue = display
+    let measured = (display as NSString).size(withAttributes: [
+      .font: NSFont.systemFont(ofSize: 11, weight: .semibold)
+    ])
+    let pillW = min(204, max(38, ceil(measured.width) + 18))
+    let pillFrame = CGRect(x: 42, y: 18, width: pillW, height: 22)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    pillLayer.frame = pillFrame
+    CATransaction.commit()
+    pillText.frame = CGRect(x: pillFrame.minX + 9, y: pillFrame.minY + 3.5, width: pillW - 18, height: 15)
+  }
+
+  func ripple(strong: Bool = true) {
+    let t = Self.tip
+    for i in 0..<(strong ? 2 : 1) {
+      let ring = CAShapeLayer()
+      let base: CGFloat = i == 0 ? 22 : 14
+      ring.frame = CGRect(x: t.x - base / 2, y: t.y - base / 2, width: base, height: base)
+      ring.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: base, height: base), transform: nil)
+      ring.fillColor = NSColor.systemBlue.withAlphaComponent(i == 0 ? 0.16 : 0.28).cgColor
+      ring.strokeColor = (i == 0 ? NSColor.systemBlue : NSColor.cyan).cgColor
+      ring.lineWidth = i == 0 ? 2.4 : 1.8
+      layer?.insertSublayer(ring, below: arrowContainer)
+
+      let grow = CABasicAnimation(keyPath: "transform.scale")
+      grow.fromValue = 0.35
+      grow.toValue = strong ? (i == 0 ? 2.0 : 1.55) : 1.35
+      grow.duration = strong ? 0.38 : 0.26
+      grow.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
+      let fade = CABasicAnimation(keyPath: "opacity")
+      fade.fromValue = 0.95
+      fade.toValue = 0.0
+      fade.duration = strong ? 0.38 : 0.26
+      fade.fillMode = .forwards
+      fade.isRemovedOnCompletion = false
+
+      CATransaction.begin()
+      CATransaction.setCompletionBlock { ring.removeFromSuperlayer() }
+      ring.add(grow, forKey: "zip.cursor.grow")
+      ring.add(fade, forKey: "zip.cursor.fade")
+      CATransaction.commit()
+    }
+    if strong {
+      let tap = CAKeyframeAnimation(keyPath: "transform.scale")
+      tap.values = [1.0, 0.86, 1.0]
+      tap.keyTimes = [0, 0.42, 1.0]
+      tap.duration = 0.15
+      arrowContainer.anchorPoint = CGPoint(
+        x: t.x / bounds.width, y: t.y / bounds.height)
+      arrowContainer.position = t
+      arrowContainer.add(tap, forKey: "zip.cursor.tap")
+    }
+  }
+}
+
+@MainActor final class ZipCursor {
+  private var panel: NSPanel?
+  private var cursorView: ZipCursorView?
+  private var hideTimer: Task<Void, Never>?
+  private var isVisible = false
+
+  private func origin(forGlobal point: CGPoint) -> NSPoint {
+    let mainH = NSScreen.screens.first?.frame.height ?? 900
+    return NSPoint(
+      x: round(point.x - ZipCursorView.tip.x),
+      y: round((mainH - point.y) - ZipCursorView.tip.y))
+  }
+
+  private func ensurePanel(at startPoint: CGPoint) -> (NSPanel, ZipCursorView) {
+    if let panel, let cursorView { return (panel, cursorView) }
+    let view = ZipCursorView()
+    let rect = NSRect(origin: origin(forGlobal: startPoint), size: ZipCursorView.canvasSize)
+    let p = NSPanel(
+      contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
+      defer: false)
+    p.ignoresMouseEvents = true
+    p.hidesOnDeactivate = false
+    p.isReleasedWhenClosed = false
+    p.level = .screenSaver
+    p.isOpaque = false
+    p.backgroundColor = .clear
+    p.hasShadow = false
+    p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    p.contentView = view
+    p.alphaValue = 0
+    self.panel = p
+    self.cursorView = view
+    return (p, view)
+  }
+
+  func wake(label: String? = nil) {
+    guard Bundle.main.bundleIdentifier != "dev.zip.test" else { return }
+    let mouse = NSEvent.mouseLocation
+    let mainH = NSScreen.screens.first?.frame.height ?? 900
+    let start = CGPoint(x: mouse.x + 18, y: (mainH - mouse.y) + 18)
+    let (p, v) = ensurePanel(at: start)
+    v.updateLabel(label)
+    if !isVisible {
+      p.setFrameOrigin(origin(forGlobal: start))
+      p.alphaValue = 0
+      p.orderFrontRegardless()
+      isVisible = true
+      NSAnimationContext.runAnimationGroup { ctx in
+        ctx.duration = 0.14
+        p.animator().alphaValue = 1
+      }
+    }
+    scheduleAutoHide(seconds: 6.0)
+  }
+
+  func move(
+    toGlobal point: CGPoint, kind: String = "move", label: String? = nil, fast: Bool = false
+  ) {
+    guard Bundle.main.bundleIdentifier != "dev.zip.test" else { return }
+    let targetOrigin = origin(forGlobal: point)
+    let firstShow = !isVisible
+    let startPoint: CGPoint
+    if firstShow {
+      let mouse = NSEvent.mouseLocation
+      let mainH = NSScreen.screens.first?.frame.height ?? 900
+      startPoint = CGPoint(x: mouse.x, y: mainH - mouse.y)
+    } else {
+      startPoint = point
+    }
+    let (p, v) = ensurePanel(at: startPoint)
+    v.updateLabel(label)
+    if firstShow {
+      p.setFrameOrigin(origin(forGlobal: startPoint))
+      p.alphaValue = 0
+      p.orderFrontRegardless()
+      isVisible = true
+    } else {
+      p.orderFrontRegardless()
+    }
+    let dur: TimeInterval = fast ? 0.035 : 0.17
+    NSAnimationContext.runAnimationGroup { ctx in
+      ctx.duration = dur
+      ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      p.animator().alphaValue = 1
+      p.animator().setFrameOrigin(targetOrigin)
+    }
+    let lower = kind.lowercased()
+    if lower.contains("click") || lower == "reflex" {
+      v.ripple(strong: true)
+    } else if lower == "type" || lower == "paste" || lower == "scroll" {
+      v.ripple(strong: false)
+    }
+    scheduleAutoHide(seconds: fast ? 2.5 : 4.5)
+  }
+
+  func move(
+    normalizedX x: Double, y: Double, source: CaptureTarget?, kind: String = "click",
+    label: String? = nil, fast: Bool = false
+  ) {
+    guard let screen = NSScreen.screens.first else { return }
+    let b = source?.bounds ?? CGRect(origin: .zero, size: screen.frame.size)
+    let gx = b.minX + b.width * max(0, min(1000, x)) / 1000
+    let gy = b.minY + b.height * max(0, min(1000, y)) / 1000
+    move(toGlobal: CGPoint(x: gx, y: gy), kind: kind, label: label, fast: fast)
+  }
+
+  private func scheduleAutoHide(seconds: Double) {
+    hideTimer?.cancel()
+    hideTimer = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
+      guard !Task.isCancelled else { return }
+      self?.hide()
+    }
+  }
+
+  func hide() {
+    hideTimer?.cancel()
+    hideTimer = nil
+    guard let p = panel, isVisible else { return }
+    isVisible = false
+    NSAnimationContext.runAnimationGroup(
+      { ctx in
+        ctx.duration = 0.18
+        p.animator().alphaValue = 0
+      },
+      completionHandler: {
+        Task { @MainActor in
+          if !self.isVisible { p.orderOut(nil) }
+        }
+      })
+  }
+}
+
 enum ClipboardPaste {
   @MainActor static func paste(_ text: String) async throws {
     guard AXIsProcessTrusted() else { throw SightError.denied }
@@ -543,7 +797,8 @@ enum ReflexEngine {
   }
 
   @MainActor static func run(
-    mode: String, roi: CGRect, count: Int, maxMs: Int, trigger: String, target: CaptureTarget
+    mode: String, roi: CGRect, count: Int, maxMs: Int, trigger: String, target: CaptureTarget,
+    onClick: (@MainActor (CGPoint) -> Void)? = nil
   ) async throws -> Packet {
     guard AXIsProcessTrusted() else { throw SightError.denied }
     let (displayID, filter) = try await Snapshot.displayFilter(for: target.displayID)
@@ -596,6 +851,7 @@ enum ReflexEngine {
               matched = avg.g > 110 && avg.g > avg.r + 35 && avg.g > avg.b + 20
             }
             if matched {
+              onClick?(center)
               click(at: center)
               let ms = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
               latencies.append(ms)
@@ -647,6 +903,7 @@ enum ReflexEngine {
           continue
         }
         misses = 0
+        onClick?(pt)
         click(at: pt)
         lastHit = pt
         clicks += 1

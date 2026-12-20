@@ -1054,3 +1054,154 @@ test("autonomous mode recovers from finish_reason length and dispatches browser 
     ["read_page"],
   ]);
 });
+
+test("browser switch_tab/open_url focus Chrome by default and browser click/type emit cursor coordinates", async () => {
+  const calls = [];
+  const events = [];
+  let inf = 0;
+  const native = {
+    front: () => ({ pid: 100 }),
+    focus: () => null,
+    controls: () => null,
+    cursor: () => ({ x: 10, y: 10 }),
+    permitted: () => true,
+    chrome: {
+      listTabs: async () => [],
+      switchTab: async (a) => {
+        calls.push(["switch_tab", a.query, a.focus]);
+        return { switched: true, title: "Discord", url: "https://discord.com" };
+      },
+      openUrl: async (a) => {
+        calls.push(["open_url", a.url, a.focus]);
+        return { opened: true, url: a.url };
+      },
+      clickEl: async () => ({
+        clicked: true,
+        text: "Recompile",
+        screen_x: 640,
+        screen_y: 220,
+      }),
+      typeEl: async () => ({
+        typed: true,
+        length: 5,
+        screen_x: 420,
+        screen_y: 380,
+      }),
+    },
+    driver: {
+      strokes: () => 0,
+      clicks: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+  const res = await runJob(
+    {
+      text: "Open Discord and click Recompile",
+      model: "fixture",
+      target: null,
+      trust: "auto",
+      hostPid: 999,
+    },
+    native,
+    async (op) => {
+      if (op === "inference") {
+        inf++;
+        if (inf === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "c1",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "switch_tab",
+                            query: "discord",
+                          }),
+                        },
+                      },
+                      {
+                        id: "c2",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "open_url",
+                            url: "https://example.com",
+                          }),
+                        },
+                      },
+                      {
+                        id: "c3",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "click",
+                            text: "Recompile",
+                          }),
+                        },
+                      },
+                      {
+                        id: "c4",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "type",
+                            selector: ".cm-content",
+                            text: "hello",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "Opened Discord." },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+    (op, payload) => events.push([op, payload]),
+  );
+  assert.equal(res.text, "Opened Discord.");
+  assert.deepEqual(calls, [
+    ["switch_tab", "discord", true],
+    ["open_url", "https://example.com", true],
+  ]);
+  const cursorEvents = events
+    .filter(([op]) => op === "cursor")
+    .map(([, p]) => p);
+  assert.deepEqual(cursorEvents, [
+    { screen_x: 640, screen_y: 220, kind: "click", label: "Recompile" },
+    { screen_x: 420, screen_y: 380, kind: "type", label: "Typing…" },
+  ]);
+});

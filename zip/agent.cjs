@@ -158,7 +158,11 @@ function makeChromeBridge() {
             set w to window wIdx
             set prevIdx to active tab index of w
             set active tab index of w to tIdx
-            if doFocus is "1" then activate
+            if doFocus is "1" then
+              if minimized of w is true then set minimized of w to false
+              set index of w to 1
+              activate
+            end if
             set tTitle to title of active tab of w
             set tUrl to URL of active tab of w
             set preview to ""
@@ -167,8 +171,19 @@ function makeChromeBridge() {
                 set preview to execute active tab of w javascript jsCode
               end try
             end if
-            return (prevIdx as text) & (character id 31) & tTitle & (character id 31) & tUrl & (character id 31) & preview
+            set resStr to (prevIdx as text) & (character id 31) & tTitle & (character id 31) & tUrl & (character id 31) & preview
           end tell
+          if doFocus is "1" then
+            try
+              tell application "System Events"
+                tell process "Google Chrome"
+                  set frontmost to true
+                  perform action "AXRaise" of front window
+                end tell
+              end tell
+            end try
+          end if
+          return resStr
         end run
       `;
       const raw = await osa(script, [
@@ -260,7 +275,11 @@ function makeChromeBridge() {
           else
             set t to make new tab at end of tabs of w with properties {URL:targetUrl}
           end if
-          if doFocus is "1" then activate
+          if doFocus is "1" then
+            if minimized of w is true then set minimized of w to false
+            set index of w to 1
+            activate
+          end if
           repeat waitSteps times
             delay 0.15
             if loading of t is false then exit repeat
@@ -271,8 +290,19 @@ function makeChromeBridge() {
               set preview to execute t javascript jsCode
             end try
           end if
-          return (active tab index of w as text) & (character id 31) & (id of t as text) & (character id 31) & (title of t) & (character id 31) & preview
+          set resStr to (active tab index of w as text) & (character id 31) & (id of t as text) & (character id 31) & (title of t) & (character id 31) & preview
         end tell
+        if doFocus is "1" then
+          try
+            tell application "System Events"
+              tell process "Google Chrome"
+                set frontmost to true
+                perform action "AXRaise" of front window
+              end tell
+            end tell
+          end try
+        end if
+        return resStr
       end run
     `;
     const res = await osa(
@@ -340,15 +370,62 @@ function makeChromeBridge() {
     ]);
     return { status: out };
   }
-  async function focusChrome() {
+  async function focusChrome(win = 1) {
     await osa(
-      `tell application "Google Chrome"
-        activate
-      end tell`,
-      [],
+      `on run argv
+        set wIdx to (item 1 of argv) as integer
+        tell application "Google Chrome"
+          if (count of windows) >= wIdx then
+            set w to window wIdx
+            if minimized of w is true then set minimized of w to false
+            set index of w to 1
+          end if
+          activate
+        end tell
+        try
+          tell application "System Events"
+            tell process "Google Chrome"
+              set frontmost to true
+              perform action "AXRaise" of front window
+            end tell
+          end tell
+        end try
+      end run`,
+      [Math.max(1, Number(win) || 1)],
       5000,
     );
     return { focused: true };
+  }
+  async function evalJsWithBounds(code, timeout = 8000, maxChars = 10000) {
+    if (!code || typeof code !== "string") throw Error("Missing JS code.");
+    const wrapped = wrapJs(code);
+    const script = `
+      on run argv
+        set jsCode to item 1 of argv
+        tell application "Google Chrome"
+          if (count of windows) = 0 then return "0,0,0,0" & (character id 31) & "ERR: no Chrome window"
+          set w to front window
+          set b to bounds of w
+          set bStr to (item 1 of b as text) & "," & (item 2 of b as text) & "," & (item 3 of b as text) & "," & (item 4 of b as text)
+          set outStr to execute active tab of w javascript jsCode
+          return bStr & (character id 31) & outStr
+        end tell
+      end run
+    `;
+    const res = await osa(script, [wrapped], timeout);
+    const sep = res.indexOf("\x1f");
+    const bPart = sep >= 0 ? res.slice(0, sep) : "0,0,0,0";
+    const out = sep >= 0 ? res.slice(sep + 1) : res;
+    const nums = bPart.split(",").map(Number);
+    const bounds =
+      nums.length === 4 && nums.every(Number.isFinite)
+        ? { x: nums[0], y: nums[1], w: nums[2] - nums[0], h: nums[3] - nums[1] }
+        : null;
+    return {
+      bounds,
+      raw:
+        out.length > maxChars ? out.slice(0, maxChars) + "…[truncated]" : out,
+    };
   }
   async function evalJs(code, timeout = 8000, maxChars = 10000) {
     if (!code || typeof code !== "string") throw Error("Missing JS code.");
@@ -397,7 +474,9 @@ function makeChromeBridge() {
         const hit = visibleBox(el) || { node: el, r: el.getBoundingClientRect() };
         hit.node.scrollIntoView({ block: "center", inline: "center" });
         const r = hit.node.getBoundingClientRect();
-        const opts = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width/2, clientY: r.top + r.height/2, button: 0, buttons: 1, isPrimary: true, pointerId: 1, pointerType: "mouse" };
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1, isPrimary: true, pointerId: 1, pointerType: "mouse" };
         const upOpts = { ...opts, buttons: 0 };
         for (let i = 0; i < times; i++) {
           hit.node.dispatchEvent(new PointerEvent("pointerdown", opts));
@@ -408,15 +487,17 @@ function makeChromeBridge() {
           else hit.node.dispatchEvent(new MouseEvent("click", upOpts));
         }
         if (typeof el.focus === "function") el.focus();
+        return { cx: Math.round(cx), cy: Math.round(cy), chrome_top: Math.max(60, Math.round((window.outerHeight || 0) - (window.innerHeight || 0))) };
       };
       if (batch.length) {
         let hitCount = 0;
+        let lastPt = null;
         for (const s of batch) {
           let el = null;
           try { el = document.querySelector(s); } catch {}
-          if (el) { fireClick(el, nClicks); hitCount++; }
+          if (el) { lastPt = fireClick(el, nClicks); hitCount++; }
         }
-        return { clicked: hitCount > 0, count: hitCount, requested: batch.length };
+        return { clicked: hitCount > 0, count: hitCount, requested: batch.length, ...(lastPt || {}) };
       }
       let el = null;
       if (sel) {
@@ -444,15 +525,21 @@ function makeChromeBridge() {
         el = matchExact(overlayPrimary) || matchPartial(overlayPrimary) || matchExact(primary) || matchPartial(primary) || matchExact(secondary) || matchPartial(secondary);
       }
       if (!el) return { clicked: false, error: "Element not found" };
-      fireClick(el, nClicks);
-      return { clicked: true, clicks: nClicks, tag: el.tagName.toLowerCase(), text: (el.innerText || "").trim().slice(0, 60) };
+      const pt = fireClick(el, nClicks);
+      return { clicked: true, clicks: nClicks, tag: el.tagName.toLowerCase(), text: (el.innerText || "").trim().slice(0, 60), ...pt };
     `;
-    const raw = await evalJs(js);
+    const { bounds, raw } = await evalJsWithBounds(js);
     let parsed;
     try {
       parsed = JSON.parse(raw);
     } catch {
       return { raw };
+    }
+    if (bounds && parsed?.cx != null && parsed?.cy != null) {
+      parsed.screen_x = Math.round(bounds.x + parsed.cx);
+      parsed.screen_y = Math.round(
+        bounds.y + (parsed.chrome_top || 88) + parsed.cy,
+      );
     }
     if (parsed?.clicked && wait_ms > 0) {
       await pause(Math.min(1000, Number(wait_ms) || 120));
@@ -562,20 +649,30 @@ function makeChromeBridge() {
         el.dispatchEvent(new KeyboardEvent("keyup", ev));
         if (el.form && typeof el.form.requestSubmit === "function") el.form.requestSubmit();
       }
+      const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
       return {
         typed: true,
         tag: el.tagName.toLowerCase(),
         method,
         length: val.length,
+        cx: r.width > 1 ? Math.round(r.left + Math.min(r.width / 2, 180)) : null,
+        cy: r.height > 1 ? Math.round(r.top + Math.min(r.height / 2, 48)) : null,
+        chrome_top: Math.max(60, Math.round((window.outerHeight || 0) - (window.innerHeight || 0))),
         preview: ("value" in el && el.tagName !== "DIV" ? String(el.value) : (el.innerText || "")).slice(0, 180)
       };
     `;
-    const raw = await evalJs(js);
+    const { bounds, raw } = await evalJsWithBounds(js);
     let parsed;
     try {
       parsed = JSON.parse(raw);
     } catch {
       return { raw };
+    }
+    if (bounds && parsed?.cx != null && parsed?.cy != null) {
+      parsed.screen_x = Math.round(bounds.x + parsed.cx);
+      parsed.screen_y = Math.round(
+        bounds.y + (parsed.chrome_top || 88) + parsed.cy,
+      );
     }
     if (parsed?.typed && submit) {
       await pause(140);
@@ -930,7 +1027,7 @@ function buildSystemPrompt(memoryObj, chromeTabsSummary, wholeScreen) {
       : "The selected window and desktop tools are in scope. ") +
     "Work independently end-to-end without asking unnecessary permission — proceed directly through multi-step loops until the user's goal is completely finished and verified.\n" +
     "Tools & speed strategy:\n" +
-    "1. For Chrome tasks (Discord, YouTube, Overleaf, Human Benchmark, Gauntle, web pages): use `browser` first! `switch_tab` / `open_url` / `click` return updated page text (`text` / `after_text`) immediately, so turn-based games & navigation take 1 turn per move. Use `read_page` to see CSS selectors (`sel`) and buttons.\n" +
+    "1. For Chrome tasks (Discord, YouTube, Overleaf, Human Benchmark, Gauntle, web pages): use `browser` first! `switch_tab` and `open_url` automatically bring Chrome onto the user's screen (even across macOS Spaces) and return updated page text (`text` / `after_text`) immediately, so turn-based games & navigation take 1 turn per move. When the user asks to open, show, or switch to a site/tab (even if it's already active), call `browser(switch_tab)` or `browser(focus)` so the user visibly sees it on screen. Use `read_page` to see CSS selectors (`sel`) and buttons.\n" +
     "2. For typing code/LaTeX/multi-line text (e.g. Overleaf): click/focus the editor and use `desktop` with `action:'paste'` (instant Cmd+V, avoids auto-bracket corruption) or `browser(type/eval_js)`.\n" +
     "3. For fast reaction/aim/puzzle games (Human Benchmark Aim Trainer, Reaction Time, Verbal Memory, Gauntle): use `reflex` (`bullseye_track`, `color_wait`, `vlm_roi` on screen, or `dom_track` with a CSS selector like `[data-aim-target]` in Chrome) for sub-200ms target clicks, and `browser(click)` + `memory` for fast turn-based memory/word/logic games.\n" +
     "4. Use `shell` for local code execution, Python calculations, file checks, or verifying LaTeX/scripts.\n" +
@@ -1103,9 +1200,17 @@ async function runAutonomous(
       if (needsReview) {
         await review(s, null);
         await host("activate", { step: s, fast: true });
-      } else if (s.x != null && (a.includes("click") || a === "scroll")) {
-        // Non-blocking pulse! Zero artificial sleep!
-        emit("pulse", { x: s.x, y: s.y, label: describeStep(s, null) });
+      } else if (
+        s.x != null &&
+        (a.includes("click") || a === "scroll" || a === "move" || a === "drag")
+      ) {
+        // Non-blocking Zip cursor move + ripple! Zero artificial sleep!
+        emit("pulse", {
+          x: s.x,
+          y: s.y,
+          kind: a,
+          label: describeStep(s, null),
+        });
       }
       const initialClicks = native.driver.clicks();
       const initialStrokes = native.driver.strokes();
@@ -1308,6 +1413,13 @@ async function runAutonomous(
       const gx = roi.x + (roi.w * Math.max(0, Math.min(1000, parsed.x))) / 1000;
       const gy = roi.y + (roi.h * Math.max(0, Math.min(1000, parsed.y))) / 1000;
       const step = { action: "click", x: gx, y: gy };
+      emit("pulse", {
+        x: gx,
+        y: gy,
+        kind: "click",
+        label: "Target",
+        fast: true,
+      });
       const initialClicks = native.driver.clicks();
       const verify = async (st, method) => {
         check();
@@ -1460,12 +1572,18 @@ async function runAutonomous(
               .join("\n");
             out = JSON.stringify(tabs.slice(0, 40));
           } else if (act === "switch_tab") {
-            const res = await chrome.switchTab(args);
+            const res = await chrome.switchTab({
+              ...args,
+              focus: args.focus !== false,
+            });
             applied++;
             needsFreshFrame = true;
             out = JSON.stringify(res);
           } else if (act === "open_url") {
-            const res = await chrome.openUrl(args);
+            const res = await chrome.openUrl({
+              ...args,
+              focus: args.focus !== false,
+            });
             applied++;
             needsFreshFrame = true;
             out = JSON.stringify(res);
@@ -1474,7 +1592,7 @@ async function runAutonomous(
           } else if (act === "focus") {
             out = JSON.stringify(
               chrome.focusChrome
-                ? await chrome.focusChrome()
+                ? await chrome.focusChrome(args.window || 1)
                 : { focused: true },
             );
             needsFreshFrame = true;
@@ -1496,10 +1614,33 @@ async function runAutonomous(
           } else if (act === "read_page") {
             out = JSON.stringify(await chrome.readPage());
           } else if (act === "click") {
-            out = JSON.stringify(await chrome.clickEl(args));
+            const res = await chrome.clickEl(args);
+            if (res?.screen_x != null && res?.screen_y != null) {
+              emit("cursor", {
+                screen_x: res.screen_x,
+                screen_y: res.screen_y,
+                kind: "click",
+                label:
+                  res.text ||
+                  args.text ||
+                  (Array.isArray(args.selectors)
+                    ? `Click ×${res.count || args.selectors.length}`
+                    : "Click"),
+              });
+            }
+            out = JSON.stringify(res);
             applied++;
           } else if (act === "type") {
-            out = JSON.stringify(await chrome.typeEl(args));
+            const res = await chrome.typeEl(args);
+            if (res?.screen_x != null && res?.screen_y != null) {
+              emit("cursor", {
+                screen_x: res.screen_x,
+                screen_y: res.screen_y,
+                kind: "type",
+                label: "Typing…",
+              });
+            }
+            out = JSON.stringify(res);
             applied++;
           } else if (act === "keys") {
             out = JSON.stringify(await chrome.sendKeys(args));

@@ -56,6 +56,7 @@ extension Session {
     pending?.resume(returning: answer)
   }
   func stopEngine(reset: Bool = false) {
+    cursor.hide()
     hudActive = false
     hudText = ""
     stepCount = 0
@@ -123,7 +124,10 @@ extension Session {
     let recentHistory = turns.filter { !$0.local }.suffix(4).map {
       ["user": String($0.question.prefix(600)), "answer": String($0.answer.prefix(900))]
     }
+    speculative.promote()
+    speculativeStatus = ""
     stop()
+    if kind == "agent" { cursor.wake(label: "Working") }
     stepCount = 0
     hudText = kind == "agent" ? "Looking…" : "Preparing…"
     hudActive = kind == "agent" && selectedTrust == "auto"
@@ -148,6 +152,7 @@ extension Session {
           hudActive = false
           hudText = ""
           stepCount = 0
+          cursor.hide()
           leaveHUD?()
           window?.level = .floating
           presentPanel?(true)
@@ -180,9 +185,24 @@ extension Session {
                 self.stepCount = max(self.stepCount, Int(step))
               }
             case "pulse":
-              if let x = packet["x"] as? Double, let y = packet["y"] as? Double {
-                self.guide.pulse(
-                  x: x, y: y, label: packet["label"] as? String, source: source)
+              if let x = (packet["x"] as? NSNumber)?.doubleValue,
+                let y = (packet["y"] as? NSNumber)?.doubleValue
+              {
+                self.cursor.move(
+                  normalizedX: x, y: y, source: source,
+                  kind: packet["kind"] as? String ?? "click",
+                  label: packet["label"] as? String,
+                  fast: packet["fast"] as? Bool ?? false)
+              }
+            case "cursor":
+              if let sx = (packet["screen_x"] as? NSNumber)?.doubleValue,
+                let sy = (packet["screen_y"] as? NSNumber)?.doubleValue
+              {
+                self.cursor.move(
+                  toGlobal: CGPoint(x: sx, y: sy),
+                  kind: packet["kind"] as? String ?? "click",
+                  label: packet["label"] as? String,
+                  fast: packet["fast"] as? Bool ?? false)
               }
             case "caption":
               if self.captionsEnabled, let text = packet["text"] as? String, !text.isEmpty {
@@ -343,7 +363,10 @@ extension Session {
       let maxMs = m["max_ms"] as? Int ?? 30000
       let trigger = m["trigger"] as? String ?? "green"
       return try await ReflexEngine.run(
-        mode: mode, roi: roi, count: count, maxMs: maxMs, trigger: trigger, target: source)
+        mode: mode, roi: roi, count: count, maxMs: maxMs, trigger: trigger, target: source
+      ) { [weak self] pt in
+        self?.cursor.move(toGlobal: pt, kind: "click", label: "Target", fast: true)
+      }
     case "frame", "patch":
       let maxDim = CGFloat(m["max_dim"] as? Int ?? (source.isDisplay ? 1152 : 1600))
       let quality = CGFloat(m["quality"] as? Double ?? (source.isDisplay ? 0.68 : 0.86))
