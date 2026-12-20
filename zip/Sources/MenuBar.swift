@@ -22,11 +22,11 @@ import SwiftUI
 @MainActor final class ZipController: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let session: Session
   let panel = ZipPanel(
-    contentRect: CGRect(x: 0, y: 0, width: 390, height: 102),
+    contentRect: CGRect(x: 0, y: 0, width: 330, height: 48),
     styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: false)
   private(set) var item: NSStatusItem?
   private var observers = Set<AnyCancellable>()
-  private var layoutSize = CGSize(width: 390, height: 102)
+  private var layoutSize = CGSize(width: 330, height: 48)
   private var anchor: CGRect?
   private var menuOpen = false
   private var pendingDismiss: Task<Void, Never>?
@@ -42,6 +42,7 @@ import SwiftUI
   func applicationDidFinishLaunching(_ note: Notification) {
     install()
     if session.verifyConnection { session.prefs = true }
+    if Bundle.main.bundleIdentifier != "dev.zip.test" { session.restoreSavedConnection() }
     // The status item lives in a temporary window until macOS has placed it.
     // Wait briefly for valid screen coordinates on a cold launch.
     Task { @MainActor [weak self] in
@@ -89,6 +90,22 @@ import SwiftUI
     session.presentPanel = { [weak self] activate in
       self?.show(activate: activate, keepAnchor: true)
     }
+    session.enterHUD = { [weak self] target in
+      guard let self else { return }
+      self.session.hudActive = true
+      self.panel.ignoresMouseEvents = false
+      self.layout()
+      if let target, self.panel.frame.insetBy(dx: -16, dy: -16).intersects(target) {
+        self.panel.orderOut(nil)
+      } else {
+        self.panel.orderFrontRegardless()
+      }
+    }
+    session.leaveHUD = { [weak self] in
+      guard let self else { return }
+      self.session.hudActive = false
+      self.layout()
+    }
     let host = NSHostingView(
       rootView: ZipSurface(session) { [weak self] size in
         self?.resize(size)
@@ -101,6 +118,8 @@ import SwiftUI
     NotificationCenter.default.addObserver(
       self, selector: #selector(screensChanged),
       name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(emergencyStop), name: .zipEmergencyStop, object: nil)
     Publishers.CombineLatest4(
       session.$listening, session.$working, session.$approval, session.live.$waiting
     )
@@ -115,6 +134,7 @@ import SwiftUI
     NotificationCenter.default.removeObserver(self)
     observers.removeAll()
     session.stop()
+    session.captions.dismiss()
     session.presentPanel = nil
     session.window = nil
     panel.delegate = nil
@@ -174,10 +194,14 @@ import SwiftUI
       } ?? NSScreen.main
     guard let screen else { return }
     let area = screen.visibleFrame
-    let fallback = CGRect(x: area.maxX - 96, y: area.maxY, width: 22, height: 22)
-    let target = Self.placement(size: layoutSize, below: rect ?? fallback, in: area)
+    let fallback = CGRect(x: area.midX - 11, y: area.maxY, width: 22, height: 22)
+    let anchorRect =
+      session.hudActive
+      ? CGRect(x: area.midX - 11, y: area.maxY, width: 22, height: 22)
+      : (rect ?? fallback)
+    let target = Self.placement(size: layoutSize, below: anchorRect, in: area)
     if panel.frame != target {
-      let restoreKey = panel.isKeyWindow
+      let restoreKey = panel.isKeyWindow || NSApp.isActive
       panel.setFrame(target, display: true)
       panel.invalidateShadow()
       if restoreKey && panel.isVisible {
@@ -188,7 +212,7 @@ import SwiftUI
   }
   private func resize(_ size: CGSize) {
     let next = CGSize(width: ceil(size.width), height: ceil(size.height))
-    guard next.width > 80, next.height > 35, next != layoutSize else { return }
+    guard next.width > 80, next.height > 24, next != layoutSize else { return }
     layoutSize = next
     DispatchQueue.main.async { [weak self] in self?.layout() }
   }
@@ -227,6 +251,10 @@ import SwiftUI
         app.processIdentifier != ProcessInfo.processInfo.processIdentifier
       {
         focusedApp = app
+        session.preferredCapturePID = app.processIdentifier
+        if Bundle.main.bundleIdentifier != "dev.zip.test" {
+          session.refreshActiveWindow(pid: app.processIdentifier, name: app.localizedName)
+        }
       }
       NSApp.activate(ignoringOtherApps: true)
       panel.makeKeyAndOrderFront(nil)
@@ -276,6 +304,10 @@ import SwiftUI
     }
   }
   func escape() {
+    if session.speculative.checkpoint != nil {
+      session.undoSpeculative()
+      return
+    }
     if session.approval != nil {
       session.approve(false)
       return
@@ -383,7 +415,23 @@ import SwiftUI
     ] {
       edit.addItem(withTitle: name, action: Selector(action), keyEquivalent: key)
     }
+    if let paste = edit.item(withTitle: "Paste") {
+      paste.action = #selector(pasteAction)
+      paste.target = self
+    }
     NSApp.mainMenu = bar
+  }
+  @objc private func pasteAction() {
+    if !session.pasteImage() {
+      NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+    }
+  }
+  @objc private func emergencyStop() {
+    guard session.working || session.listening || session.live.waiting || session.approval != nil
+    else { return }
+    session.stop()
+    session.info = "Stopped (Esc × 2)."
+    show()
   }
   @objc private func hide() { dismiss(returnFocus: true) }
   @objc private func ask() { show() }

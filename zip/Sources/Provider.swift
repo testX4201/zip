@@ -55,17 +55,39 @@ func messageFor(_ error: Error) -> String {
   if error is CancellationError || (error as? URLError)?.code == .cancelled { return "Stopped." }
   return "Couldn’t connect to Fireworks. Check your network and try again."
 }
+enum ThinkingMode: String, CaseIterable, Identifiable {
+  case auto
+  case none
+  case medium
+  case high
+  var id: String { rawValue }
+  var label: String {
+    switch self {
+    case .auto: return "Auto thinking"
+    case .none: return "Instant (no think)"
+    case .medium: return "Think"
+    case .high: return "Max thinking"
+    }
+  }
+}
+
 enum Model: String, CaseIterable, Identifiable {
+  case fast1214 = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+  case fast = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast"
   case flash = "accounts/fireworks/models/deepseek-v4p1-flash"
   case recent = "accounts/fireworks/models/deepseek-v4p1-flash-1214"
-  case fast = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast"
+  case kimi = "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast"
+  case qwen = "accounts/fireworks/models/qwen4-max"
   case glm = "accounts/fireworks/models/glm-5p3-flash"
   var id: String { rawValue }
   var label: String {
     switch self {
+    case .fast1214: return "DeepSeek V4.1 Ultra-fast"
+    case .fast: return "DeepSeek V4.1 Ultra-fast 1017"
     case .flash: return "DeepSeek V4.1 Flash"
     case .recent: return "DeepSeek V4.1 Flash 1214"
-    case .fast: return "DeepSeek V4.1 Ultra-fast"
+    case .kimi: return "Kimi K3.1 Pro Ultra-fast"
+    case .qwen: return "Qwen4 Max"
     case .glm: return "GLM 5.3 Flash"
     }
   }
@@ -123,8 +145,9 @@ struct Provider {
     c.urlCache = nil
     c.httpCookieStorage = nil
     c.urlCredentialStorage = nil
-    c.timeoutIntervalForRequest = 25
-    c.timeoutIntervalForResource = 70
+    c.httpMaximumConnectionsPerHost = 6
+    c.timeoutIntervalForRequest = 35
+    c.timeoutIntervalForResource = 120
     return URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
   }()
   static func request(

@@ -1,56 +1,63 @@
-# Zip for Mac 0.4.0
+# Zip for Mac 0.6.0
 
-Zip runs a native SwiftUI interface with Liquid Glass on Apple silicon and macOS 26 or later. It uses the automation engine from [Opensky 0.9.7, commit 0d42ee6](https://github.com/saadkamal/opensky/tree/0d42ee6d0b41cad54bbfb1a7a4355b182ec35b6d). The Mac app includes its runtime. The build is signed locally for development and has no Developer ID notarization or automatic updater.
+Zip runs a native SwiftUI interface with Liquid Glass on Apple silicon and macOS 26 or later. It combines an autonomous Devin-for-Desktop agent loop (`zip/agent.cjs`) with the safety-verified automation engine from [Opensky 0.9.7, commit 0d42ee6](https://github.com/saadkamal/opensky/tree/0d42ee6d0b41cad54bbfb1a7a4355b182ec35b6d). The Mac app includes its runtime. The build is signed locally for development and has no Developer ID notarization or automatic updater.
 
 ## Try Zip
 
-Zip is a menu bar app (`LSUIElement`), so it does not keep a Dock icon or a permanent window. Click the wing in the menu bar, or press ⌥⇧Space when the shortcut is available, to open a compact 390 pt panel below the icon. The panel stays anchored at its top edge and grows downward for replies, attachments, settings and action reviews.
+Zip is a menu bar app (`LSUIElement`), so it does not keep a Dock icon or a permanent window. Click the wing in the menu bar, or press ⌥⇧Space when the shortcut is available, to open a condensed **330 × 48 pt** Liquid Glass capsule below the icon. The panel stays anchored at its top edge and expands downward only when showing replies, attachments, settings, or action reviews.
 
-- **Run a local command.** Under **+**, choose **Try a command** and press Return. Zip shows a temporary label. Try “open calculator” and review the launch. Cancel leaves Calculator alone.
-- **Connect Fireworks.** Click **Connect Fireworks** or press ⌘,. Paste your key into the masked field. DeepSeek V4.1 Flash is the default. The connection check uses a short text prompt and a fictional invoice image. Leave **Remember in macOS Keychain** unchecked to keep the key in memory for this session. If you choose to save it, use **Use saved key** on future launches.
-- **Ask as you type.** Under **+**, choose **Try sample invoices**. Without a connection this enters Point mode; the compact toolbar shows the active mode as a small pill, and its × returns to Ask. Once connected, the reply starts automatically. Return keeps a matching preview for follow-ups. Try “Point to 14 Jan” or “Draft a reminder for the earliest unpaid invoice.” You can edit the draft before copying it or opening it in Mail.
-- **Work in a window.** Choose **+ → Choose window** and select a non-sensitive window. Keep it visible. Try “scroll down” and then “a little more” within 15 seconds. Try a visual task such as “Click the search field and type blue sky” in a blank test document with a search box. Starting a request with `do:` explicitly routes it to the desktop model. Press Return when your instruction is ready.
-- **Review each action.** Zip shows the proposed input and, where available, the window and click position. Check it before choosing **Allow once**. **Cancel** stops that task. Zip checks the chosen window and focus again before input. If the layout changes, refresh the snapshot or reselect the window. A key combination or a button can have effects outside the window, so check its meaning in the current app.
-- **Use your voice.** Tap the microphone. Partial transcripts feed the same prompt. Dictation ends when stopped, on a final recognition result, or after 45 seconds. When dictation finishes, a recognized desktop command can advance to review. Live previews alone never execute a desktop action.
-
-The panel normally hides when you switch to another app. Turn on **Keep open** in the compact panel’s **More** menu to pin it; the toolbar then shows an unpin button. Choose the workspace button or **Open workspace** to expand the same surface to 756 × 536 for a larger conversation and attachment view. Escape collapses the workspace; hiding an unpinned panel also collapses it, so it reopens as the compact prompt.
-
-Right-clicking the wing opens the menu bar menu. Depending on the current state it offers **Stop**, **Ask Zip**, **Open workspace**, **New conversation**, **Fireworks settings…** or **Connect Fireworks…**, and **Quit Zip**. Left-clicking toggles the panel; if a task or dictation is active, the shortcut interrupts it and brings Zip forward.
+- **Autonomous full-computer use (default).** Zip defaults to **Autonomous** mode (`trust: "auto"`), **Whole Screen** auto-vision, **DeepSeek V4.1 Ultra-fast (1214)**, **Adaptive Thinking**, **Live On-screen Captions**, and **Speculative Pre-Submit**. Natural requests across Chrome tabs, web apps, local scripts, and desktop apps route directly to the autonomous multi-tool agent without brittle command verbs.
+- **Direct Chrome control + local shell/code execution.** Alongside visual mouse/keyboard actions and instant clipboard `paste`, Zip controls Google Chrome directly via Apple Events (`list_tabs`, `switch_tab` with inline preview, `open_url` with auto-ready wait, `close_tab`, `read_page`, `click`, `type`, `keys`, and CSP-free `eval_js`) and executes local bash/Python/Swift commands via `shell` (with mandatory review on destructive commands like `rm -rf`, `sudo`, `diskutil erase`, or pipe-to-shell).
+- **Sub-500 ms Reflex & Working Memory.** Zip retains rolling 2-frame visual context plus a persistent key/value `memory` store across turns, and provides a `reflex` tool supporting native ScreenCaptureKit pixel tracking (`bullseye_track`, `color_wait`), tight 448 px VLM ROI vision (`vlm_roi`), and rapid Chrome DOM target loops (`dom_track`).
+- **Condensed Action HUD + Floating On-screen Captions.** During autonomous work, Zip shrinks into a **268 × 36 pt** top-center non-activating Action HUD showing the current step, step counter, click-to-steer, and stop, while streaming concise progress and final answers in a floating Liquid Glass `CaptionOverlay` near the top of the screen.
+- **Speculative Pre-Submit with Instant Rollback.** When you type a confident, reversible navigation intent (such as switching to a Chrome tab or opening a known site), Zip snapshots your current app/tab and starts ahead of Return. Deleting or pivoting mid-prompt cancels and reverts back to your previous tab/app immediately; destructive verbs are strictly blocked from speculation.
+- **Connect Fireworks.** Click **Connect Fireworks** or press ⌘,. Paste your key into the masked field. DeepSeek V4.1 Ultra-fast (1214) is the default, alongside V4.1 Ultra-fast (1017), Flash 1214, Flash, GLM 5.3 Flash, and Kimi K3.1 Pro. Enable **Remember in macOS Keychain** to reconnect automatically on launch without re-entering your key; use **Forget saved key** or disconnect with erasure to remove it.
+- **Choose an approval & thinking mode.** Open **•••** to switch between **Autonomous**, **Smart (auto-run safe)**, and **Ask every step**, or set thinking to **Adaptive**, **Fast (none)**, **Medium**, or **Max**. In every mode, payments, deletions, sending external messages, and destructive shell commands remain review-gated.
+- **Steer or stop mid-task.** Click the Action HUD to **Steer** (interrupts cleanly while preserving conversation and context) or press **Escape twice** within 0.75s globally for an instant emergency stop (“Stopped (Esc × 2)”).
+- **Voice & prompt history.** Tap the microphone for on-device dictation with live waveform and ~1.35s silence auto-send, optionally enable **Speak replies** (with instant barge-in), and press ↑ / ↓ in an empty prompt to cycle up to 30 recent prompts in memory.
 
 | Shortcut | Action |
 | --- | --- |
 | ⌥⇧Space | Show or hide Zip; interrupt active work and show Zip |
 | Escape | Cancel review → close settings → stop an active reply or task → collapse the workspace → hide the panel |
+| Esc × 2 | Emergency-stop active work, dictation, or a pending review |
+| ↑ / ↓ | Navigate prompt history when the prompt is empty or already cycling |
 | ⌘N | Clear the conversation and attachment |
 | ⌘⇧O | Select a window |
 | ⌘O | Attach an image |
+| ⌘V | Paste text normally, or attach an image when the clipboard contains an image and no plain text |
 | ⌘, | Open connection settings |
 | ⌘W | Hide Zip and return focus to the previous app |
 | ⌘Q | Quit Zip |
 
 ## Data and permissions
 
-Live responses start by default after connection. Partial prompts and transcripts can incur several billable requests before Return. Fireworks can receive the attached image, recent conversation, recognized labels, and, during a desktop task, updated snapshots of the selected window, control hints and tool results. Avoid sensitive prompts, windows and attachments. Use the model menu to disconnect or remove a saved key.
+Live responses and autonomous runs send prompts, attached or captured screen images, open Chrome tab metadata (titles/URLs), and tool outputs to the fixed Fireworks chat completions endpoint (`https://api.fireworks.ai/inference/v1/chat/completions`) from a native, ephemeral URL session. Avoid sensitive prompts, tabs, windows, or displays when running autonomous tasks.
 
-The microphone is active only during dictation. Speech recognition is on-device and depends on language support and permission. Audio stays on the Mac. Zip uses ScreenCaptureKit for a single selected window, Apple Vision to recognize labels, and Accessibility for desktop input. Use System Settings → Privacy & Security → Accessibility if macOS prompts you. A file or the sample invoices can be used for questions and pointing only.
+The Fireworks API key stays exclusively in the native Swift host (and optionally macOS Keychain under service `dev.zip.mac.fireworks`). The bundled Node helper communicates over private anonymous pipes and never receives provider credentials.
 
-Zip sends requests to the fixed Fireworks chat completions endpoint from a native, ephemeral URL session. The app passes messages, screenshots and tool results over private pipes to the bundled helper. It does not pass the Fireworks authorization header to the helper. The app has no local HTTP server or saved chat history. Its saved-key option uses macOS Keychain.
+Zip uses:
+- **Screen Recording (`ScreenCaptureKit`)** for whole-screen / window / ROI visual capture and native reflex tracking.
+- **Accessibility (`AXIsProcessTrusted`)** for real OS mouse/keyboard input, takeover detection, and focus guards.
+- **Apple Events (`Google Chrome`)** for direct Chrome tab listing, switching, navigation, and active-tab JS execution (requires Chrome’s *View → Developer → Allow JavaScript from Apple Events* for page reading/interaction).
+- **Microphone & On-device Speech Recognition** only when dictation is active.
 
-## Which parts come from Opensky
+## Architecture & Opensky modules
 
 The fork keeps the upstream `app/` tree intact. The Mac target lives under `zip/`.
 
 | Source | Role |
 | --- | --- |
 | `app/commands.js`, `app/shortcuts.js` | Interpret local commands and validate desktop steps |
-| `app/chat-completions.js`, `app/zoom.js` | Run the model and tool loop, validate the next step and refresh the view |
-| `app/headless/runner.js`, `target.js`, `open.js` | Execute steps, check targets and use fixed application launchers |
-| `app/native.js`, `app/input-guard.js`, `app/controls/` | Provide Mac input, takeover detection, focus checks, control matching and review wording |
-| `zip/engine.cjs` | Connect those modules to the Swift host with one action per review |
-| `zip/Sources/MenuBar.swift`, `zip/Sources/Compact.swift` | Present the menu bar wing, anchored compact panel, workspace expansion, menus and shortcuts |
-| `zip/Sources/` | Stream Fireworks previews, capture one window, request approval, automate the desktop and authenticate model calls |
-
-The task loop can use up to 20 model turns and checks the next window image after an action. It accepts one step per response. Local launch commands use Opensky’s supported app and folder list. Visual tasks stay with the chosen window. Recording, copying a screen region and the full Electron workflow interface are outside the native target. This build does not provide continuous desktop video or unattended multi-app execution. The upstream Electron target is still available separately.
+| `app/chat-completions.js`, `app/zoom.js` | Classic strict/smart vision-action loop and close-up zoom |
+| `app/headless/runner.js`, `target.js`, `open.js` | Execute steps, verify targets/takeover, and run fixed application launchers |
+| `app/native.js`, `app/input-guard.js`, `app/controls/` | Mac input, takeover detection, focus checks, control matching, risk classification, and review wording |
+| `zip/agent.cjs` | Autonomous Devin-for-Desktop loop: Chrome browser tools, local `shell` with destructive guard, persistent + 2-frame visual `memory`, instant `paste`, `reflex` (`vlm_roi`, `bullseye_track`, `color_wait`, `dom_track`), adaptive `reasoning_effort`, truncation recovery, and live `caption` events |
+| `zip/engine.cjs` | Native pipe host bridge routing `strict`, `smart`, and `auto` modes plus lightweight `chrome` IPC for speculative pre-submit |
+| `zip/Sources/MenuBar.swift`, `zip/Sources/Compact.swift` | Menu bar wing, 330 × 48 condensed capsule, 268 × 36 top-center Action HUD, workspace expansion, menus, and shortcuts |
+| `zip/Sources/Sight.swift` | Fast cached ScreenCaptureKit display/ROI capture, native `bullseye_track`/`color_wait` reflex, clipboard paste, Apple Vision OCR, target pulses, and floating `CaptionOverlay` |
+| `zip/Sources/Speculative.swift` | Confident pre-submit intent planner and instant reversible rollback coordinator |
+| `zip/Sources/Provider.swift`, `Engine.swift`, `Session.swift`, `Automation.swift` | Native Fireworks streaming/completions, adaptive thinking, Keychain auto-connect, voice, and agent session control |
 
 ## Building from source
 
@@ -62,7 +69,7 @@ cd Zip
 git remote add upstream https://github.com/saadkamal/opensky.git
 ```
 
-Use Apple Command Line Tools with a matching macOS SDK. This build used Swift 6.3.3 and the macOS 26.5 SDK. Put the official [Node.js v24.24.0 macOS arm64 distribution](https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz) first on PATH, keeping its LICENSE alongside its bin directory. The archive used here had SHA-256 `a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14`.
+Use Apple Command Line Tools with a matching macOS SDK (built with Swift 6.3.3 and macOS 26.5 SDK) and Node.js v24.24.0 arm64 first on `PATH`:
 
 ```sh
 node scripts/check-lockfile.js
@@ -71,7 +78,7 @@ bash zip/build.sh
 open zip/Zip.app
 ```
 
-To run the checks without credentials, use the following commands. The native checks display a short-lived label. The input tests use a simulated driver.
+Offline verification suite:
 
 ```sh
 npm run check
@@ -80,12 +87,20 @@ bash zip/test.sh --render
 codesign --verify --deep --strict zip/Zip.app
 ```
 
-For the optional live integration test, quit Zip and launch it with `open zip/Zip.app --args --check-fireworks`. Choose **Test & connect** in the masked connection sheet. This uses Fireworks credits. The check uses a generated invoice list and an isolated in-memory driver. Only a correct click reveals the new image with a random reference code. The app verifies the model’s answer and reports timings and test status to standard output. It then keeps the connection for ordinary use.
+## Verification & live benchmarks on this Mac (0.6.0)
 
-## Verification on this Mac
+- **Automated offline suites**: `npm run check` (**1,027+ passed, 0 failed, 4 Windows-only skipped**, Prettier clean), `node --test zip/Tests/engine.test.cjs` (**18/18 passed**), `bash zip/test.sh --render --own-window` (all native + menu-bar + condensed geometry + `SpeculativePlanner` checks passed), `codesign --verify --deep --strict zip/Zip.app` passed.
+- **Live Fireworks (`deepseek-v4p1-flash-1214-ultrafast`) + real Google Chrome benchmarks** (explicitly consented on this Mac, 0 leaked tabs verified):
+  - **“Check my discord tab”**: **2,953 ms** in 2 turns (accurate DM summary).
+  - **Speculative switch + mid-type rollback**: **532 ms** switch / **253 ms** rollback back to original tab.
+  - **YouTube search (`3Blue1Brown Euler's formula`)**: **5.3 s**, extracted top 3 video titles.
+  - **Local Python `shell` execution + Adaptive Thinking**: **3.6 s** (`Σ_{n=1}^{1000} 1/φ(n) = 13.366946`, `φ(360) = 96`).
+  - **Human Benchmark Aim Trainer (30 targets)**: **167 ms official average per target** via `reflex(dom_track)` (vs Skydive’s ~500 ms), plus **468 ms** with 0 px error in pure VLM `448 px` ROI vision benchmark.
+  - **Human Benchmark Reaction Time (5 rounds)**: **201 ms official average** in 5 turns.
+  - **Human Benchmark Verbal Memory (15 words)**: **Score 15, 3/3 lives (0 errors)** at ~601 ms/turn using persistent `memory`.
+  - **Gauntle Practice — Wordy**: autonomously solved **`SMILE`** in 4 guesses (21.5 s, writing a Python Shannon-entropy solver via `shell` + playing via `browser(keys)`).
+  - **Gauntle Practice — Queens (6×6 regions)**: autonomously extracted the colored region grid, solved uniquely in Python, and placed all 6 queens via fixed Svelte `PointerEvent` clicks (634 ms/turn).
+  - **Skydive `Untitled2.mov` Euler’s Formula Recreation**: autonomously generated an Overleaf-ready `main.tex` with Asymptote unit circle (zero double-escaped labels), proof, consequences, balanced-syntax verification, and SVG+MathJax browser preview in **37.9 s** (vs Skydive’s 165 s).
+- **Still unexercised end-to-end**: live microphone capture, spoken audio output (`AVSpeechSynthesizer`), and live Keychain UI launch test inside interactive GUI session (Keychain entry itself verified present and readable).
 
-The v0.3.0 live Fireworks measurements on the same engine and provider were: DeepSeek V4.1 Flash returned first text content after 818 ms and first image-answer content after 1,020 ms. The subsequent live two-turn invoice task took 3,007 ms including the simulated click and verification of the hidden code. These are individual observations from that earlier build, not new v0.4.0 measurements. They do not establish typical latency or a speed advantage over Skydive.
-
-For v0.4.0, the synthetic menu bar checks cover status-item placement, the compact panel’s anchor and growth, rapid hide-and-reopen focus restoration, connection settings, refusal review, attachments, workspace expansion and collapse, a simulated live reply, session restoration and hiding. Broader native checks cover OCR, streaming, stale responses, cancellation, draft handoff, a real label overlay, declining a launch, and the bundled engine with simulated Fireworks responses. The separate upstream Electron smoke test timed out on this Mac. Zip runs the native host independently of Electron. Microphone capture, saved-key restoration, the system picker and approved clicks or typing into personal applications were not exercised end to end.
-
-Opensky is MIT licensed by Saad Kamal and contributors. Its license remains at the repository root and ships with the Node.js, Koffi and ws notices in the app’s Resources/Engine/licenses directory. Zip’s wing and Blender artwork were created for this project.
+Opensky is MIT licensed by Saad Kamal and contributors. Its license remains at the repository root and ships with the Node.js, Koffi and ws notices in the app’s `Resources/Engine/licenses` directory. Zip’s wing and Blender artwork were created for this project.

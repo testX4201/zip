@@ -23,10 +23,12 @@ struct Approval: Identifiable {
 // prompt or a credential in argv. The helper has no network credentials.
 @MainActor final class Engine {
   typealias Handler = @MainActor (Packet) async throws -> Any
+  typealias Event = @MainActor (Packet) -> Void
   private var process: Process?
   private var pipe: FileHandle?
   private let queue = DispatchQueue(label: "dev.zip.engine.write")
   private var handlers: [String: Handler] = [:]
+  private var events: [String: Event] = [:]
   private var open: [String: CheckedContinuation<Packet, Error>] = [:]
   private var handling: [String: Task<Void, Never>] = [:]
   private var generation = UUID()
@@ -99,6 +101,7 @@ struct Approval: Identifiable {
   private func finish(_ id: String, _ result: Result<Packet, Error>) {
     if running == id { running = nil }
     handlers[id] = nil
+    events[id] = nil
     handling[id]?.cancel()
     handling[id] = nil
     open.removeValue(forKey: id)?.resume(with: result)
@@ -108,6 +111,9 @@ struct Approval: Identifiable {
     switch m["op"] as? String {
     case "result": finish(id, .success(m))
     case "error": finish(id, .failure(JobError(m["text"] as? String ?? "Stopped.")))
+    case "progress", "pulse", "caption", "memory":
+      guard let notify = events[id] else { return }
+      Task { @MainActor in notify(m) }
     default:
       guard let handle = handlers[id], let seq = m["seq"] as? Int, running == id else { return }
       handling[id] = Task { @MainActor in
@@ -123,7 +129,9 @@ struct Approval: Identifiable {
       }
     }
   }
-  func request(_ packet: Packet, handler: Handler? = nil) async throws -> Packet {
+  func request(_ packet: Packet, handler: Handler? = nil, onEvent: Event? = nil) async throws
+    -> Packet
+  {
     try Task.checkCancellation()
     try connect()
     let id = UUID().uuidString
@@ -131,6 +139,7 @@ struct Approval: Identifiable {
       guard running == nil else { throw JobError("Another action is running.") }
       running = id
       handlers[id] = handler
+      events[id] = onEvent
     }
     return try await withTaskCancellationHandler(
       operation: {
@@ -151,22 +160,37 @@ struct Approval: Identifiable {
   func inspect(_ text: String) async throws -> Packet {
     try await request(["op": "inspect", "text": text])
   }
+  func chrome(_ action: String, args: Packet = [:]) async throws -> Any {
+    var packet = args
+    packet["op"] = "chrome"
+    packet["action"] = action
+    let reply = try await request(packet)
+    return reply["value"] ?? true
+  }
   func run(
-    _ text: String, model: Model?, shot: Snapshot?, point: LabelBox?, handler: @escaping Handler
+    _ text: String, model: Model?, shot: Snapshot?, point: LabelBox?, trust: String = "strict",
+    thinking: String = "auto", memory: [String: String] = [:], history: [[String: String]] = [],
+    onEvent: Event? = nil, handler: @escaping Handler
   ) async throws -> Packet {
-    var packet: Packet = ["op": "start", "text": text]
+    var packet: Packet = [
+      "op": "start", "text": text, "trust": trust, "thinking": thinking,
+      "hostPid": Int(ProcessInfo.processInfo.processIdentifier),
+    ]
+    if !memory.isEmpty { packet["memory"] = memory }
+    if !history.isEmpty { packet["history"] = history }
     if let model { packet["model"] = model.rawValue }
     if let p = point { packet["point"] = ["x": 1000 * p.rect.midX, "y": 1000 * p.rect.midY] }
     if let target = shot?.source {
       let f = target.bounds
       let app = NSRunningApplication(processIdentifier: target.pid)
-      packet["target"] =
-        [
-          "pid": Int(target.pid), "bundle": app?.bundleIdentifier ?? "", "name": shot?.name ?? "",
-          "bounds": ["x": f.minX, "y": f.minY, "width": f.width, "height": f.height],
-        ] as Packet
+      var destination: Packet = [
+        "pid": Int(target.pid), "bundle": app?.bundleIdentifier ?? "", "name": shot?.name ?? "",
+        "bounds": ["x": f.minX, "y": f.minY, "width": f.width, "height": f.height],
+      ]
+      if target.isDisplay { destination["display"] = true }
+      packet["target"] = destination
     }
-    return try await request(packet, handler: handler)
+    return try await request(packet, handler: handler, onEvent: onEvent)
   }
   func stop(_ reset: Bool = false) {
     if let id = running {
@@ -178,21 +202,39 @@ struct Approval: Identifiable {
 }
 
 extension CaptureTarget {
-  @MainActor func activateWindow() async throws {
+  @MainActor func activateWindow(fast: Bool = false) async throws {
     try check()
     guard AXIsProcessTrusted() else {
       _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
       throw SightError.denied
     }
+    if isDisplay {
+      let own = ProcessInfo.processInfo.processIdentifier
+      if NSWorkspace.shared.frontmostApplication?.processIdentifier == own {
+        if pid > 0, let app = NSRunningApplication(processIdentifier: pid) {
+          _ = app.activate(options: [])
+        } else {
+          NSApp.deactivate()
+        }
+        let stepMs = fast ? 15 : 45
+        for _ in 0..<(fast ? 16 : 10) {
+          try await Task.sleep(for: .milliseconds(stepMs))
+          if NSWorkspace.shared.frontmostApplication?.processIdentifier != own { return }
+        }
+        throw SightError.moved
+      }
+      return
+    }
     guard let app = NSRunningApplication(processIdentifier: pid),
       pid != ProcessInfo.processInfo.processIdentifier
     else { throw SightError.moved }
+    if fast && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return }
     _ = app.activate(options: [])
     for _ in 0..<18 {
-      try await Task.sleep(for: .milliseconds(45))
+      try await Task.sleep(for: .milliseconds(fast ? 20 : 45))
       try check()
       if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-        try await Task.sleep(for: .milliseconds(85))
+        if !fast { try await Task.sleep(for: .milliseconds(85)) }
         return
       }
     }
@@ -200,7 +242,12 @@ extension CaptureTarget {
   }
   @MainActor func verify(_ step: Packet) throws {
     try check()
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+    let own = ProcessInfo.processInfo.processIdentifier
+    if !isDisplay {
+      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+        throw SightError.moved
+      }
+    } else if NSWorkspace.shared.frontmostApplication?.processIdentifier == own {
       throw SightError.moved
     }
     guard
@@ -214,6 +261,18 @@ extension CaptureTarget {
         y: bounds.minY + min(bounds.height - 1, (bounds.height * y / 1000).rounded()))
     } else {
       pt = nil
+    }
+    if isDisplay {
+      for w in windows {
+        guard w[kCGWindowOwnerPID as String] as? pid_t == own,
+          (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+          let b = w[kCGWindowBounds as String] as? NSDictionary,
+          let rect = CGRect(dictionaryRepresentation: b),
+          let pt, rect.contains(pt)
+        else { continue }
+        throw SightError.moved
+      }
+      return
     }
     for w in windows {
       if (w[kCGWindowNumber as String] as? CGWindowID) == id { return }
@@ -255,33 +314,50 @@ extension Snapshot {
 }
 
 // Only the native host can authenticate. The helper supplies messages and
-// the upstream desktop schema, never a destination, credential or HTTP header.
+// the allowed tool schemas, never a destination, credential or HTTP header.
 extension Provider {
+  private static let allowedTools: Set<String> = [
+    "desktop", "browser", "shell", "vision", "memory", "reflex", "caption",
+  ]
   static func desktop(_ body: Packet, key: String, model: Model, session: URLSession) async throws
     -> Packet
   {
     guard body["model"] as? String == model.rawValue, !key.isEmpty,
-      let messages = body["messages"] as? [Packet], let tools = body["tools"] as? [Packet],
-      tools.count == 1, (tools[0]["function"] as? Packet)?["name"] as? String == "desktop"
+      let messages = body["messages"] as? [Packet]
     else { throw Problem.malformed }
-    for direct in [true, false] {
+    let tools = body["tools"] as? [Packet]
+    if let tools {
+      guard !tools.isEmpty, tools.count <= allowedTools.count,
+        tools.allSatisfy({
+          let name = ($0["function"] as? Packet)?["name"] as? String ?? ""
+          return allowedTools.contains(name)
+        })
+      else { throw Problem.malformed }
+    }
+    let requestedEffort = body["reasoning_effort"] as? String
+    let requestedMaxTokens = min(4096, max(16, body["max_tokens"] as? Int ?? 900))
+    let attempts: [String?] =
+      requestedEffort != nil ? [requestedEffort, nil] : ["none", nil]
+    for (idx, effort) in attempts.enumerated() {
       try Task.checkCancellation()
       var req = URLRequest(url: endpoint)
       req.httpMethod = "POST"
       req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
       var data: Packet = [
-        "model": model.rawValue, "messages": messages, "tools": tools, "max_tokens": 900,
+        "model": model.rawValue, "messages": messages, "max_tokens": requestedMaxTokens,
         "stream": false,
       ]
-      if direct { data["reasoning_effort"] = "none" }
+      if let tools { data["tools"] = tools }
+      if let effort { data["reasoning_effort"] = effort }
+      if let temp = body["temperature"] as? Double { data["temperature"] = temp }
       req.httpBody = try JSONSerialization.data(
         withJSONObject: data, options: [.withoutEscapingSlashes])
       let (reply, res) = try await session.data(for: req)
       let status = (res as? HTTPURLResponse)?.statusCode ?? 0
-      if status == 400 && direct { continue }
+      if status == 400 && idx == 0 && effort != nil { continue }
       guard status == 200 else { throw Problem.http(status) }
-      guard reply.count <= 1024 * 1024,
+      guard reply.count <= 2 * 1024 * 1024,
         let object = try JSONSerialization.jsonObject(with: reply) as? Packet
       else { throw Problem.malformed }
       return ["status": status, "json": object]

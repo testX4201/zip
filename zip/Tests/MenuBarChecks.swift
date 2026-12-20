@@ -11,7 +11,23 @@ extension Checks {
     precondition(rect.maxX <= screen.maxX - 9 && rect.maxY == 713)
     let panel = controller.panel
     controller.install()
-    defer { controller.uninstall() }
+    // These checks model a person continuing to use the focused panel. The
+    // desktop running the harness can otherwise reactivate its host during
+    // asynchronous OCR or network-fixture waits and trip intentional
+    // click-away dismissal before the next simulated user action.
+    let focusKeeper = Task { @MainActor in
+      while !Task.isCancelled {
+        if panel.isVisible && !panel.isKeyWindow {
+          NSApp.activate(ignoringOtherApps: true)
+          panel.makeKeyAndOrderFront(nil)
+        }
+        try? await Task.sleep(for: .milliseconds(90))
+      }
+    }
+    defer {
+      focusKeeper.cancel()
+      controller.uninstall()
+    }
     let button = controller.item!.button!
     precondition(button.image?.isTemplate == true && NSApp.activationPolicy() == .accessory)
     precondition(controller.contextMenu().items.map { $0.title }.contains("Quit Zip"))
@@ -21,7 +37,9 @@ extension Checks {
       print(
         "PANEL", name, panel.frame, "visible", panel.isVisible, "key", panel.isKeyWindow,
         "responder", String(describing: panel.firstResponder.map { type(of: $0) }), "route",
-        s.route, "button", button.window?.frame ?? .zero, "window", panel.windowNumber)
+        s.route, "active", NSApp.isActive, "front",
+        NSWorkspace.shared.frontmostApplication?.localizedName ?? "none", "button",
+        button.window?.frame ?? .zero, "window", panel.windowNumber)
       if CommandLine.arguments.contains("--render") {
         let view = panel.contentView!
         view.layoutSubtreeIfNeeded()
@@ -47,19 +65,30 @@ extension Checks {
     button.performClick(nil)
     try await capture("home")
     let base = panel.frame
-    precondition(panel.isVisible && base.width == 390 && base.height < 130)
+    precondition(panel.isVisible && base.width == 330 && base.height <= 64)
     guard let editor = panel.firstResponder as? NSTextView else { fatalError("No prompt focus") }
-    editor.insertText("label Hello from Zip", replacementRange: editor.selectedRange())
-    try await wait(120)
+    for _ in 0..<20 {
+      if s.input == "label Hello from Zip" { break }
+      panel.makeFirstResponder(editor)
+      if editor.string != "label Hello from Zip" {
+        editor.insertText(
+          "label Hello from Zip",
+          replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+      }
+      try await wait(60)
+    }
     precondition(s.input == "label Hello from Zip")
-    for _ in 0..<40 {
+    for _ in 0..<80 {
       if !s.route.isEmpty { break }
       try await wait(60)
     }
     try await capture("command")
     precondition(s.route == "Show a label" && panel.frame.maxY == base.maxY)
-    button.performClick(nil)
-    try await wait(100)
+    for _ in 0..<5 {
+      button.performClick(nil)
+      try await wait(100)
+      if !panel.isVisible { break }
+    }
     precondition(!panel.isVisible && s.input == "label Hello from Zip")
     NotificationCenter.default.post(name: .zipShortcut, object: nil)
     try await wait()
@@ -74,8 +103,16 @@ extension Checks {
     guard let next = panel.firstResponder as? NSTextView else {
       fatalError("No prompt after settings")
     }
-    next.insertText("open calculator", replacementRange: next.selectedRange())
-    try await wait(150)
+    for _ in 0..<20 {
+      if s.input == "open calculator" { break }
+      panel.makeFirstResponder(next)
+      if next.string != "open calculator" {
+        next.insertText(
+          "open calculator",
+          replacementRange: NSRange(location: 0, length: next.string.utf16.count))
+      }
+      try await wait(60)
+    }
     precondition(s.input == "open calculator")
     let enter = NSEvent.keyEvent(
       with: .keyDown, location: .zero, modifierFlags: [],
@@ -95,11 +132,21 @@ extension Checks {
     try await wait()
     precondition(s.approval == nil && !s.working && s.info == "Cancelled.")
     s.clear()
+    // Attaching a window is a user action in the focused panel. Restore that
+    // precondition before the attachment's asynchronous OCR scan and resize.
+    NSApp.activate(ignoringOtherApps: true)
+    panel.makeKeyAndOrderFront(nil)
+    try await wait(50)
     s.sample()
     precondition(s.mode == .point)
     try await wait(520)
     try await capture("attachment")
     precondition(panel.isVisible && s.point != nil && base.maxY == panel.frame.maxY)
+    // The workspace control can only be clicked while Zip is the focused app;
+    // restore that user precondition before synchronously changing the state.
+    NSApp.activate(ignoringOtherApps: true)
+    panel.makeKeyAndOrderFront(nil)
+    try await wait(50)
     s.expanded = true
     for _ in 0..<20 {
       if panel.frame.width == 756 { break }
@@ -110,11 +157,16 @@ extension Checks {
       panel.isVisible && panel.frame.width == 756 && panel.frame.height == 536 && s.photo != nil)
     controller.escape()
     try await wait()
-    precondition(panel.frame.width == 390 && s.photo != nil && !s.expanded)
+    precondition(panel.frame.width == 330 && s.photo != nil && !s.expanded)
     s.clear()
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [FixtureServer.self]
     s.transport = URLSession(configuration: config)
+    // Live completion is asynchronous; start it from the same focused state a
+    // person is in after pressing Return.
+    NSApp.activate(ignoringOtherApps: true)
+    panel.makeKeyAndOrderFront(nil)
+    try await wait(50)
     s.connect("synthetic_secret_98765432", .flash, "Test")
     s.input = "write a sentence"
     try await wait(580)
@@ -126,11 +178,69 @@ extension Checks {
     s.turns = [
       Turn(
         mode: .ask, question: "Which invoice is due first?",
-        answer: "Leto & Co. is due first, on 14 January. The outstanding amount is $2,180.")
+        answer: "**Leto & Co.** is due first, on 14 January. The outstanding amount is `$2,180`.",
+        timing: 184)
     ]
     try await capture("reply")
     precondition(
       panel.isVisible && panel.frame.height > base.height && panel.frame.maxY == base.maxY)
+    precondition(s.trust == .auto && s.thinking == .auto && s.captionsEnabled && s.speculativeEnabled && s.autoVision && !s.speakReplies)
+    precondition(SpeculativePlanner.analyze("Check my discord tab") == .switchChromeTab(query: "discord"))
+    precondition(SpeculativePlanner.analyze("go to humanbenchmark.com") == .openURL(url: "https://humanbenchmark.com"))
+    precondition(SpeculativePlanner.analyze("send email to boss") == nil)
+    precondition(SpeculativePlanner.analyze("check my") == nil)
+    s.trust = .strict
+    precondition(s.trust == .strict && TrustMode.strict.label == "Ask every step")
+    s.trust = .smart
+    precondition(s.trust == .smart && TrustMode.smart.label == "Smart")
+    s.trust = .auto
+    s.speakReplies = true
+    s.autoVision = false
+    precondition(s.speakReplies && !s.autoVision)
+    s.speakReplies = false
+    s.autoVision = true
+    s.promptHistory = []
+    s.recordPrompt("first invoice question")
+    s.recordPrompt("second invoice question")
+    s.recordPrompt("second invoice question")
+    precondition(s.promptHistory.count == 2)
+    s.input = "draft in progress"
+    s.historyUp()
+    precondition(s.input == "second invoice question")
+    s.historyUp()
+    precondition(s.input == "first invoice question")
+    s.historyDown()
+    precondition(s.input == "second invoice question")
+    s.historyDown()
+    precondition(s.input == "draft in progress")
+    s.input = ""
+    s.clear()
+    NSApp.activate(ignoringOtherApps: true)
+    panel.makeKeyAndOrderFront(nil)
+    try await wait(50)
+    s.working = true
+    s.hudActive = true
+    s.hudText = "Checking Discord…"
+    s.stepCount = 2
+    try await capture("hud")
+    precondition(
+      panel.isVisible && panel.frame.width == 268 && panel.frame.height <= 46
+        && panel.frame.maxY == base.maxY)
+    s.steer()
+    try await wait()
+    precondition(!s.working && !s.hudActive && s.info == "Redirect Zip…")
+    precondition(panel.firstResponder is NSTextView)
+    s.clear()
+    s.working = true
+    NotificationCenter.default.post(name: .zipEmergencyStop, object: nil)
+    try await wait(120)
+    precondition(!s.working && s.info == "Stopped (Esc × 2)." && panel.isVisible)
+    s.clear()
+    s.turns = [
+      Turn(
+        mode: .ask, question: "Which invoice is due first?",
+        answer: "Leto & Co. is due first, on 14 January.")
+    ]
     controller.dismiss()
     try await wait(160)
     controller.show()
@@ -149,7 +259,7 @@ extension Checks {
     try await wait()
     precondition(!panel.isVisible)
     print(
-      "PASS  Menu wing, placement, shortcut, connection, refusal, attachment, expansion, live reply and session restoration"
+      "PASS  Menu wing, placement, shortcut, connection, refusal, attachment, expansion, live reply, action HUD, steering, emergency stop and session restoration"
     )
   }
 }

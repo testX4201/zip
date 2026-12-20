@@ -56,6 +56,10 @@ extension Session {
     pending?.resume(returning: answer)
   }
   func stopEngine(reset: Bool = false) {
+    hudActive = false
+    hudText = ""
+    stepCount = 0
+    leaveHUD?()
     classify?.cancel()
     classify = nil
     pendingSubmission = nil
@@ -100,7 +104,8 @@ extension Session {
       failure = "This command needs the Electron interface. Try a window action instead."
       return
     }
-    if action != "label" && action != "open" && photo?.source == nil {
+    let autoWholeScreen = (trust == .auto && kind == "agent")
+    if !autoWholeScreen && action != "label" && action != "open" && photo?.source == nil {
       pendingWindowCommand = q
       chooseWindow()
       return
@@ -111,9 +116,17 @@ extension Session {
       return
     }
     let saved = photo
-    let source = saved?.source
     let selectedModel = isConnected ? model : nil
+    let selectedTrust = trust.rawValue
+    let selectedThinking = thinking.rawValue
+    let currentMemory = agentMemory
+    let recentHistory = turns.filter { !$0.local }.suffix(4).map {
+      ["user": String($0.question.prefix(600)), "answer": String($0.answer.prefix(900))]
+    }
     stop()
+    stepCount = 0
+    hudText = kind == "agent" ? "Looking…" : "Preparing…"
+    hudActive = kind == "agent" && selectedTrust == "auto"
     let token = UUID()
     engineTurn = token
     current = q
@@ -122,7 +135,9 @@ extension Session {
     failure = ""
     info = ""
     point = nil
-    stream = kind == "agent" ? "Looking at the selected window…" : "Preparing local command…"
+    stream = kind == "agent" ? "Working autonomously…" : "Preparing local command…"
+    let startedAt = ProcessInfo.processInfo.systemUptime
+    if hudActive { enterHUD?(nil) }
     task = Task { @MainActor in
       defer {
         if engineTurn == token {
@@ -130,24 +145,86 @@ extension Session {
           working = false
           stream = ""
           current = ""
+          hudActive = false
+          hudText = ""
+          stepCount = 0
+          leaveHUD?()
           window?.level = .floating
-          if window?.isVisible == false { presentPanel?(false) }
+          presentPanel?(true)
           focusTick += 1
         }
       }
       do {
-        let result = try await engine.run(q, model: selectedModel, shot: saved, point: selected) {
-          [weak self] packet in
+        var effectiveShot = saved
+        if autoWholeScreen && (effectiveShot?.source == nil || effectiveShot?.source?.isDisplay != true) {
+          if let whole = try? await Snapshot.captureDisplay(maxDim: 1152, quality: 0.68) {
+            effectiveShot = whole
+            if !contextLocked { replacePreview(whole) }
+          }
+        }
+        let source = effectiveShot?.source
+        let result = try await engine.run(
+          q, model: selectedModel, shot: effectiveShot, point: selected, trust: selectedTrust,
+          thinking: selectedThinking, memory: currentMemory, history: recentHistory,
+          onEvent: { [weak self] packet in
+            guard let self, self.engineTurn == token else { return }
+            switch packet["op"] as? String {
+            case "progress":
+              if let text = packet["text"] as? String, !text.isEmpty {
+                self.hudText = text
+                self.stream = text
+              }
+              if let step = packet["step"] as? Int {
+                self.stepCount = max(self.stepCount, step)
+              } else if let step = packet["step"] as? Double {
+                self.stepCount = max(self.stepCount, Int(step))
+              }
+            case "pulse":
+              if let x = packet["x"] as? Double, let y = packet["y"] as? Double {
+                self.guide.pulse(
+                  x: x, y: y, label: packet["label"] as? String, source: source)
+              }
+            case "caption":
+              if self.captionsEnabled, let text = packet["text"] as? String, !text.isEmpty {
+                let isFinal = packet["final"] as? Bool ?? false
+                let elapsed = isFinal ? Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000) : nil
+                self.captions.show(text, timingMs: elapsed, persistent: !isFinal)
+              }
+            case "memory":
+              if let mem = packet["memory"] as? [String: Any] {
+                var clean: [String: String] = [:]
+                for (k, v) in mem { clean[k] = String(describing: v) }
+                self.agentMemory = clean
+              }
+            default: break
+            }
+          }
+        ) { [weak self] packet in
           guard let self, self.engineTurn == token else { throw CancellationError() }
           return try await self.respond(packet, source: source, token: token)
         }
         guard engineTurn == token else { return }
+        if let mem = result["memory"] as? [String: Any] {
+          var clean: [String: String] = [:]
+          for (k, v) in mem { clean[k] = String(describing: v) }
+          agentMemory = clean
+        }
+        let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
         let answer = result["text"] as? String ?? "Done."
         turns.append(
-          Turn(mode: .ask, question: q, answer: answer, local: result["local"] as? Bool ?? false))
+          Turn(
+            mode: .ask, question: q, answer: answer, timing: elapsedMs,
+            local: result["local"] as? Bool ?? false))
         if turns.count > 20 { turns.removeFirst() }
+        if captionsEnabled, !answer.isEmpty {
+          captions.show(answer, timingMs: elapsedMs, persistent: false)
+        }
+        if speakReplies, !answer.isEmpty { speaker.speak(answer) }
         if let source, (result["applied"] as? Int ?? 0) > 0, kind == "local" {
-          if let fresh = try? await Snapshot.take(source.filter), engineTurn == token {
+          let refreshed =
+            source.isDisplay
+            ? try? await Snapshot.captureDisplay() : try? await Snapshot.take(source.filter)
+          if let fresh = refreshed, engineTurn == token {
             replacePreview(fresh)
           }
         }
@@ -179,6 +256,23 @@ extension Session {
       if !Task.isCancelled, self.photo?.id == snapshot.id { self.cache = labels ?? [] }
     }
   }
+  func steer() {
+    guard working || hudActive else { return }
+    stopEngine()
+    task?.cancel()
+    task = nil
+    engineTurn = nil
+    working = false
+    hudActive = false
+    hudText = ""
+    stepCount = 0
+    stream = ""
+    current = ""
+    leaveHUD?()
+    info = "Redirect Zip…"
+    presentPanel?(true)
+    focusTick += 1
+  }
   func respond(_ m: Packet, source: CaptureTarget?, token: UUID) async throws -> Any {
     try Task.checkCancellation()
     let op = m["op"] as? String ?? ""
@@ -189,6 +283,8 @@ extension Session {
       }
       let image = step["action"] as? String == "open" ? nil : photo
       stream = "Waiting for you…"
+      hudActive = false
+      leaveHUD?()
       presentPanel?(true)
       let decision = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
         approvalWait = c
@@ -199,11 +295,15 @@ extension Session {
       if decision { try await Task.sleep(for: .milliseconds(220)) }
       return decision
     case "inference":
-      guard let body = m["body"] as? Packet, isConnected, source != nil else {
+      guard let body = m["body"] as? Packet, isConnected else {
         throw Problem.malformed
       }
       stream = "Planning the next step…"
       return try await Provider.desktop(body, key: key, model: model, session: transport)
+    case "paste":
+      guard let text = m["text"] as? String else { throw Problem.malformed }
+      try await ClipboardPaste.paste(text)
+      return true
     case "mark":
       guard let mark = m["mark"] as? Packet else { throw Problem.malformed }
       guide.mark(mark, source: source)
@@ -214,21 +314,59 @@ extension Session {
     try source.check()
     switch op {
     case "activate":
-      window?.orderOut(nil)
-      try await source.activateWindow()
+      var targetRect: CGRect?
+      let fast = m["fast"] as? Bool ?? false
+      if let step = m["step"] as? Packet, let x = step["x"] as? Double,
+        let y = step["y"] as? Double, let screen = NSScreen.screens.first
+      {
+        let px = source.bounds.minX + source.bounds.width * x / 1000
+        let py = source.bounds.minY + source.bounds.height * y / 1000
+        targetRect = CGRect(
+          x: px - 1, y: screen.frame.height - py - 1, width: 2, height: 2)
+      }
+      if !hudActive { window?.orderOut(nil) }
+      enterHUD?(targetRect)
+      try await source.activateWindow(fast: fast)
       return true
     case "guard":
       guard let step = m["step"] as? Packet else { throw Problem.malformed }
       try source.verify(step)
       return true
+    case "reflex_native":
+      guard let mode = m["mode"] as? String, let roiDict = m["roi"] as? Packet else {
+        throw Problem.malformed
+      }
+      let roi = CGRect(
+        x: roiDict["x"] as? Double ?? 0, y: roiDict["y"] as? Double ?? 0,
+        width: roiDict["w"] as? Double ?? 1000, height: roiDict["h"] as? Double ?? 1000)
+      let count = m["count"] as? Int ?? 31
+      let maxMs = m["max_ms"] as? Int ?? 30000
+      let trigger = m["trigger"] as? String ?? "green"
+      return try await ReflexEngine.run(
+        mode: mode, roi: roi, count: count, maxMs: maxMs, trigger: trigger, target: source)
     case "frame", "patch":
-      let fresh = try await Snapshot.take(source.filter)
+      let maxDim = CGFloat(m["max_dim"] as? Int ?? (source.isDisplay ? 1152 : 1600))
+      let quality = CGFloat(m["quality"] as? Double ?? (source.isDisplay ? 0.68 : 0.86))
+      var roiRect: CGRect?
+      if let roi = m["roi"] as? Packet, let rw = roi["w"] as? Double, let rh = roi["h"] as? Double,
+        rw > 1, rh > 1
+      {
+        roiRect = CGRect(
+          x: roi["x"] as? Double ?? 0, y: roi["y"] as? Double ?? 0, width: rw, height: rh)
+      }
+      let fresh =
+        source.isDisplay
+        ? try await Snapshot.captureDisplay(maxDim: maxDim, quality: quality, roi: roiRect)
+        : try await Snapshot.take(source.filter)
       try Task.checkCancellation()
-      guard engineTurn == token, let target = fresh.source, target.id == source.id,
-        target.pid == source.pid, target.bounds.equalTo(source.bounds)
+      guard engineTurn == token, let target = fresh.source,
+        target.isDisplay == source.isDisplay, target.bounds.equalTo(source.bounds),
+        source.isDisplay
+          ? target.displayID == source.displayID
+          : target.id == source.id && target.pid == source.pid
       else { throw SightError.moved }
       if op == "frame" {
-        replacePreview(fresh)
+        if roiRect == nil { replacePreview(fresh) }
         return "data:image/jpeg;base64," + fresh.jpeg.base64EncodedString()
       }
       guard let roi = m["region"] as? Packet else { throw Problem.malformed }

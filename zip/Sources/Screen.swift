@@ -101,7 +101,7 @@ struct Dialogue: View {
     }
   }
   func text(_ t: String) -> some View {
-    Text(t).font(.system(size: 16)).lineSpacing(4).textSelection(.enabled).fixedSize(
+    MarkdownInline(t).font(.system(size: 16)).lineSpacing(4).textSelection(.enabled).fixedSize(
       horizontal: false, vertical: true
     ).frame(maxWidth: .infinity, alignment: .leading)
   }
@@ -237,8 +237,17 @@ struct Composer: View {
       }.padding(.horizontal, 7)
       HStack(spacing: 11) {
         Menu {
+          Button("Active window", systemImage: "macwindow.onmacwindow") {
+            s.captureActiveWindowNow()
+          }
+          Button("Whole screen", systemImage: "rectangle.inset.filled") { s.captureWholeScreen() }
           Button("Choose window…", systemImage: "macwindow") { s.chooseWindow() }
           Button("Attach image…", systemImage: "photo") { s.chooseFile() }
+          Button("Paste image", systemImage: "doc.on.clipboard") { _ = s.pasteImage() }
+            .disabled(
+              NSPasteboard.general.string(forType: .string) != nil
+                || NSImage(pasteboard: .general) == nil)
+          Divider()
           Button("Try sample invoices", systemImage: "doc.text") { s.sample() }
         } label: {
           Image(systemName: "plus").frame(width: 26, height: 26)
@@ -255,6 +264,18 @@ struct Composer: View {
         .onKeyPress(keys: [.return]) { press in
           if press.modifiers.contains(.shift) { return .ignored }
           s.run()
+          return .handled
+        }
+        .onKeyPress(.upArrow) {
+          guard s.input.isEmpty || s.cyclingHistory, !s.promptHistory.isEmpty else {
+            return .ignored
+          }
+          s.historyUp()
+          return .handled
+        }
+        .onKeyPress(.downArrow) {
+          guard s.cyclingHistory else { return .ignored }
+          s.historyDown()
           return .handled
         }
         .disabled(s.working || live.committed || s.choosing)
@@ -322,6 +343,14 @@ struct WorkspaceView: View {
         Spacer()
         if s.isConnected {
           Menu {
+            ForEach(Model.allCases) { item in
+              Button {
+                s.model = item
+              } label: {
+                Label(item.label, systemImage: item == s.model ? "checkmark" : "circle")
+              }
+            }
+            Divider()
             Text(s.timing)
             Button("Change connection…") {
               s.stop()

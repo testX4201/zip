@@ -5,8 +5,8 @@
 <key>CFBundleIdentifier</key><string>dev.zip.mac</string>
 <key>CFBundleExecutable</key><string>Zip</string>
 <key>CFBundleIconFile</key><string>Zip.icns</string>
-<key>CFBundleShortVersionString</key><string>0.4.0</string>
-<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>0.6.0</string>
+<key>CFBundleVersion</key><string>6</string>
 <key>LSUIElement</key><true/>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>

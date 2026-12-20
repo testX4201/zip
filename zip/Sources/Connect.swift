@@ -177,6 +177,8 @@ struct Connect: View {
           report(note)
           return
         }
+        ZipPreferences.store.set(save, forKey: "dev.zip.remembered")
+        if save { ZipPreferences.store.set(model.rawValue, forKey: "dev.zip.model") }
         note = "Passed · " + result
         report(note + " · " + model.label + (save ? " · remembered" : " · session only"))
         success = true

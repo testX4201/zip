@@ -1,6 +1,16 @@
 import AppKit
 import SwiftUI
 
+func MarkdownInline(_ text: String) -> Text {
+  if let rich = try? AttributedString(
+    markdown: text,
+    options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+  {
+    return Text(rich)
+  }
+  return Text(text)
+}
+
 struct ZipSurface: View {
   @ObservedObject var s: Session
   let resize: (CGSize) -> Void
@@ -12,6 +22,8 @@ struct ZipSurface: View {
     Group {
       if let request = s.approval {
         ReviewPanel(approval: request, decide: s.approve).id(request.id).fixedSize()
+      } else if s.hudActive && s.working {
+        ActionHUD(s: s)
       } else if s.prefs {
         Connect(
           model: s.model, testEngine: s.verifyConnection ? s.engine : nil, onUse: s.connect,
@@ -68,7 +80,7 @@ private struct ReplyText: View {
   @State private var measured: CGFloat = 24
   var body: some View {
     ScrollView {
-      Text(text).font(.system(size: 14)).lineSpacing(3).textSelection(.enabled)
+      MarkdownInline(text).font(.system(size: 14)).lineSpacing(3).textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .onGeometryChange(for: CGFloat.self) {
@@ -77,6 +89,56 @@ private struct ReplyText: View {
           measured = $0
         }
     }.frame(height: min(184, max(19, ceil(measured) + 1))).scrollBounceBehavior(.basedOnSize)
+  }
+}
+
+private struct MicWaveform: View {
+  let level: Float
+  var body: some View {
+    HStack(spacing: 2.5) {
+      ForEach(0..<5, id: \.self) { index in
+        let weight = [0.48, 0.78, 1.0, 0.72, 0.42][index]
+        RoundedRectangle(cornerRadius: 1.3)
+          .fill(Color.orange.opacity(0.94))
+          .frame(width: 2.7, height: max(4, CGFloat(5 + level * 18 * Float(weight))))
+      }
+    }.frame(width: 24, height: 21).animation(.easeOut(duration: 0.08), value: level)
+      .accessibilityLabel("Microphone level")
+  }
+}
+
+struct ActionHUD: View {
+  @ObservedObject var s: Session
+  @State private var pulse = false
+  var body: some View {
+    HStack(spacing: 8) {
+      Badge(size: 20).scaleEffect(pulse ? 1.09 : 0.91)
+        .animation(.easeInOut(duration: 0.58).repeatForever(autoreverses: true), value: pulse)
+        .onAppear { pulse = true }
+      Button {
+        s.steer()
+      } label: {
+        HStack(spacing: 6) {
+          Text(s.hudText.isEmpty ? "Working…" : s.hudText)
+            .font(.system(size: 12.5, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          if s.stepCount > 0 {
+            Text("\(s.stepCount)").font(.caption2.weight(.semibold)).monospacedDigit()
+              .foregroundStyle(.white.opacity(0.9))
+              .padding(.horizontal, 5).padding(.vertical, 2)
+              .background(.white.opacity(0.14), in: Capsule())
+          }
+        }.contentShape(Rectangle())
+      }.buttonStyle(.plain).help("Click to steer mid-task")
+      Button {
+        s.stop()
+      } label: {
+        Image(systemName: "stop.fill").font(.system(size: 9.5, weight: .bold))
+          .foregroundStyle(.white).frame(width: 22, height: 22)
+          .background(Color.red.opacity(0.82), in: Circle())
+      }.buttonStyle(.plain).help("Stop (Esc × 2)").accessibilityLabel("Stop (Esc × 2)")
+    }.padding(.horizontal, 9).padding(.vertical, 7).frame(width: 268)
+      .fixedSize(horizontal: false, vertical: true)
   }
 }
 
@@ -97,7 +159,7 @@ struct QuickPrompt: View {
     if busy { return s.choosing ? "Choose a window…" : "Working…" }
     if s.mode == .point { return "What should I highlight?" }
     if s.mode == .draft { return "Describe your draft…" }
-    return s.turns.isEmpty ? "Ask Zip anything…" : "Ask a follow-up…"
+    return s.turns.isEmpty ? "Control computer or ask…" : "Follow up…"
   }
   private var answer: String {
     if s.working { return s.stream }
@@ -114,21 +176,91 @@ struct QuickPrompt: View {
     _ symbol: String, _ label: String, color: Color, action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
-      Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
-        .frame(width: 32, height: 32).foregroundStyle(.white)
+      Image(systemName: symbol).font(.system(size: 13, weight: .semibold))
+        .frame(width: 28, height: 28).foregroundStyle(.white)
         .contentTransition(.symbolEffect(.replace))
     }.buttonStyle(.plain)
       .glassEffect(.regular.tint(color).interactive(), in: .circle)
       .accessibilityLabel(label).help(label)
   }
+  private var overflowMenu: some View {
+    Menu {
+      if busy || s.listening || live.waiting { Button("Stop") { s.stop() } }
+      Menu("Context") {
+        Button("Whole screen", systemImage: "rectangle.inset.filled") { s.captureWholeScreen() }
+        Button("Active window", systemImage: "macwindow.onmacwindow") {
+          s.captureActiveWindowNow()
+        }
+        Button("Choose window…", systemImage: "macwindow") { s.chooseWindow() }
+        Button("Attach image…", systemImage: "photo") { s.chooseFile() }
+        Button("Paste image", systemImage: "doc.on.clipboard") { _ = s.pasteImage() }
+          .disabled(
+            NSPasteboard.general.string(forType: .string) != nil
+              || NSImage(pasteboard: .general) == nil)
+        Divider()
+        Button("Try sample invoices", systemImage: "doc.text") { s.sample() }
+      }
+      if s.isConnected {
+        Menu("Model · \(s.model.label)") {
+          ForEach(Model.allCases) { item in
+            Button {
+              s.model = item
+            } label: {
+              Label(item.label, systemImage: item == s.model ? "checkmark" : "circle")
+            }
+          }
+        }
+      }
+      Picker("Thinking", selection: $s.thinking) {
+        ForEach(ThinkingMode.allCases) { t in Text(t.label).tag(t) }
+      }
+      Picker("Autonomy", selection: $s.trust) {
+        ForEach(TrustMode.allCases) { mode in Text(mode.label).tag(mode) }
+      }
+      Picker("Mode", selection: $s.mode) {
+        ForEach(Mode.allCases) { m in Text(m.rawValue).tag(m) }
+      }.disabled(busy)
+      Divider()
+      Toggle("On-screen captions", isOn: $s.captionsEnabled)
+      Toggle("Act ahead while typing", isOn: $s.speculativeEnabled)
+      Toggle("Auto-see active window", isOn: $s.autoVision)
+      Toggle("Speak replies", isOn: $s.speakReplies)
+      Toggle("Keep open", isOn: $s.pinned)
+      Divider()
+      Button("Open workspace", systemImage: "arrow.up.left.and.arrow.down.right") {
+        s.expanded = true
+      }
+      Button("New conversation", systemImage: "square.and.pencil") {
+        s.clear()
+        s.focusTick += 1
+      }
+      if s.isConnected {
+        if !s.timing.isEmpty { Text(s.timing) }
+        Button("Fireworks settings…") { openSettings() }
+        Button("Disconnect") { s.disconnect() }
+        Button("Forget saved key", role: .destructive) { s.disconnect(true) }
+      } else {
+        Button("Connect Fireworks…") { openSettings() }
+      }
+      Divider()
+      if s.hotkey.enabled { Text("Toggle / stop     ⌥⇧Space") }
+      Text("Emergency stop   Esc × 2")
+      Button("Quit Zip") { NSApp.terminate(nil) }
+    } label: {
+      Image(systemName: "ellipsis").font(.system(size: 13.5, weight: .bold))
+        .foregroundStyle(.white.opacity(0.76)).frame(width: 24, height: 24)
+        .contentShape(Circle())
+    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("More")
+      .help("More · Model, Thinking, Autonomy, Workspace")
+  }
   private var inputRow: some View {
-    HStack(spacing: 10) {
-      Badge(size: 28)
+    HStack(spacing: 8) {
+      Badge(size: 24)
       TextField(
-        "", text: $s.input, prompt: Text(hint).foregroundColor(.white.opacity(0.64)),
+        "", text: $s.input, prompt: Text(hint).foregroundColor(.white.opacity(0.62)),
         axis: .vertical
       )
-      .accessibilityLabel("Ask Zip").textFieldStyle(.plain).font(.system(size: 16))
+      .accessibilityLabel("Ask Zip").textFieldStyle(.plain).font(.system(size: 14.5))
       .lineLimit(1...3).focused($focused).disabled(busy)
       .onSubmit { s.run() }
       .onKeyPress(keys: [.return]) { press in
@@ -136,108 +268,46 @@ struct QuickPrompt: View {
         s.run()
         return .handled
       }
+      .onKeyPress(.upArrow) {
+        guard s.input.isEmpty || s.cyclingHistory, !s.promptHistory.isEmpty else { return .ignored }
+        s.historyUp()
+        return .handled
+      }
+      .onKeyPress(.downArrow) {
+        guard s.cyclingHistory else { return .ignored }
+        s.historyDown()
+        return .handled
+      }
+      if s.listening { MicWaveform(level: s.voiceLevel) }
+      if !s.isConnected && !hasInput && !busy && !s.listening {
+        Button(action: openSettings) {
+          Image(systemName: "bolt.fill").font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.cyan).frame(width: 24, height: 24)
+        }.buttonStyle(.plain).help("Connect Fireworks")
+      }
       if busy {
         primary("stop.fill", "Stop", color: tone) { s.stop() }
       } else if s.listening {
         primary("waveform", "Finish dictation", color: .orange) { s.endDictation() }
       } else if hasInput {
-        if live.waiting {
-          MiniIcon("stop.fill", "Stop reply") { s.stop() }
-        } else {
-          MiniIcon("mic.fill", "Dictate") { s.dictate() }
-        }
         primary("arrow.up", live.active ? "Keep reply" : "Run", color: tone) { s.run() }
       } else {
         primary("mic.fill", "Dictate", color: tone) { s.dictate() }
       }
-    }.padding(.horizontal, 3).frame(minHeight: 36)
+      overflowMenu
+    }.padding(.horizontal, 2).frame(minHeight: 32)
   }
-  private var tools: some View {
-    HStack(spacing: 4) {
-      Menu {
-        Button("Choose window…", systemImage: "macwindow") { s.chooseWindow() }
-        Button("Attach image…", systemImage: "photo") { s.chooseFile() }
-        Button("Try sample invoices", systemImage: "doc.text") { s.sample() }
-        Button("Try a command", systemImage: "text.bubble") {
-          s.mode = .ask
-          s.input = "label Hello from Zip"
-          s.focusTick += 1
-        }
-      } label: {
-        Image(systemName: "plus").font(.system(size: 14, weight: .medium)).frame(
-          width: 27, height: 27
-        ).contentShape(Circle())
-      }.menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().help(
-        "Add a window or image"
-      ).accessibilityLabel("Add").disabled(busy)
-      if s.isConnected {
-        Button {
-          openSettings()
-        } label: {
-          HStack(spacing: 6) {
-            Circle().fill(.mint).frame(width: 6, height: 6)
-            Text(s.model.label).lineLimit(1)
-          }
-        }.buttonStyle(.plain).help("Fireworks settings").disabled(busy)
-      } else {
-        Button(action: openSettings) {
-          Label("Connect Fireworks", systemImage: "bolt.fill").labelStyle(.titleAndIcon)
-        }.buttonStyle(.plain).disabled(busy)
-      }
-      if s.mode != .ask {
-        Button {
-          s.mode = .ask
-        } label: {
-          HStack(spacing: 4) {
-            Text(s.mode.rawValue)
-            Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
-          }
-          .padding(.horizontal, 7).padding(.vertical, 3)
-          .background(.white.opacity(0.11), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .help("Switch back to Ask")
-        .accessibilityLabel("Mode \(s.mode.rawValue), switch to Ask")
-        .disabled(busy)
-      }
-      Spacer(minLength: 4)
-      if !s.turns.isEmpty || s.photo != nil || hasInput {
-        MiniIcon("square.and.pencil", "New conversation") {
-          s.clear()
-          s.focusTick += 1
-        }
-      }
-      if s.pinned { MiniIcon("pin.fill", "Unpin") { s.pinned = false } }
-      MiniIcon("arrow.up.left.and.arrow.down.right", "Open workspace") { s.expanded = true }
-      Menu {
-        if busy || s.listening || live.waiting { Button("Stop") { s.stop() } }
-        Button("New conversation") {
-          s.clear()
-          s.focusTick += 1
-        }
-        Toggle("Keep open", isOn: $s.pinned)
-        Picker("Mode", selection: $s.mode) {
-          ForEach(Mode.allCases) { m in Text(m.rawValue).tag(m) }
-        }.disabled(busy)
-        Divider()
-        if s.isConnected {
-          Text(s.timing)
-          Button("Change connection…") { openSettings() }
-          Button("Disconnect") { s.disconnect() }
-          Button("Forget saved key", role: .destructive) { s.disconnect(true) }
-        } else {
-          Button("Connect Fireworks…") { openSettings() }
-        }
-        Divider()
-        if s.hotkey.enabled { Text("Show or stop Zip     ⌥⇧Space") }
-        Button("Quit Zip") { NSApp.terminate(nil) }
-      } label: {
-        Image(systemName: "ellipsis").font(.system(size: 15, weight: .bold)).frame(
-          width: 27, height: 27
-        ).contentShape(Circle())
-      }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("More")
-        .help("More")
-    }.font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.76))
+  @ViewBuilder private var speculativeStrip: some View {
+    if !s.speculativeStatus.isEmpty {
+      HStack(spacing: 6) {
+        Image(systemName: "bolt.fill").font(.system(size: 10)).foregroundStyle(.cyan)
+        Text(s.speculativeStatus).font(.caption.weight(.medium)).lineLimit(1)
+        Spacer(minLength: 4)
+        Button("Undo") { s.undoSpeculative() }
+          .font(.caption2.weight(.semibold)).buttonStyle(.plain).foregroundStyle(.cyan)
+      }.padding(.horizontal, 8).padding(.vertical, 4)
+        .background(.cyan.opacity(0.12), in: Capsule())
+    }
   }
   @ViewBuilder private var attachment: some View {
     if let shot = s.photo {
@@ -249,13 +319,29 @@ struct QuickPrompt: View {
             Image(nsImage: shot.preview).resizable().scaledToFill().frame(width: 46, height: 32)
               .clipShape(.rect(cornerRadius: 6))
             VStack(alignment: .leading, spacing: 2) {
-              Text(shot.name).fontWeight(.medium).lineLimit(1)
+              HStack(spacing: 5) {
+                Text(shot.name).fontWeight(.medium).lineLimit(1)
+                Text(
+                  shot.source?.isDisplay == true
+                    ? "Screen" : shot.autoCaptured ? "Auto" : "Pinned"
+                )
+                .font(.system(size: 8.5, weight: .bold)).padding(.horizontal, 4)
+                .padding(.vertical, 1.5).background(.cyan.opacity(0.18), in: Capsule())
+              }
               Text(s.point?.text ?? (shot.source == nil ? "Image" : "Selected window")).lineLimit(1)
                 .foregroundStyle(.secondary)
             }
           }
         }.buttonStyle(.plain).help("Inspect in workspace")
         Spacer(minLength: 2)
+        if shot.autoCaptured {
+          MiniIcon(
+            s.contextLocked ? "lock.fill" : "lock",
+            s.contextLocked ? "Unlock context" : "Pin context"
+          ) {
+            s.contextLocked.toggle()
+          }
+        }
         if let target = shot.source {
           if s.point != nil {
             MiniIcon("scope", "Show on Mac") { s.highlight() }
@@ -301,6 +387,9 @@ struct QuickPrompt: View {
           }
         } else if !answer.isEmpty {
           HStack {
+            if let ms = live.active ? live.first : s.turns.last?.timing {
+              Text("· \(ms) ms").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            }
             Button("Copy", systemImage: "doc.on.doc") { s.copy(answer) }
             if s.intent == .draft || (!live.active && s.turns.last?.mode == .draft) {
               Button("Review draft", systemImage: "square.and.pencil") {
@@ -316,14 +405,13 @@ struct QuickPrompt: View {
     }
   }
   var body: some View {
-    VStack(alignment: .leading, spacing: 9) {
+    VStack(alignment: .leading, spacing: 7) {
       inputRow
+      speculativeStrip
       attachment
       details
-      Rectangle().fill(.white.opacity(0.13)).frame(height: 0.6).padding(.horizontal, 3)
-      tools
-    }.padding(.horizontal, 13).padding(.top, 12).padding(.bottom, 9)
-      .frame(width: 390).fixedSize(horizontal: false, vertical: true)
+    }.padding(.horizontal, 10).padding(.vertical, 8)
+      .frame(width: 330).fixedSize(horizontal: false, vertical: true)
       .background(
         LinearGradient(
           colors: [Color.blue.opacity(0.105), .clear], startPoint: .topLeading,

@@ -14,17 +14,21 @@ function rig() {
   const events = [],
     inputs = [],
     frames = [],
+    notifications = [],
     commands = new LocalCommands();
   let cursor = { x: 1, y: 2 },
     focus = "a",
     planned = [click],
     patchDelta = false,
     accept = true,
+    controlSnapshot = null,
+    frontPid = 15,
+    expectedMax = 1,
     n = 0;
   const native = {
     permitted: () => true,
-    controls: () => null,
-    front: () => ({ pid: 15 }),
+    controls: () => controlSnapshot,
+    front: () => ({ pid: frontPid }),
     focus: () => ({
       window: focus,
       frame: target.bounds,
@@ -68,7 +72,7 @@ function rig() {
       assert.equal(body.tools[0].function.name, "desktop");
       assert.equal(
         body.tools[0].function.parameters.properties.steps.maxItems,
-        1,
+        expectedMax,
       );
       assert.equal(
         body.messages.at(-1).content.at(-1).image_url.url,
@@ -105,8 +109,17 @@ function rig() {
     return true;
   };
   const controller = new AbortController();
-  const run = (job = question, receiver = call) =>
-    runJob(job, native, receiver, controller.signal, commands);
+  const run = (job = question, receiver = call) => {
+    expectedMax = job.trust === "smart" ? 3 : 1;
+    return runJob(
+      job,
+      native,
+      receiver,
+      controller.signal,
+      commands,
+      (op, payload) => notifications.push({ op, ...payload }),
+    );
+  };
   return {
     takeOver: () => {
       cursor = { x: 120, y: 30 };
@@ -116,6 +129,7 @@ function rig() {
     inputs,
     events,
     frames,
+    notifications,
     call,
     controller,
     change: () => {
@@ -123,6 +137,12 @@ function rig() {
     },
     plan: (s) => {
       planned = s;
+    },
+    controls: (snapshot) => {
+      controlSnapshot = snapshot;
+    },
+    frontmost: (pid) => {
+      frontPid = pid;
     },
     refuse: () => {
       accept = false;
@@ -263,4 +283,720 @@ test("Zip voice prefix stays local, cancelled scroll never sends a wheel event",
   assert.ok(r.events.includes("frame"));
   assert.equal(r.inputs.length, 0);
   assert.equal(r.events.includes("inference"), false);
+});
+const benignControls = (name = "Continue") => ({
+  window: "fixture",
+  controls: [
+    {
+      role: "button",
+      id: "safe-button",
+      name,
+      x: 211,
+      y: 199,
+      width: 40,
+      height: 26,
+    },
+  ],
+});
+const smartJob = (extra = {}) => ({
+  ...question,
+  trust: "smart",
+  ...extra,
+});
+test("smart trust auto-runs a safe three-step batch with progress and pulse events", async () => {
+  const r = rig();
+  r.controls(benignControls());
+  r.plan([
+    { action: "click", x: 250, y: 500, effect: "none" },
+    { action: "type", text: "hello" },
+    { action: "scroll", dy: 300, x: 500, y: 500 },
+  ]);
+  const answer = await r.run(smartJob());
+  assert.equal(answer.applied, 3);
+  assert.equal(answer.text, "The window changed.");
+  assert.deepEqual(
+    r.inputs.filter(([op]) => op !== "move"),
+    [
+      ["click", { x: 231, y: 212 }, "left", 1],
+      ["type", "hello"],
+      ["scroll", 300],
+    ],
+  );
+  assert.equal(r.events.filter((op) => op === "review").length, 0);
+  const texts = r.notifications
+    .filter((event) => event.op === "progress")
+    .map((event) => event.text);
+  assert.ok(texts.includes('Clicking "Continue"…'));
+  assert.ok(texts.includes("Typing…"));
+  assert.ok(texts.includes("Scrolling down…"));
+  const pulse = r.notifications.find((event) => event.op === "pulse");
+  assert.deepEqual({ x: pulse?.x, y: pulse?.y }, { x: 250, y: 500 });
+  assert.equal(pulse?.label, "Continue");
+});
+test("smart trust still reviews consequential clicks and terminal enter", async () => {
+  const cases = [
+    {
+      steps: [{ action: "click", x: 250, y: 500, effect: "none" }],
+      controls: benignControls("Delete"),
+      job: smartJob(),
+      name: "delete-labelled control",
+    },
+    {
+      steps: [{ action: "click", x: 700, y: 500, effect: "send" }],
+      job: smartJob(),
+      name: "declared send click",
+    },
+    {
+      steps: [{ action: "press", text: "enter" }],
+      job: smartJob({
+        target: { ...target, bundle: "com.apple.Terminal" },
+      }),
+      name: "terminal enter",
+    },
+    {
+      steps: [{ action: "click", x: 700, y: 500 }],
+      job: smartJob(),
+      name: "unnamed click",
+    },
+  ];
+  for (const fixture of cases) {
+    const r = rig();
+    if (fixture.controls) r.controls(fixture.controls);
+    r.plan(fixture.steps);
+    const answer = await r.run(fixture.job);
+    assert.equal(answer.text, "The window changed.", fixture.name);
+    assert.equal(
+      r.events.filter((op) => op === "review").length,
+      1,
+      fixture.name,
+    );
+  }
+});
+test("smart trust stops a batch when a consequential step is refused", async () => {
+  const r = rig();
+  r.refuse();
+  r.plan([
+    { action: "type", text: "hello" },
+    { action: "press", text: "enter" },
+    { action: "scroll", dy: 200, x: 500, y: 500 },
+  ]);
+  await assert.rejects(
+    r.run(
+      smartJob({
+        target: { ...target, bundle: "com.apple.Terminal" },
+      }),
+    ),
+    /Cancelled/,
+  );
+  assert.deepEqual(
+    r.inputs.filter(([op]) => op !== "move"),
+    [["type", "hello"]],
+  );
+  assert.ok(!r.inputs.some(([op, key]) => op === "press" && key === "enter"));
+  assert.equal(r.events.filter((op) => op === "review").length, 1);
+});
+const displayTarget = {
+  ...target,
+  display: true,
+  bounds: { x: 0, y: 0, width: 1200, height: 800 },
+};
+test("whole-display targeting avoids Zip and still halts on pointer takeover", async () => {
+  const job = { ...question, hostPid: 999, target: displayTarget };
+  const r = rig();
+  const answer = await r.run(job);
+  assert.equal(answer.text, "The window changed.");
+  assert.ok(r.inputs.some(([op]) => op === "click"));
+  const blocked = rig();
+  blocked.frontmost(999);
+  await assert.rejects(blocked.run(job), /Paused/);
+  assert.deepEqual(blocked.inputs, []);
+  const takeover = rig();
+  await assert.rejects(
+    takeover.run(job, async (op, value) => {
+      if (op === "guard") takeover.takeOver();
+      return takeover.call(op, value);
+    }),
+    /Paused/,
+  );
+  assert.ok(!takeover.inputs.some(([op]) => op === "click"));
+});
+
+const { pickThinking, DESTRUCTIVE_SHELL } = require("../agent.cjs");
+
+test("inspect routes natural browser, screen, game and code prompts to agent", () => {
+  for (const s of [
+    "Check my discord tab",
+    "Can you go to youtube and search for 3blue1brown?",
+    "Play aim trainer on humanbenchmark.com",
+    "Solve this problem on my screen",
+    "Run a python script to factor 99991",
+    "Recreate Euler's Formula in Overleaf",
+    "Try gauntle.com",
+  ]) {
+    assert.equal(inspect(s).kind, "agent", s);
+  }
+  assert.equal(inspect("which invoice is first?").kind, "answer");
+  assert.equal(inspect("What is the capital of Japan?").kind, "answer");
+});
+
+test("pickThinking adapts reasoning effort for hard math, coding, errors and fast tasks", () => {
+  assert.equal(
+    pickThinking("auto", "Check my discord tab", 0, false).reasoning_effort,
+    "none",
+  );
+  assert.equal(
+    pickThinking(
+      "auto",
+      "Open https://youtube.com/results?search_query=euler",
+      0,
+      false,
+    ).reasoning_effort,
+    "none",
+  );
+  assert.equal(
+    pickThinking("auto", "Prove Euler's formula in LaTeX on Overleaf", 0, false)
+      .reasoning_effort,
+    "medium",
+  );
+  assert.equal(
+    pickThinking("high", "Prove Euler's formula in LaTeX", 0, false)
+      .reasoning_effort,
+    "high",
+  );
+  assert.equal(
+    pickThinking("auto", "Write a short script", 0, false).reasoning_effort,
+    "medium",
+  );
+  assert.equal(
+    pickThinking("auto", "Click next", 2, true).reasoning_effort,
+    "high",
+  );
+  assert.equal(
+    pickThinking("none", "Prove theorem", 0, true).reasoning_effort,
+    "none",
+  );
+  assert.equal(
+    pickThinking("high", "Click next", 0, false).reasoning_effort,
+    "high",
+  );
+});
+
+test("autonomous mode runs browser, memory, shell, paste, caption and reflex end-to-end", async () => {
+  const events = [];
+  const pastes = [];
+  const clicks = [];
+  const captions = [];
+  const chromeLog = [];
+  let turn = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42 }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 10, y: 10 }),
+    open: async () => {},
+    chrome: {
+      listTabs: async () => [
+        {
+          window: 1,
+          index: 1,
+          active: true,
+          id: 10,
+          title: "Mail",
+          url: "https://mail.example",
+        },
+        {
+          window: 1,
+          index: 5,
+          active: false,
+          id: 15,
+          title: "Discord | @Friend",
+          url: "https://discord.com/channels/@me/1",
+        },
+      ],
+      switchTab: async (a) => {
+        chromeLog.push(["switch", a.query || a.index]);
+        return {
+          switched: true,
+          index: 5,
+          title: "Discord | @Friend",
+          url: "https://discord.com/channels/@me/1",
+        };
+      },
+      readPage: async () => ({
+        title: "Discord",
+        url: "https://discord.com",
+        text: "Friend: hello!",
+        interactive: [],
+      }),
+      openUrl: async (a) => ({ opened: true, url: a.url, index: 6, id: 16 }),
+      closeTab: async () => ({ status: "closed" }),
+      evalJs: async () => "ok",
+    },
+    shell: async (cmd) => ({ exitCode: 0, stdout: "ran:" + cmd, stderr: "" }),
+    driver: {
+      strokes: () => 0,
+      clicks: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: (pt) => clicks.push(pt),
+      scroll: () => {},
+    },
+  };
+  const call = async (op, arg) => {
+    events.push(op);
+    if (op === "frame")
+      return (
+        "data:image/jpeg;base64," + Buffer.from("img" + turn).toString("base64")
+      );
+    if (op === "paste") {
+      pastes.push(arg.text);
+      return true;
+    }
+    if (op === "review") return false;
+    if (op === "inference") {
+      turn++;
+      if (turn === 1) {
+        assert.ok(arg.body.messages[0].content.includes("Discord | @Friend"));
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  tool_calls: [
+                    {
+                      id: "c1",
+                      type: "function",
+                      function: {
+                        name: "browser",
+                        arguments: JSON.stringify({
+                          action: "switch_tab",
+                          query: "discord",
+                        }),
+                      },
+                    },
+                    {
+                      id: "c2",
+                      type: "function",
+                      function: {
+                        name: "caption",
+                        arguments: JSON.stringify({
+                          text: "Checking Discord…",
+                        }),
+                      },
+                    },
+                    {
+                      id: "c3",
+                      type: "function",
+                      function: {
+                        name: "memory",
+                        arguments: JSON.stringify({
+                          action: "set",
+                          key: "last_tab",
+                          value: "Discord",
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      if (turn === 2) {
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  tool_calls: [
+                    {
+                      id: "c4",
+                      type: "function",
+                      function: {
+                        name: "shell",
+                        arguments: JSON.stringify({ command: "echo hi" }),
+                      },
+                    },
+                    {
+                      id: "c5",
+                      type: "function",
+                      function: {
+                        name: "desktop",
+                        arguments: JSON.stringify({
+                          steps: [
+                            {
+                              action: "paste",
+                              text: "\\begin{theorem}E\\end{theorem}",
+                            },
+                          ],
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return {
+        status: 200,
+        json: {
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: "Friend said hello on Discord.",
+              },
+            },
+          ],
+        },
+      };
+    }
+    return true;
+  };
+  const res = await runJob(
+    {
+      text: "Check my discord tab",
+      model: "fixture",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+    },
+    native,
+    call,
+    new AbortController().signal,
+    new LocalCommands(),
+    (op, payload) => {
+      if (op === "caption") captions.push(payload);
+    },
+  );
+  assert.equal(res.text, "Friend said hello on Discord.");
+  assert.equal(res.memory.last_tab, "Discord");
+  assert.deepEqual(chromeLog, [["switch", "discord"]]);
+  assert.deepEqual(pastes, ["\\begin{theorem}E\\end{theorem}"]);
+  assert.ok(captions.some((c) => c.text === "Checking Discord…" && !c.final));
+  assert.ok(
+    captions.some((c) => c.text === "Friend said hello on Discord." && c.final),
+  );
+  assert.equal(events.filter((e) => e === "review").length, 0);
+});
+
+test("autonomous mode guards destructive shell commands with review", async () => {
+  assert.ok(DESTRUCTIVE_SHELL.test("rm -rf /tmp/foo"));
+  assert.ok(DESTRUCTIVE_SHELL.test("sudo reboot"));
+  assert.ok(!DESTRUCTIVE_SHELL.test("python3 -c 'print(2+2)'"));
+  let reviewed = 0;
+  let shellRan = false;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42 }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 0, y: 0 }),
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    shell: async () => {
+      shellRan = true;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    driver: {
+      strokes: () => 0,
+      clicks: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+  await assert.rejects(
+    runJob(
+      {
+        text: "run cleanup",
+        model: "fixture",
+        target: displayTarget,
+        trust: "auto",
+        hostPid: 999,
+      },
+      native,
+      async (op) => {
+        if (op === "frame") return "data:image/jpeg;base64,abc";
+        if (op === "review") {
+          reviewed++;
+          return false;
+        }
+        if (op === "inference") {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "d1",
+                        type: "function",
+                        function: {
+                          name: "shell",
+                          arguments: JSON.stringify({
+                            command: "rm -rf ~/test",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return true;
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    ),
+    /Cancelled/,
+  );
+  assert.equal(reviewed, 1);
+  assert.equal(shellRan, false);
+});
+
+test("autonomous reflex vlm_roi clicks mapped ROI coordinates with subsecond timing telemetry", async () => {
+  const clicks = [];
+  let cursor = { x: 0, y: 0 };
+  let inf = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42 }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => cursor,
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    driver: {
+      strokes: () => 0,
+      clicks: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: (p) => {
+        cursor = p;
+      },
+      press: () => {},
+      type: () => {},
+      click: (pt) => clicks.push(pt),
+      scroll: () => {},
+    },
+  };
+  const res = await runJob(
+    {
+      text: "Play aim trainer",
+      model: "fixture",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "frame") return "data:image/jpeg;base64,abc";
+      if (op === "inference") {
+        inf++;
+        if (inf === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "r1",
+                        type: "function",
+                        function: {
+                          name: "reflex",
+                          arguments: JSON.stringify({
+                            mode: "vlm_roi",
+                            roi: { x: 200, y: 200, w: 600, h: 400 },
+                            target_desc: "white bullseye",
+                            count: 2,
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (inf === 2 || inf === 3) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  message: { role: "assistant", content: '{"x":500,"y":500}' },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                message: { role: "assistant", content: "Finished 2 targets." },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(res.text, "Finished 2 targets.");
+  assert.equal(clicks.length, 2);
+  // ROI (200..800, 200..600) midpoint (500,500) -> global (500,400) -> on 1200x800 display = (600, 320)
+  assert.equal(Math.round(clicks[0].x), 600);
+  assert.equal(Math.round(clicks[0].y), 320);
+});
+
+test("autonomous mode recovers from finish_reason length and dispatches browser click & keys", async () => {
+  const actions = [];
+  let inf = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42 }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 0, y: 0 }),
+    open: async () => {},
+    chrome: {
+      listTabs: async () => [],
+      clickEl: async (a) => {
+        actions.push(["click", a.selector, a.clicks]);
+        return { clicked: true, clicks: a.clicks || 1 };
+      },
+      sendKeys: async (a) => {
+        actions.push(["keys", a.text, a.submit]);
+        return { sent: true, keys: a.text.length };
+      },
+    },
+    driver: {
+      strokes: () => 0,
+      clicks: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+  const res = await runJob(
+    {
+      text: "Solve Wordy puzzle",
+      model: "fixture",
+      target: null,
+      trust: "auto",
+      hostPid: 999,
+    },
+    native,
+    async (op) => {
+      if (op === "inference") {
+        inf++;
+        if (inf === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "length",
+                  message: { role: "assistant", content: "" },
+                },
+              ],
+            },
+          };
+        }
+        if (inf === 2) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "b1",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "click",
+                            selector: "[data-cell-idx='4']",
+                            clicks: 2,
+                          }),
+                        },
+                      },
+                      {
+                        id: "b2",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "keys",
+                            text: "SMILE",
+                            submit: true,
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "Solved cleanly." },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(inf, 3);
+  assert.equal(res.text, "Solved cleanly.");
+  assert.deepEqual(actions, [
+    ["click", "[data-cell-idx='4']", 2],
+    ["keys", "SMILE", true],
+  ]);
 });

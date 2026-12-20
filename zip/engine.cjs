@@ -8,10 +8,13 @@ const { question, visible, keyNames } = require("../app/controls/question");
 const { controlMap, hit, hints } = require("../app/controls/map");
 const ChatCompletions = require("../app/chat-completions");
 const { setTimeout: pause } = require("node:timers/promises");
+const { runAutonomous, makeChromeBridge } = require("./agent.cjs");
 const local = new LocalCommands();
 const annotations = new Set(["box", "line", "label"]);
 const actVerb =
-  /^(?:do\s*:|act\s*:|open\b|launch\b|type\b|label\b|press\b|click\b|(?:double|right)[ -]click\b|move (?:the )?(?:cursor|pointer)\b|scroll\b|select\b|fill\b|go to\b|navigate\b|switch\b|search\b|tap\b|check the box\b|sort\b|change\b|set\b|turn (?:on|off)\b|rename\b|close\b|save\b|expand\b|collapse\b|play\b|pause\b|filter\b|choose\b|copy\b|paste\b|drag\b|submit\b|add\b|send\b|delete\b|remove\b|move\b|find and\b)/i;
+  /^(?:do\s*:|act\s*:|open\b|launch\b|type\b|label\b|press\b|click\b|(?:double|right)[ -]click\b|move (?:the )?(?:cursor|pointer)\b|scroll\b|select\b|fill\b|go (?:to|on)\b|navigate\b|visit\b|browse\b|switch\b|search\b|tap\b|check\b|look at\b|inspect\b|read (?:my|the)\b|view\b|sort\b|change\b|set\b|turn (?:on|off)\b|rename\b|close\b|save\b|expand\b|collapse\b|play\b|beat\b|pause\b|filter\b|choose\b|copy\b|paste\b|drag\b|submit\b|add\b|send\b|delete\b|remove\b|move\b|find\b|watch\b|solve\b|write (?:in|into|on|to|a (?:python|bash|shell|swift|js|script|program|file|latex))\b|edit\b|fix\b|compile\b|recompile\b|run\b|execute\b|build\b|test\b|make\b|create\b|recreate\b|start\b|complete\b)/i;
+const computerCue =
+  /\b(?:chrome|tabs?|browser|discord|youtube|overleaf|human ?benchmark|gauntle|aim trainer|reaction time|chimp test|number memory|verbal memory|sequence memory|typing test|terminal|finder|notes|slack|gmail|github|website|webpage|https?:\/\/|[a-z0-9-]+\.(?:com|org|io|ai|net|edu|au|dev)\b|my screen|on screen|other apps?|my computer|python script|shell|bash|command line|recompile|cocalc|geogebra)\b/i;
 const allowed = (steps) => {
   supported(steps);
   for (const s of steps) {
@@ -55,8 +58,8 @@ function inspect(text, commands = local) {
     };
   }
   const q = withoutCommandPrefix(text.trim()).replace(/^zip[, ]+/i, "");
-  return actVerb.test(q)
-    ? { kind: "agent", description: "Work in the selected window" }
+  return actVerb.test(q) || computerCue.test(q)
+    ? { kind: "agent", description: "Autonomous computer use" }
     : { kind: "answer" };
 }
 class Fireworks extends ChatCompletions {
@@ -72,7 +75,9 @@ class Fireworks extends ChatCompletions {
               .replaceAll("Opensky", "Zip")
               .replace(
                 "Use open with a listed app name, otherwise use OS search.",
-                "Stay inside the selected window.",
+                this.wholeScreen
+                  ? "The whole display is in scope. Never act in Zip itself."
+                  : "Stay inside the selected window.",
               )
               .replace(
                 "copy_region puts an image on clipboard for pasting. record saves a WebM in Videos.",
@@ -85,16 +90,18 @@ class Fireworks extends ChatCompletions {
     body.max_tokens = 900;
     body.reasoning_effort = "none";
     if (body.tools) {
-      body.tools[0].function.description =
-        "Take exactly one desktop action on this window. Coordinates use a top-left 0 to 1000 grid. Inspect the next picture before continuing.";
+      const smart = (this.maxSteps ?? 1) > 1;
+      body.tools[0].function.description = smart
+        ? "Take up to three low-risk desktop actions in scope. Coordinates use a top-left 0 to 1000 grid. Pause before consequential actions and inspect the next picture before continuing."
+        : "Take exactly one desktop action on this window. Coordinates use a top-left 0 to 1000 grid. Inspect the next picture before continuing.";
       const schema = structuredClone(
         body.tools[0].function.parameters.properties.steps,
       );
-      schema.maxItems = 1;
+      schema.maxItems = this.maxSteps ?? 1;
+      const blocked = ["copy_region", "record"];
+      if (!this.allowOpen) blocked.push("open");
       schema.items.properties.action.enum =
-        schema.items.properties.action.enum.filter(
-          (a) => !["copy_region", "record", "open"].includes(a),
-        );
+        schema.items.properties.action.enum.filter((a) => !blocked.includes(a));
       body.tools[0].function.parameters.properties.steps = schema;
     }
     return body;
@@ -151,7 +158,27 @@ function explain(s, app, item) {
     }[a];
   return q;
 }
-async function runJob(job, native, call, signal, commands = local) {
+function describeStep(s, item) {
+  const a = s.action;
+  if (a === "click")
+    return item?.name ? `Clicking "${item.name}"…` : "Clicking…";
+  if (a === "double_click") return "Double-clicking…";
+  if (a === "right_click") return "Right-clicking…";
+  if (a === "type") return "Typing…";
+  if (a === "press") return "Pressing " + keyNames(s.text) + "…";
+  if (a === "scroll") return s.dy >= 0 ? "Scrolling down…" : "Scrolling up…";
+  if (a === "open") return "Opening " + s.text + "…";
+  if (a === "move") return "Moving pointer…";
+  return "Working…";
+}
+async function runJob(
+  job,
+  native,
+  call,
+  signal,
+  commands = local,
+  emit = () => {},
+) {
   const { driver } = native;
   const check = () => signal.throwIfAborted();
   const host = async (op, payload = {}) => {
@@ -179,7 +206,16 @@ async function runJob(job, native, call, signal, commands = local) {
     onMark: (m) => marks.push(m),
   });
   function focus() {
-    const app = native.front();
+    const app = native.front?.();
+    if (target?.display === true) {
+      if (app?.pid === (job.hostPid ?? process.ppid)) throw changed();
+      const f = typeof native.focus === "function" ? native.focus() : null;
+      return {
+        window: String(app?.pid ?? f?.window ?? "display"),
+        frame: bounds,
+        field: f?.field ?? null,
+      };
+    }
     if (app?.pid !== target.pid) throw changed();
     const f = native.focus();
     if (
@@ -209,78 +245,129 @@ async function runJob(job, native, call, signal, commands = local) {
   }
   async function act(batch, manual = false) {
     allowed(batch);
-    // A new frame and review for every input. Never start a partial batch.
-    if (batch.length !== 1) throw Error("Ask for one action at a time.");
-    const s = { ...batch[0] },
-      a = s.action;
-    if (a === "open") {
-      if (!manual) throw Error("Select a window first.");
-      await review(s);
-      await runner.act([s], { signal });
-      return "Opened " + s.text + ".";
-    }
-    if (annotations.has(a) || a === "wait") {
-      await runner.act([s], { signal });
-      for (const mark of marks.splice(0)) await host("mark", { mark });
-      return a === "wait" ? "Waited." : "Highlighted on your Mac.";
-    }
-    if (!target) throw Error("Select a window with + first.");
-    if ((a.includes("click") || a === "scroll") && s.x == null) {
-      if (a !== "scroll") throw Error("Name a visible target for the click.");
-      s.x = 500;
-      s.y = 500;
-    }
-    const signature = JSON.stringify([a, s.x, s.y, s.text, s.dy]);
-    if (!manual && signature === lastAction && frame === previousFrame)
-      throw Error("Paused · No visible change. Check the window.");
-    // Snapshot and focus refer only to the chosen window. The Swift host
-    // compares local pixels from its ScreenCaptureKit filter on each check.
-    await host("activate");
-    const initial = confirmTarget();
-    // Show the current keyboard or scroll destination in the review, even
-    // if the attachment was added several minutes ago. Point clicks remain
-    // bound to the image where the person selected the label.
-    if (manual && !a.includes("click")) await host("frame");
-    const screen = {
-      bounds: () => bounds,
-      cursor: native.cursor,
-      focus: () => JSON.stringify(focus()),
-      crop: (r) => host("patch", { region: r }),
-    };
-    const binding = await bindTarget([s], screen, { signal });
-    const item = s.x != null ? hit(controls, s.x, s.y) : null;
-    await review(s, item);
-    await host("activate");
-    const originalClicks = driver.clicks(),
-      originalStrokes = driver.strokes();
-    const fresh = () => {
-      const f = confirmTarget();
+    const smart = job.trust === "smart";
+    // Validate the whole batch before input. Strict mode keeps Zip's original
+    // one-action rule; smart mode may chain at most three low-risk steps.
+    if (!smart && batch.length !== 1)
+      throw Error("Ask for one action at a time.");
+    if (smart && batch.length < 1) throw Error("Ask for one action at a time.");
+    if (smart && batch.length > 3) throw Error("Too many steps in one batch.");
+    const done = [];
+    for (const raw of batch) {
+      const s = { ...raw },
+        a = s.action;
+      if (a === "open") {
+        if (!manual && !target?.display) throw Error("Select a window first.");
+        await review(s);
+        emit("progress", {
+          text: "Opening " + s.text + "…",
+          step: applied + 1,
+        });
+        await runner.act([s], { signal });
+        applied++;
+        done.push(a);
+        continue;
+      }
+      if (annotations.has(a) || a === "wait") {
+        await runner.act([s], { signal });
+        for (const mark of marks.splice(0)) await host("mark", { mark });
+        done.push(a);
+        continue;
+      }
+      if (!target) throw Error("Select a window with + first.");
+      if ((a.includes("click") || a === "scroll") && s.x == null) {
+        if (a !== "scroll") throw Error("Name a visible target for the click.");
+        s.x = 500;
+        s.y = 500;
+      }
+      const signature = JSON.stringify([a, s.x, s.y, s.text, s.dy]);
       if (
-        initial.window !== f.window ||
-        driver.clicks() !== originalClicks ||
-        driver.strokes() !== originalStrokes ||
-        driver.pressing()
+        !manual &&
+        batch.length === 1 &&
+        signature === lastAction &&
+        frame === previousFrame
       )
-        throw changed();
-      if (
-        keyboard(a) &&
-        JSON.stringify(initial.field) !== JSON.stringify(f.field)
-      )
-        throw changed();
-    };
-    const verify = async (step, method) => {
-      fresh();
-      await binding.verify(step, method);
-      await host("guard", { step, method });
-      check();
-      fresh();
-    };
-    await runner.act(binding.steps, { signal, verify, bounds: binding.bounds });
-    applied++;
-    previousFrame = frame;
-    lastAction = signature;
-    await pause(185, undefined, { signal });
-    return "Performed " + a + ". Inspect the updated window.";
+        throw Error("Paused · No visible change. Check the window.");
+      const item = s.x != null ? hit(controls, s.x, s.y) : null;
+      const app = { id: target?.bundle || "", name: target?.name || "" };
+      const kind = cost(s, { item, app, platform: "darwin" });
+      const willReview = !smart || kind !== null;
+      emit("progress", { text: describeStep(s, item), step: applied + 1 });
+      // Snapshot and focus refer to the selected window or, for an explicit
+      // whole-display target, to that display. The Swift host checks whether
+      // its HUD overlaps this target point before input.
+      await host("activate", { step: s });
+      const initial = confirmTarget();
+      // Show the current keyboard or scroll destination in the review, even
+      // if the attachment was added several minutes ago. Point clicks remain
+      // bound to the image where the person selected the label.
+      if (manual && !a.includes("click") && willReview) await host("frame");
+      const screen = {
+        bounds: () => bounds,
+        cursor: native.cursor,
+        focus: () => JSON.stringify(focus()),
+        crop: (r) => host("patch", { region: r }),
+      };
+      const binding = await bindTarget([s], screen, {
+        signal,
+        review: willReview,
+      });
+      if (willReview) {
+        await review(s, item);
+        await host("activate", { step: s });
+      } else if (s.x != null && (a.includes("click") || a === "scroll")) {
+        emit("pulse", {
+          x: s.x,
+          y: s.y,
+          label: item?.name || describeStep(s, item),
+        });
+        await pause(120, undefined, { signal });
+      }
+      const originalClicks = driver.clicks(),
+        originalStrokes = driver.strokes();
+      const fresh = () => {
+        const f = confirmTarget();
+        if (
+          initial.window !== f.window ||
+          driver.clicks() !== originalClicks ||
+          driver.strokes() !== originalStrokes ||
+          driver.pressing()
+        )
+          throw changed();
+        if (
+          !target?.display &&
+          keyboard(a) &&
+          JSON.stringify(initial.field) !== JSON.stringify(f.field)
+        )
+          throw changed();
+      };
+      const verify = async (step, method) => {
+        fresh();
+        await binding.verify(step, method);
+        await host("guard", { step, method });
+        check();
+        fresh();
+      };
+      await runner.act(binding.steps, {
+        signal,
+        verify,
+        bounds: binding.bounds,
+      });
+      applied++;
+      done.push(a);
+      previousFrame = frame;
+      lastAction = signature;
+      await pause(batch.length > 1 ? 95 : 160, undefined, { signal });
+    }
+    if (batch.length === 1) {
+      const only = batch[0],
+        a = only.action;
+      if (a === "open") return "Opened " + only.text + ".";
+      if (annotations.has(a) || a === "wait")
+        return a === "wait" ? "Waited." : "Highlighted on your Mac.";
+      return "Performed " + a + ". Inspect the updated window.";
+    }
+    return "Performed " + done.join(", ") + ". Inspect the updated window.";
   }
   if (job.point) {
     if (!Number.isFinite(job.point.x) || !Number.isFinite(job.point.y))
@@ -300,6 +387,18 @@ async function runJob(job, native, call, signal, commands = local) {
     commands.completed(step);
     return { text, local: true, applied };
   }
+  if (job.trust === "auto") {
+    if (!job.model) throw Error("Connect Fireworks for this task.");
+    return runAutonomous(job, native, call, signal, emit, {
+      runner,
+      allowed,
+      describeStep,
+      annotations,
+      confirmTarget,
+      review,
+      target,
+    });
+  }
   if (!target) throw Error("Select a window with + first.");
   if (!job.model) throw Error("Connect Fireworks for this task.");
   let answer, failure;
@@ -311,7 +410,12 @@ async function runJob(job, native, call, signal, commands = local) {
     )
       throw changed();
     controls = [];
-    if (native.permitted() && native.front()?.pid === target.pid) {
+    const frontPid = native.front()?.pid;
+    if (
+      native.permitted() &&
+      frontPid !== (job.hostPid ?? process.ppid) &&
+      (target?.display === true || frontPid === target.pid)
+    ) {
       confirmTarget();
       controls = controlMap(native.controls(), bounds);
     }
@@ -323,9 +427,22 @@ async function runJob(job, native, call, signal, commands = local) {
       model: job.model,
       provider: "fireworks",
       preferences:
-        "Your name is Zip. Only the chosen window is in scope. Use exactly one tool step per image and inspect the next image. Do not launch other apps, record, or copy regions. Stop when done.",
+        "Your name is Zip. " +
+        (target?.display === true
+          ? "The whole display is in scope, except Zip itself. "
+          : "Only the chosen window is in scope. ") +
+        (job.trust === "smart"
+          ? "You may group up to 3 low-risk steps, such as clicking a field and typing, in one turn. Pause before consequential actions. "
+          : "Use exactly one tool step per image and inspect the next image. ") +
+        "Do not record or copy regions. Stop when done.",
+      maxSteps: job.trust === "smart" ? 3 : 1,
+      allowOpen: job.trust === "smart" && target?.display === true,
+      wholeScreen: target?.display === true,
       arm: check,
-      status: () => {},
+      status: (text) => {
+        if (typeof text === "string" && text.trim())
+          emit("progress", { text: text.trim().slice(0, 120), step: applied });
+      },
       frame: frames,
       observe: () => hints(controls),
       act: (steps) => act(steps),
@@ -449,8 +566,26 @@ function serve() {
       local.reset();
       return;
     }
-    if (typeof m.id !== "string" || typeof m.text !== "string") return;
+    if (typeof m.id !== "string") return;
     const id = m.id;
+    if (m.op === "chrome") {
+      const bridge = makeChromeBridge();
+      const act = m.action;
+      Promise.resolve()
+        .then(() => {
+          if (act === "list_tabs") return bridge.listTabs();
+          if (act === "switch_tab") return bridge.switchTab(m);
+          if (act === "open_url") return bridge.openUrl(m);
+          if (act === "close_tab") return bridge.closeTab(m);
+          if (act === "read_page") return bridge.readPage();
+          if (act === "eval_js") return bridge.evalJs(m.code);
+          throw Error("Unknown chrome action");
+        })
+        .then((value) => send({ id, op: "result", value }))
+        .catch((e) => send({ id, op: "error", text: String(e?.message || e) }));
+      return;
+    }
+    if (typeof m.text !== "string") return;
     if (m.op === "inspect") {
       try {
         send({ id, op: "result", ...inspect(m.text) });
@@ -485,14 +620,23 @@ function serve() {
     const request = demo
       ? (op, payload) => host(op, { ...payload, clicked: input.didClick() })
       : host;
-    runJob(m, input, request, c.signal, demo ? new LocalCommands() : local)
+    runJob(
+      m,
+      input,
+      request,
+      c.signal,
+      demo ? new LocalCommands() : local,
+      (op, payload) => {
+        if (current === c) send({ id, op, ...payload });
+      },
+    )
       .then((result) => {
         if (current === c) send({ id, op: "result", ...result });
       })
       .catch((e) => {
         if (current !== c) return;
         const safe =
-          /^(Paused ·|Cancelled$|Select a window|Name a visible|Accessibility access|Connect Fireworks|Fireworks returned|Check your Fireworks|Fireworks needs|Fireworks rate|Ask for one action|Unsupported|Invalid (shortcut|scroll|position)|Could not open)/;
+          /^(Paused ·|Cancelled$|Select a window|Name a visible|Accessibility access|Connect Fireworks|Fireworks returned|Check your Fireworks|Fireworks needs|Fireworks rate|Ask for one action|Too many steps|Unsupported|Invalid (shortcut|scroll|position)|Could not open)/;
         send({
           id,
           op: "error",
