@@ -2022,6 +2022,20 @@ function makeChromeBridge(
           }
         };
         walk(document);
+        try {
+          const modal =
+            typeof document.querySelector === "function"
+              ? document.querySelector(
+                  '[role="dialog"], .modal.show, dialog[open]',
+                )
+              : null;
+          if (modal && typeof modal.contains === "function") {
+            const inside = res.find(
+              (n) => modal.contains(n) && isVisibleInput(n),
+            );
+            if (inside) return inside;
+          }
+        } catch {}
         return res.find(isVisibleInput) || res[0] || null;
       };
       const el = sel
@@ -2122,6 +2136,32 @@ function makeChromeBridge(
           ow: window.outerWidth || 0,
           oh: window.outerHeight || 0,
           preview: newDoc.slice(0, 240)
+        };
+      }
+      const cmOpaque = (el.matches && el.matches(".cm-content, .cm-editor")) ? el : (el.closest ? el.closest(".cm-editor") : null);
+      if (cmOpaque) {
+        const cmTarget = (cmOpaque.querySelector && cmOpaque.querySelector(".cm-content")) || cmOpaque;
+        try { cmTarget.focus(); } catch {}
+        const r = cmTarget.getBoundingClientRect ? cmTarget.getBoundingClientRect() : { left: 200, top: 200, width: 400, height: 300 };
+        const rawTop = Math.round((window.outerHeight || 0) - (window.innerHeight || 0));
+        const chrome_top = rawTop >= 0 && rawTop <= 220 ? rawTop : 88;
+        const rawLeft = Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2);
+        const chrome_left = rawLeft >= 0 && rawLeft <= 40 ? rawLeft : 0;
+        return {
+          typed: false,
+          needs_native_paste: true,
+          tag: "codemirror6",
+          editor: "codemirror6_native_paste",
+          cx: Math.round(r.left + Math.min(Math.max(40, r.width * 0.35), 260)),
+          cy: Math.round(r.top + Math.min(Math.max(40, r.height * 0.3), 180)),
+          chrome_top,
+          chrome_left,
+          wx: Number.isFinite(window.screenX) ? window.screenX : null,
+          wy: Number.isFinite(window.screenY) ? window.screenY : null,
+          iw: window.innerWidth || 0,
+          ih: window.innerHeight || 0,
+          ow: window.outerWidth || 0,
+          oh: window.outerHeight || 0,
         };
       }
       const aceHost = el.closest ? el.closest(".ace_editor") : null;
@@ -3254,7 +3294,14 @@ async function readLocalPdf(fileUrlOrPath, queryHint = "", maxChars = 7500) {
 }
 
 async function runWebSearch(
-  { query = "", url = "", urls = null, type = "auto", max_results = 6 } = {},
+  {
+    query = "",
+    url = "",
+    urls = null,
+    type = "auto",
+    max_results = 6,
+    fast = false,
+  } = {},
   signal,
 ) {
   const UA =
@@ -3391,7 +3438,46 @@ async function runWebSearch(
     : Promise.resolve(null);
 
   let ddgRateLimited = false;
+  const parseBingRssXml = (xml, maxItems) => {
+    const out = [];
+    const seen = new Set();
+    const itemRx = /<item>([\s\S]*?)<\/item>/gi;
+    let m;
+    while ((m = itemRx.exec(String(xml || ""))) && out.length < maxItems) {
+      const blk = m[1];
+      const title = decodeXmlEntities(
+        blk.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || "",
+      );
+      let link = decodeXmlEntities(
+        blk.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || "",
+      ).trim();
+      const snippet = decodeXmlEntities(
+        blk.match(/<description>([\s\S]*?)<\/description>/i)?.[1] || "",
+      );
+      if (!/^https?:\/\//i.test(link) || seen.has(link)) continue;
+      seen.add(link);
+      out.push({
+        title: title.slice(0, 140),
+        url: link,
+        ...(snippet ? { snippet: snippet.slice(0, 260) } : {}),
+      });
+    }
+    return out;
+  };
   const webPromise = (async () => {
+    // Primary fast search: Bing RSS XML (~250-380ms, HTTP 200, structured <item> feed).
+    try {
+      const br = await fetchText(
+        `https://www.bing.com/search?format=rss&q=${encodeURIComponent(q)}`,
+        4200,
+      );
+      if (br.status === 200 && br.text) {
+        const bingResults = parseBingRssXml(br.text, limit);
+        if (bingResults.length) return bingResults;
+      }
+    } catch {}
+
+    // Secondary fallback: DuckDuckGo Lite
     const now = Date.now();
     const waitMs = Math.max(0, (runWebSearch._nextDdgAt || 0) - now);
     runWebSearch._nextDdgAt = Math.max(now, runWebSearch._nextDdgAt || 0) + 650;
@@ -3577,13 +3663,15 @@ async function runWebSearch(
     }));
   })().catch(() => []);
 
-  const [weather, web, youtube, news, wikipedia] = await Promise.all([
-    weatherPromise,
-    webPromise,
-    youtubePromise,
-    gnewsPromise,
-    wikiPromise,
-  ]);
+  const [weather, web, youtube, news, wikipedia] = fast
+    ? [null, await webPromise, null, [], []]
+    : await Promise.all([
+        weatherPromise,
+        webPromise,
+        youtubePromise,
+        gnewsPromise,
+        wikiPromise,
+      ]);
   return {
     query: q,
     ...(weather ? { weather } : {}),
@@ -5589,34 +5677,60 @@ async function runAutonomous(
           ? native.webSearch
           : runWebSearch;
       const searchRes = await searchFn(
-        { query: q, max_results: 6, type: a.type || "auto" },
+        { query: q, max_results: 6, type: a.type || "auto", fast: true },
         signal,
       );
-      const list = Array.isArray(searchRes?.results)
-        ? searchRes.results
-        : Array.isArray(searchRes?.items)
-          ? searchRes.items
-          : [];
+      const list =
+        Array.isArray(searchRes?.web) && searchRes.web.length
+          ? searchRes.web
+          : Array.isArray(searchRes?.results) && searchRes.results.length
+            ? searchRes.results
+            : Array.isArray(searchRes?.items) && searchRes.items.length
+              ? searchRes.items
+              : Array.isArray(searchRes?.wikipedia)
+                ? searchRes.wikipedia
+                : [];
       const domainHint = String(a.domain || "")
         .toLowerCase()
         .trim();
+      const wantsPdf = /\bpdf\b/i.test(q);
+      const isPdfUrl = (u) => /\.pdf(?:$|[?#])|\/pdf\//i.test(String(u || ""));
       let pick = null;
       if (domainHint) {
-        pick = list.find((r) =>
-          String(r?.url || "")
-            .toLowerCase()
-            .includes(domainHint),
-        );
+        pick =
+          (!wantsPdf &&
+            list.find(
+              (r) =>
+                String(r?.url || "")
+                  .toLowerCase()
+                  .includes(domainHint) && !isPdfUrl(r?.url),
+            )) ||
+          list.find((r) =>
+            String(r?.url || "")
+              .toLowerCase()
+              .includes(domainHint),
+          );
       }
       if (!pick) {
-        const idx = Math.max(
-          0,
-          Math.min(list.length - 1, Number(a.index) || 0),
-        );
-        pick = list[idx] || list.find((r) => r?.url);
+        if (!wantsPdf && !Number(a.index)) {
+          pick = list.find((r) => r?.url && !isPdfUrl(r.url));
+        }
+        if (!pick) {
+          const idx = Math.max(
+            0,
+            Math.min(list.length - 1, Number(a.index) || 0),
+          );
+          pick = list[idx] || list.find((r) => r?.url);
+        }
       }
-      const targetUrl =
+      let targetUrl =
         pick?.url || `https://duckduckgo.com/?q=${encodeURIComponent(q)}`;
+      if (!wantsPdf) {
+        const arxivPdf = targetUrl.match(
+          /^https?:\/\/arxiv\.org\/pdf\/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)(?:\.pdf)?(?:[?#].*)?$/i,
+        );
+        if (arxivPdf) targetUrl = `https://arxiv.org/abs/${arxivPdf[1]}`;
+      }
       const res = await chrome.openUrl({
         url: targetUrl,
         reuse: Boolean(a.reuse),
@@ -5669,17 +5783,17 @@ async function runAutonomous(
         }
         const target = sc || window;
         if (to === 'top') {
-          if (target === window) window.scrollTo({ top: 0, behavior: 'smooth' });
-          else target.scrollTo({ top: 0, behavior: 'smooth' });
+          if (target === window) window.scrollTo(0, 0);
+          else target.scrollTop = 0;
         } else if (to === 'bottom') {
           const maxH = target === window ? document.documentElement.scrollHeight : target.scrollHeight;
-          if (target === window) window.scrollTo({ top: maxH, behavior: 'smooth' });
-          else target.scrollTo({ top: maxH, behavior: 'smooth' });
+          if (target === window) window.scrollTo(0, maxH);
+          else target.scrollTop = maxH;
         } else if (sel && sc && dy === 0 && dx === 0) {
-          sc.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          sc.scrollIntoView({ behavior: 'instant', block: 'center' });
         } else {
-          if (target === window) window.scrollBy({ left: dx, top: dy, behavior: 'smooth' });
-          else target.scrollBy({ left: dx, top: dy, behavior: 'smooth' });
+          if (target === window) window.scrollBy(dx, dy);
+          else { target.scrollLeft += dx; target.scrollTop += dy; }
         }
         const top = target === window ? window.scrollY : target.scrollTop;
         const maxScroll = target === window ? Math.max(0, document.documentElement.scrollHeight - window.innerHeight) : Math.max(0, target.scrollHeight - target.clientHeight);
@@ -5931,6 +6045,7 @@ async function runAutonomous(
             screen_y: sy,
             label: "Focus document",
           });
+          pasteSteps.push({ action: "wait", ms: 45 });
         }
         if (a.replace !== false) {
           pasteSteps.push({
@@ -5938,6 +6053,7 @@ async function runAutonomous(
             text: "cmd+a",
             label: "Select all",
           });
+          pasteSteps.push({ action: "wait", ms: 35 });
         }
         pasteSteps.push({
           action: "paste",
@@ -5955,10 +6071,16 @@ async function runAutonomous(
         return {
           typed: true,
           via: "native_paste",
-          reason: res.reason || "opaque_editor",
+          reason: res.editor || res.reason || "opaque_editor",
           length: String(a.text ?? "").length,
           screen_x: sx ?? null,
           screen_y: sy ?? null,
+          note:
+            res.editor === "google_docs"
+              ? "Pasted atomically into Google Docs (<canvas>). Body text is NOT exposed in DOM innerText — do NOT run eval_js trying to read body text; check title or take 1 screenshot if needed, then finish."
+              : res.editor === "codemirror6_native_paste"
+                ? "Pasted atomically into CodeMirror 6 via Cmd+A + Cmd+V. Click Recompile (or verify once) — do NOT rewrite via eval_js."
+                : "Pasted atomically via clipboard.",
         };
       }
       if (
@@ -6026,6 +6148,7 @@ async function runAutonomous(
   const NON_POLLING_TOOLS = new Set(["web_search", "shell", "reason"]);
 
   const recentClickPoints = [];
+  let consecutiveEvalJs = 0;
   let lastProgressText = "";
   const emitSmoothProgress = (text, step) => {
     if (text && text !== lastProgressText) {
@@ -6591,12 +6714,36 @@ async function runAutonomous(
             const payload = diagramToExcalidraw(lay);
             await host("paste", { text: payload });
             applied++;
-            needsFreshFrame = true;
+            needsFreshFrame = false;
+            let verifiedCount = null;
+            if (job.model !== "fixture") {
+              for (let vi = 0; vi < 5; vi++) {
+                await pause(110, undefined, { signal }).catch(() => {});
+                try {
+                  const raw = await chrome.evalJs(
+                    `const s = localStorage.getItem('excalidraw'); return s ? JSON.parse(s).filter(e => !e.isDeleted).length : 0;`,
+                    1500,
+                  );
+                  const n = Number(raw);
+                  if (Number.isFinite(n) && n > 0) {
+                    verifiedCount = n;
+                    break;
+                  }
+                } catch {}
+              }
+            }
             out = JSON.stringify({
               ok: true,
               format: "excalidraw",
               nodes: lay.nodes.length,
               edges: lay.edges.length,
+              ...(verifiedCount != null
+                ? { verified_elements: verifiedCount }
+                : {}),
+              note:
+                verifiedCount != null
+                  ? `Verified ${verifiedCount} editable elements live on the Excalidraw canvas — do NOT probe DOM with eval_js; finish and report your result.`
+                  : "Pasted editable Excalidraw JSON via Cmd+V — do NOT loop eval_js on the canvas; take 1 screenshot if needed or finish.",
             });
           } else if (!hasChart && isDrawio) {
             const lay = layoutDiagram(args);
@@ -6741,6 +6888,7 @@ async function runAutonomous(
               }
             }
           } else if (toolName === "browser" && parsedArgs.action === "click") {
+            consecutiveEvalJs = 0;
             const bSig = `browser_click:${JSON.stringify([parsedArgs.selector || "", parsedArgs.text || ""])}`;
             const repeatCount = recentToolSigs.filter((s) => s === bSig).length;
             if (repeatCount >= 2) {
@@ -6750,8 +6898,22 @@ async function runAutonomous(
             }
             recentToolSigs.push(bSig);
             if (recentToolSigs.length > 10) recentToolSigs.shift();
+          } else if (
+            toolName === "browser" &&
+            parsedArgs.action === "eval_js"
+          ) {
+            consecutiveEvalJs++;
+            if (consecutiveEvalJs >= 4) {
+              toolContent +=
+                "\n[Loop guard] You ran 4+ consecutive eval_js probes without taking a visible action. Canvas apps (Google Docs, Excalidraw, Figma, Overleaf PDF) do NOT expose body text or shapes in DOM innerText. Stop calling eval_js — either act directly, take one screenshot, or conclude now.";
+              hadError = true;
+            }
+          } else {
+            consecutiveEvalJs = 0;
           }
         } catch {}
+      } else {
+        consecutiveEvalJs = 0;
       }
       if (r.err) hadError = true;
       if (r.captured) capturedInTurn = r.captured;

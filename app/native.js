@@ -61,7 +61,7 @@ function quartz() {
     "int",
   ]);
   const wheel = lib.func(
-    "void *CGEventCreateScrollWheelEvent(void *, int, uint32_t, ...)",
+    "void *CGEventCreateScrollWheelEvent2(void *, int, uint32_t, int32_t, int32_t, int32_t)",
   );
   const keyboard = lib.func(
     "void *CGEventCreateKeyboardEvent(void *, uint16_t, bool)",
@@ -136,10 +136,7 @@ function quartz() {
     scroll(dy, dx = 0, flagsMask = 0) {
       const y = Math.round(Number(dy) || 0);
       const x = Math.round(Number(dx) || 0);
-      const e =
-        x !== 0
-          ? wheel(null, 0, 2, "int", -y, "int", -x)
-          : wheel(null, 0, 1, "int", -y);
+      const e = wheel(null, 0, x !== 0 ? 2 : 1, -y, -x, 0);
       if (flagsMask) flags(e, flagsMask);
       emit(e);
     },

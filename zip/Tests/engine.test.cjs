@@ -5177,3 +5177,222 @@ test("Nyx + Freefall upgrades: zero-LLM instant commands, diagram paste (Excalid
   assert.equal(pasted.length, 1);
   assert.equal(JSON.parse(pasted[0]).type, "excalidraw/clipboard");
 });
+
+test("live-benchmark fixes: search_and_open web+fast+arxiv abs, opaque CM6 native paste, eval_js loop guard, and ARM64 scrollWheelEvent2", async () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const { runJob } = require("../engine.cjs");
+  const { LocalCommands } = require("../../app/commands");
+
+  // 1. app/native.js uses non-variadic CGEventCreateScrollWheelEvent2 for Apple Silicon ARM64 ABI safety
+  const nativeSrc = fs.readFileSync(
+    path.join(__dirname, "../../app/native.js"),
+    "utf8",
+  );
+  assert.match(nativeSrc, /CGEventCreateScrollWheelEvent2\(/);
+  assert.doesNotMatch(nativeSrc, /CGEventCreateScrollWheelEvent\(/);
+
+  // 2. search_and_open reads searchRes.web with fast:true, prefers non-PDF / maps arxiv /pdf/ -> /abs/
+  const opened = [];
+  const searchArgs = [];
+  const evals = [];
+  const pointerBatches = [];
+  let turn = 0;
+  const displayTarget = {
+    pid: 42,
+    display: true,
+    bundle: "com.google.Chrome",
+    name: "Google Chrome",
+    bounds: { x: 0, y: 0, width: 1470, height: 956 },
+  };
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42, name: "Google Chrome" }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 10, y: 10 }),
+    open: async () => {},
+    webSearch: async (arg) => {
+      searchArgs.push(arg);
+      return {
+        query: arg.query,
+        web: [
+          {
+            title: "Attention Is All You Need",
+            url: "https://arxiv.org/pdf/1706.03762.pdf",
+          },
+        ],
+      };
+    },
+    chrome: {
+      listTabs: async () => [
+        {
+          window: 1,
+          index: 1,
+          active: true,
+          title: "Blank",
+          url: "about:blank",
+        },
+      ],
+      openUrl: async (arg) => {
+        opened.push(arg.url);
+        return {
+          opened: true,
+          url: arg.url,
+          title: "[1706.03762] Attention Is All You Need",
+        };
+      },
+      typeEl: async () => ({
+        typed: false,
+        needs_native_paste: true,
+        tag: "codemirror6",
+        editor: "codemirror6_native_paste",
+        screen_x: 420,
+        screen_y: 360,
+      }),
+      evalJs: async (js) => {
+        evals.push(js);
+        return JSON.stringify({ scrolled: true, scroll_y: 375 });
+      },
+    },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+  let seenLoopGuard = false;
+  const res = await runJob(
+    {
+      text: "Search Attention Is All You Need on arXiv, open it, scroll down, and paste LaTeX",
+      model: "live-sim",
+      target: displayTarget,
+      trust: "auto",
+      dualBrain: false,
+      nativePointer: true,
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "frame") return "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+      if (op === "pointer_batch") {
+        pointerBatches.push(arg.steps);
+        return { ok: true };
+      }
+      if (op === "inference") {
+        turn++;
+        const msgs = arg.body?.messages || [];
+        if (
+          msgs.some(
+            (m) =>
+              m.role === "tool" &&
+              String(m.content || "").includes("4+ consecutive eval_js probes"),
+          )
+        ) {
+          seenLoopGuard = true;
+        }
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "tc_wf",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "batch",
+                            steps: [
+                              {
+                                action: "search_and_open",
+                                query: "Attention Is All You Need arxiv",
+                              },
+                              { action: "scroll", dy: 800 },
+                              {
+                                action: "type",
+                                selector: ".cm-content",
+                                text: "\\documentclass{article}",
+                                replace: true,
+                              },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (turn >= 2 && turn <= 5) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: `tc_eval_${turn}`,
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "eval_js",
+                            code: `return ${turn};`,
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "Done." },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(res.text, "Done.");
+  assert.equal(searchArgs[0]?.fast, true);
+  assert.deepEqual(opened, ["https://arxiv.org/abs/1706.03762"]);
+  assert.equal(pointerBatches.length, 1);
+  assert.ok(
+    pointerBatches[0].some((s) => s.action === "paste"),
+    "opaque CodeMirror 6 should route through atomic pointer_batch paste",
+  );
+  assert.equal(
+    seenLoopGuard,
+    true,
+    "4 consecutive eval_js calls should trip loop guard",
+  );
+});
