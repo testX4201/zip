@@ -355,7 +355,13 @@ struct QuickPrompt: View {
             MiniIcon("scope", "Show on Mac") { s.highlight() }
             MiniIcon("hand.tap", "Review click") { s.press() }
           }
-          MiniIcon("arrow.clockwise", "Refresh") { s.capture(target.filter) }
+          MiniIcon("arrow.clockwise", "Refresh") {
+            if let filter = target.filter {
+              s.capture(filter)
+            } else {
+              s.captureWholeScreen()
+            }
+          }
         }
         MiniIcon("xmark", "Detach and clear") { s.setPhoto(nil) }
       }.font(.system(size: 12)).disabled(busy).padding(8).background(

@@ -307,6 +307,62 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
       Session.detectPermissionIssue(message: "Screen Recording isn’t active.") == .screenRecording)
     precondition(Session.detectPermissionIssue(message: "Network timed out.") == nil)
     print("PASS  Permission issue detection, build token stability, and notice dismissal")
+
+    // Verify click-through overlays (like ZipCursor) never obstruct CaptureTarget.verify,
+    // while interactive Zip windows still block clicks inside Zip's own UI.
+    let fakeOwnPID: pid_t = 4242
+    let clickThroughPanel = NSPanel(
+      contentRect: CGRect(x: 450, y: 450, width: 200, height: 100),
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    clickThroughPanel.ignoresMouseEvents = true
+    let interactivePanel = NSPanel(
+      contentRect: CGRect(x: 10, y: 10, width: 280, height: 60),
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    interactivePanel.ignoresMouseEvents = false
+    let clickThroughID = CGWindowID(max(1, clickThroughPanel.windowNumber))
+    let interactiveID = CGWindowID(max(2, interactivePanel.windowNumber))
+    let syntheticWindows: [Packet] = [
+      [
+        kCGWindowNumber as String: NSNumber(value: clickThroughID),
+        kCGWindowOwnerPID as String: NSNumber(value: fakeOwnPID),
+        kCGWindowAlpha as String: NSNumber(value: 1.0),
+        kCGWindowBounds as String: CGRect(x: 450, y: 450, width: 200, height: 100)
+          .dictionaryRepresentation,
+      ],
+      [
+        kCGWindowNumber as String: NSNumber(value: interactiveID),
+        kCGWindowOwnerPID as String: NSNumber(value: fakeOwnPID),
+        kCGWindowAlpha as String: NSNumber(value: 1.0),
+        kCGWindowBounds as String: CGRect(x: 10, y: 10, width: 280, height: 60)
+          .dictionaryRepresentation,
+      ],
+    ]
+    let ignoredIDs: Set<CGWindowID> = [clickThroughID]
+    precondition(
+      !CaptureTarget.isObstructed(
+        point: CGPoint(x: 500, y: 500), ownPID: fakeOwnPID, windowList: syntheticWindows,
+        clickThroughIDs: ignoredIDs),
+      "Click-through overlay like ZipCursor must NOT block desktop clicks")
+    precondition(
+      CaptureTarget.isObstructed(
+        point: CGPoint(x: 100, y: 30), ownPID: fakeOwnPID, windowList: syntheticWindows,
+        clickThroughIDs: ignoredIDs),
+      "Interactive Zip panel must still block desktop clicks")
+    let fallbackTarget = CaptureTarget.mainDisplayFallback(preferredPID: 123)
+    precondition(fallbackTarget.isDisplay && fallbackTarget.bounds.width > 100 && fallbackTarget.bounds.height > 100)
+    let arc = NativePointer.interpolateArc(
+      from: CGPoint(x: 100, y: 100), to: CGPoint(x: 600, y: 400), steps: 10, curved: true)
+    precondition(arc.count == 10 && arc.last == CGPoint(x: 600, y: 400))
+    let tuplePts = NativePointer.resolvePoints(
+      [[500, 250], ["x": 1000, "y": 500], ["screen_x": 120, "screen_y": 80]],
+      bounds: CGRect(x: 0, y: 0, width: 1000, height: 1000))
+    precondition(
+      tuplePts.count == 3 && tuplePts[0] == CGPoint(x: 500, y: 250)
+        && tuplePts[1] == CGPoint(x: 999, y: 500) && tuplePts[2] == CGPoint(x: 120, y: 80))
+    precondition(NativePointer.virtualKeyCode(for: "return") == 36)
+    precondition(NativePointer.virtualKeyCode(for: "escape") == 53)
+    precondition(NativePointer.virtualKeyCode(for: "tab") == 48)
+    print("PASS  Click-through cursor verify guard, mainDisplayFallback, and NativePointer math")
     try await checkMenu(s)
     if CommandLine.arguments.contains("--render") {
       try await render(s, "home", dark: false)

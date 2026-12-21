@@ -107,17 +107,15 @@ struct PermissionBanner: View {
             .background(zipAccent, in: Capsule())
         }
         .buttonStyle(.plain)
-        if issue == .screenRecording {
-          Button(action: onReopen) {
-            Label("Reopen Zip", systemImage: "arrow.clockwise")
-              .font(.system(size: 12, weight: .medium))
-              .foregroundStyle(.primary)
-              .padding(.horizontal, 10)
-              .padding(.vertical, 5)
-              .background(.primary.opacity(0.08), in: Capsule())
-          }
-          .buttonStyle(.plain)
+        Button(action: onReopen) {
+          Label("Reopen Zip", systemImage: "arrow.clockwise")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.primary.opacity(0.08), in: Capsule())
         }
+        .buttonStyle(.plain)
         Spacer(minLength: 0)
       }
     }
@@ -154,7 +152,13 @@ struct Attachment: View {
           .truncationMode(.middle)
         Spacer(minLength: 4)
         if let src = shot.source {
-          WorkspaceIconButton("arrow.clockwise", "Refresh snapshot") { s.capture(src.filter) }
+          WorkspaceIconButton("arrow.clockwise", "Refresh snapshot") {
+            if let filter = src.filter {
+              s.capture(filter)
+            } else {
+              s.captureWholeScreen()
+            }
+          }
         }
         WorkspaceIconButton("xmark", "Remove and clear conversation") { s.setPhoto(nil) }
       }
@@ -633,9 +637,19 @@ struct WorkspaceView: View {
           .buttonStyle(WorkspacePillStyle(prominent: true, compact: true))
         }
         if let missing = missingPermission {
-          WorkspaceIconButton("lock.shield", "\(missing.title) — Reset & Open Settings") {
+          Button {
             s.fixPermission(missing)
+          } label: {
+            Image(systemName: "lock.shield.fill")
+              .font(.system(size: 13.5, weight: .semibold))
+              .foregroundStyle(.orange)
+              .frame(width: 28, height: 28)
+              .background(.orange.opacity(0.14), in: Circle())
+              .contentShape(Circle())
           }
+          .buttonStyle(.plain)
+          .help("\(missing.title) — Reset & Open Settings")
+          .accessibilityLabel("\(missing.title) — Reset & Open Settings")
         }
         WorkspaceIconButton(
           s.pinned ? "pin.fill" : "pin",

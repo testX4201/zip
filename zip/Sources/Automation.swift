@@ -178,6 +178,7 @@ extension Session {
           hudText = ""
           stepCount = 0
           inputGuard.stop()
+          NativePointer.releaseHeldButtons(cursor: cursor)
           cursor.endSession()
           leaveHUD?()
           window?.level = .floating
@@ -195,10 +196,14 @@ extension Session {
             if !contextLocked { replacePreview(whole) }
           }
         }
-        let source = effectiveShot?.source
+        var activeSource: CaptureTarget? =
+          effectiveShot?.source
+          ?? (autoWholeScreen
+            ? CaptureTarget.mainDisplayFallback(preferredPID: preferredCapturePID ?? 0) : nil)
         let result = try await engine.run(
           q, model: selectedModel, shot: effectiveShot, point: selected, trust: selectedTrust,
           thinking: selectedThinking, memory: currentMemory, history: recentHistory,
+          fallbackTarget: activeSource,
           onEvent: { [weak self] packet in
             guard let self, self.engineTurn == token else { return }
             switch packet["op"] as? String {
@@ -219,7 +224,7 @@ extension Session {
                 let y = (packet["y"] as? NSNumber)?.doubleValue
               {
                 self.cursor.move(
-                  normalizedX: x, y: y, source: source,
+                  normalizedX: x, y: y, source: activeSource,
                   kind: packet["kind"] as? String ?? "click",
                   label: packet["label"] as? String,
                   fast: packet["fast"] as? Bool ?? false,
@@ -259,7 +264,9 @@ extension Session {
           }
         ) { [weak self] packet in
           guard let self, self.engineTurn == token else { throw CancellationError() }
-          return try await self.respond(packet, source: source, token: token)
+          return try await self.respond(
+            packet, source: activeSource, token: token,
+            updateSource: { updated in activeSource = updated })
         }
         guard engineTurn == token else { return }
         if let mem = result["memory"] as? [String: Any] {
@@ -278,10 +285,15 @@ extension Session {
           captions.show(answer, timingMs: elapsedMs, persistent: false)
         }
         if speakReplies, !answer.isEmpty { speaker.speak(answer) }
-        if let source, (result["applied"] as? Int ?? 0) > 0, kind == "local" {
-          let refreshed =
-            source.isDisplay
-            ? try? await Snapshot.captureDisplay() : try? await Snapshot.take(source.filter)
+        if let source = activeSource, (result["applied"] as? Int ?? 0) > 0, kind == "local" {
+          let refreshed: Snapshot?
+          if source.isDisplay {
+            refreshed = try? await Snapshot.captureDisplay()
+          } else if let filter = source.filter {
+            refreshed = try? await Snapshot.take(filter)
+          } else {
+            refreshed = nil
+          }
           if let fresh = refreshed, engineTurn == token {
             replacePreview(fresh)
           }
@@ -321,7 +333,10 @@ extension Session {
     presentPanel?(true)
     focusTick += 1
   }
-  func respond(_ m: Packet, source: CaptureTarget?, token: UUID) async throws -> Any {
+  func respond(
+    _ m: Packet, source: CaptureTarget?, token: UUID,
+    updateSource: ((CaptureTarget) -> Void)? = nil
+  ) async throws -> Any {
     try Task.checkCancellation()
     let op = m["op"] as? String ?? ""
     switch op {
@@ -363,7 +378,7 @@ extension Session {
       guide.mark(mark, source: source)
       return true
     case "frame":
-      if source == nil {
+      if source == nil || (source?.isDisplay == true && source?.filter == nil) {
         let maxDim = CGFloat(m["max_dim"] as? Int ?? 1152)
         let quality = CGFloat(m["quality"] as? Double ?? 0.68)
         var roiRect: CGRect?
@@ -375,11 +390,12 @@ extension Session {
         }
         let fresh = try await Snapshot.captureDisplay(maxDim: maxDim, quality: quality, roi: roiRect)
         try Task.checkCancellation()
+        if let freshSrc = fresh.source { updateSource?(freshSrc) }
         if roiRect == nil { replacePreview(fresh) }
         return "data:image/jpeg;base64," + fresh.jpeg.base64EncodedString()
       }
     case "watch":
-      if source == nil {
+      if source == nil || (source?.isDisplay == true && source?.filter == nil) {
         let dur = (m["duration_s"] as? NSNumber)?.doubleValue ?? 5.0
         let frames = (m["frames"] as? NSNumber)?.intValue ?? 6
         let listen = m["listen"] as? Bool ?? true
@@ -394,6 +410,7 @@ extension Session {
         }
         let fresh = try await Snapshot.captureDisplay(maxDim: 1152, quality: 0.68)
         guard let target = fresh.source else { throw SightError.screenRecording }
+        updateSource?(target)
         return try await MediaWatcher.watch(
           duration: dur, frames: frames, listen: listen, roi: roiRect, maxDim: maxDim,
           quality: quality, target: target
@@ -404,7 +421,11 @@ extension Session {
       }
     default: break
     }
-    guard let source else {
+    let resolvedSource =
+      source
+      ?? (op == "pointer" || op == "activate" || op == "guard" || op == "file_drop"
+        ? CaptureTarget.mainDisplayFallback(preferredPID: preferredCapturePID ?? 0) : nil)
+    guard let source = resolvedSource else {
       throw CGPreflightScreenCaptureAccess() ? SightError.window : SightError.screenRecording
     }
     try source.check()
@@ -412,8 +433,8 @@ extension Session {
     case "activate":
       var targetRect: CGRect?
       let fast = m["fast"] as? Bool ?? false
-      if let step = m["step"] as? Packet, let x = step["x"] as? Double,
-        let y = step["y"] as? Double, let screen = NSScreen.screens.first
+      if let step = m["step"] as? Packet, let x = (step["x"] as? NSNumber)?.doubleValue,
+        let y = (step["y"] as? NSNumber)?.doubleValue, let screen = NSScreen.screens.first
       {
         let px = source.bounds.minX + source.bounds.width * x / 1000
         let py = source.bounds.minY + source.bounds.height * y / 1000
@@ -428,6 +449,10 @@ extension Session {
       guard let step = m["step"] as? Packet else { throw Problem.malformed }
       try source.verify(step)
       return true
+    case "pointer":
+      if !hudActive { window?.orderOut(nil) }
+      return try await NativePointer.perform(
+        m, source: source, cursor: cursor, enterHUD: enterHUD)
     case "file_drop":
       guard let paths = m["paths"] as? [String],
         let x = (m["x"] as? NSNumber)?.doubleValue,
@@ -462,10 +487,14 @@ extension Session {
         roiRect = CGRect(
           x: roi["x"] as? Double ?? 0, y: roi["y"] as? Double ?? 0, width: rw, height: rh)
       }
-      let fresh =
-        source.isDisplay
-        ? try await Snapshot.captureDisplay(maxDim: maxDim, quality: quality, roi: roiRect)
-        : try await Snapshot.take(source.filter)
+      let fresh: Snapshot
+      if source.isDisplay {
+        fresh = try await Snapshot.captureDisplay(maxDim: maxDim, quality: quality, roi: roiRect)
+      } else if let filter = source.filter {
+        fresh = try await Snapshot.take(filter)
+      } else {
+        throw SightError.window
+      }
       try Task.checkCancellation()
       guard engineTurn == token, let target = fresh.source,
         target.isDisplay == source.isDisplay, target.bounds.equalTo(source.bounds),

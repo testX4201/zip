@@ -3948,3 +3948,201 @@ test("parseDdgLiteHtml handles varied attributes/redirects and runAutonomous inj
   assert.equal(resPaused.paused, true);
   assert.match(resPaused.text, /verified intermediate result 42/i);
 });
+
+test("nativePointer drives real physical cursor for desktop actions and visible browser clicks/types, and GUI prompts capture screen", async () => {
+  const { needsInitialScreen, buildSystemPrompt } = require("../agent.cjs");
+  assert.equal(
+    needsInitialScreen("move my discord tab to be #3 on the list"),
+    true,
+  );
+  assert.equal(needsInitialScreen("reorder my Chrome tabs"), true);
+  assert.equal(needsInitialScreen("click the settings button"), true);
+  assert.equal(needsInitialScreen("what is the date"), false);
+  assert.equal(needsInitialScreen("Check React releases on GitHub"), false);
+
+  const sysPrompt = buildSystemPrompt(true);
+  assert.match(sysPrompt, /real OS cursor|real cursor/i);
+  assert.match(
+    sysPrompt,
+    /NEVER.*osascript.*click|osascript.*fake|never.*osascript/i,
+  );
+
+  const pointerCalls = [];
+  let domClicks = 0;
+  let domTypes = 0;
+  let turn = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42, name: "Google Chrome" }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 500, y: 500 }),
+    open: async () => {},
+    chrome: {
+      listTabs: async () => [
+        {
+          active: true,
+          title: "Demo",
+          url: "https://example.test",
+          browser: "Google Chrome",
+        },
+      ],
+      evalJs: async () =>
+        JSON.stringify({
+          url: "https://example.test/next",
+          ready: "complete",
+          text: "Submitted OK",
+          modals: [],
+        }),
+      locateEl: async (args) => ({
+        found: true,
+        in_viewport: true,
+        screen_x: args?.input ? 310 : 410,
+        screen_y: args?.input ? 220 : 553,
+        label: args?.input ? "Search" : "SUBMIT",
+        browser: "Google Chrome",
+      }),
+      clickEl: async () => {
+        domClicks++;
+        return { clicked: true, text: "SUBMIT", screen_x: 410, screen_y: 553 };
+      },
+      typeEl: async () => {
+        domTypes++;
+        return { typed: true, text: "hello", screen_x: 310, screen_y: 220 };
+      },
+    },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {
+        throw Error(
+          "nativePointer should execute desktop/browser cursor moves via host pointer",
+        );
+      },
+      press: () => {},
+      type: () => {},
+      click: () => {
+        throw Error(
+          "nativePointer should execute desktop/browser clicks via host pointer",
+        );
+      },
+      scroll: () => {},
+    },
+  };
+
+  const res = await runJob(
+    {
+      text: "Click submit and drag the Discord tab",
+      model: "live-sim",
+      target: displayTarget,
+      trust: "auto",
+      dualBrain: false,
+      nativePointer: true,
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "pointer") {
+        pointerCalls.push(arg);
+        return { ok: true, via: "cursor" };
+      }
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "tc_btype",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "type",
+                            selector: "input.search",
+                            text: "hello",
+                          }),
+                        },
+                      },
+                      {
+                        id: "tc_bclick",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "click",
+                            selector: "button.submit",
+                          }),
+                        },
+                      },
+                      {
+                        id: "tc_ddrag",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [
+                              { action: "click", x: 100, y: 200 },
+                              {
+                                action: "drag",
+                                x: 600,
+                                y: 40,
+                                x2: 260,
+                                y2: 40,
+                              },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: "Done with real cursor.",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(res.text, "Done with real cursor.");
+  // Browser type physically clicked the input at (310, 220) first, then typed cleanly
+  assert.equal(domTypes, 1);
+  // Browser click used real physical cursor click at (410, 553) instead of DOM-only el.click()
+  assert.equal(domClicks, 0);
+  // Total pointer calls: browser type focus click, browser submit click, desktop click, desktop drag
+  assert.equal(pointerCalls.length, 4);
+  assert.equal(pointerCalls[0].action, "click");
+  assert.equal(pointerCalls[0].screen_x, 310);
+  assert.equal(pointerCalls[0].screen_y, 220);
+  assert.equal(pointerCalls[1].action, "click");
+  assert.equal(pointerCalls[1].screen_x, 410);
+  assert.equal(pointerCalls[1].screen_y, 553);
+  assert.equal(pointerCalls[2].action, "click");
+  assert.equal(pointerCalls[3].action, "drag");
+});

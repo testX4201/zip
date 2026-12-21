@@ -117,12 +117,19 @@ enum SightError: Error, LocalizedError {
   }
 }
 struct CaptureTarget {
-  let filter: SCContentFilter
+  let filter: SCContentFilter?
   let id: CGWindowID
   let pid: pid_t
   let bounds: CGRect
   var isDisplay: Bool = false
   var displayID: CGDirectDisplayID? = nil
+  static func mainDisplayFallback(preferredPID: pid_t = 0) -> CaptureTarget {
+    let displayID = CGMainDisplayID()
+    let bounds = CGDisplayBounds(displayID)
+    return CaptureTarget(
+      filter: nil, id: 0, pid: preferredPID, bounds: bounds,
+      isDisplay: true, displayID: displayID)
+  }
   var latest: CGRect? {
     guard
       let data = CGWindowListCopyWindowInfo([.optionIncludingWindow, .excludeDesktopElements], id)
@@ -1019,6 +1026,718 @@ enum ClipboardPaste {
   }
 }
 
+/// Real physical macOS cursor & keyboard executor running directly inside the Accessibility-trusted
+/// Zip.app main process so CGEvents never lose TCC trust across helper boundaries.
+enum NativePointer {
+  static func interpolateArc(from start: CGPoint, to end: CGPoint, steps: Int, curved: Bool)
+    -> [CGPoint]
+  {
+    let n = max(1, steps)
+    if n == 1 { return [end] }
+    let dx = end.x - start.x
+    let dy = end.y - start.y
+    let dist = hypot(dx, dy)
+    let arcMag = (curved && dist > 28) ? min(24.0, max(5.0, dist * 0.055)) : 0.0
+    let nx = dist > 0 ? (-dy / dist) : 0
+    let ny = dist > 0 ? (dx / dist) : 0
+    let ctrl = CGPoint(
+      x: (start.x + end.x) * 0.5 + nx * arcMag,
+      y: (start.y + end.y) * 0.5 + ny * arcMag)
+    var pts: [CGPoint] = []
+    pts.reserveCapacity(n)
+    for i in 1...n {
+      let rawT = Double(i) / Double(n)
+      let u = 1.0 - pow(1.0 - rawT, 3.0)
+      let inv = 1.0 - u
+      let gx = inv * inv * start.x + 2 * inv * u * ctrl.x + u * u * end.x
+      let gy = inv * inv * start.y + 2 * inv * u * ctrl.y + u * u * end.y
+      pts.append(CGPoint(x: gx.rounded(), y: gy.rounded()))
+    }
+    pts[n - 1] = CGPoint(x: end.x.rounded(), y: end.y.rounded())
+    return pts
+  }
+
+  static func virtualKeyCode(for raw: String) -> CGKeyCode? {
+    let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let map: [String: CGKeyCode] = [
+      "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+      "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+      "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26,
+      "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35,
+      "return": 36, "enter": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
+      ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50,
+      "backspace": 51, "delete": 51, "escape": 53, "esc": 53,
+      "command": 55, "cmd": 55, "meta": 55, "shift": 56, "option": 58, "alt": 58,
+      "control": 59, "ctrl": 59,
+      "f5": 96, "f6": 97, "f7": 98, "f3": 99, "f8": 100, "f9": 101, "f11": 103,
+      "f10": 109, "f12": 111, "home": 115, "pageup": 116, "page_up": 116,
+      "forwarddelete": 117, "f4": 118, "end": 119, "f2": 120,
+      "pagedown": 121, "page_down": 121, "f1": 122,
+      "left": 123, "arrowleft": 123, "right": 124, "arrowright": 124,
+      "down": 125, "arrowdown": 125, "up": 126, "arrowup": 126,
+    ]
+    return map[key]
+  }
+
+  static func modifierFlags(for list: [String]) -> CGEventFlags {
+    var flags: CGEventFlags = []
+    for raw in list {
+      switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+      case "cmd", "command", "meta", "super": flags.insert(.maskCommand)
+      case "shift": flags.insert(.maskShift)
+      case "alt", "option", "opt": flags.insert(.maskAlternate)
+      case "ctrl", "control": flags.insert(.maskControl)
+      default: break
+      }
+    }
+    return flags
+  }
+
+  private static func parseChord(_ raw: String) -> (keyCode: CGKeyCode?, flags: CGEventFlags) {
+    let parts = raw.split(separator: "+").map {
+      String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }.filter { !$0.isEmpty }
+    guard !parts.isEmpty else { return (nil, []) }
+    if parts.count == 1 {
+      return (virtualKeyCode(for: parts[0]), [])
+    }
+    let mods = Array(parts.dropLast())
+    let main = parts.last ?? ""
+    return (virtualKeyCode(for: main), modifierFlags(for: mods))
+  }
+
+  private static func clamp(_ pt: CGPoint, in bounds: CGRect) -> CGPoint {
+    let x = max(bounds.minX, min(bounds.maxX - 1, pt.x.rounded()))
+    let y = max(bounds.minY, min(bounds.maxY - 1, pt.y.rounded()))
+    return CGPoint(x: x, y: y)
+  }
+
+  private static func resolvePoint(_ dict: Packet, bounds: CGRect, xKey: String = "x", yKey: String = "y")
+    -> CGPoint?
+  {
+    if xKey == "x", yKey == "y",
+      let sx = (dict["screen_x"] as? NSNumber)?.doubleValue,
+      let sy = (dict["screen_y"] as? NSNumber)?.doubleValue
+    {
+      return clamp(CGPoint(x: sx, y: sy), in: bounds)
+    }
+    if xKey == "x2", yKey == "y2",
+      let sx = (dict["screen_x2"] as? NSNumber)?.doubleValue,
+      let sy = (dict["screen_y2"] as? NSNumber)?.doubleValue
+    {
+      return clamp(CGPoint(x: sx, y: sy), in: bounds)
+    }
+    if let nx = (dict[xKey] as? NSNumber)?.doubleValue,
+      let ny = (dict[yKey] as? NSNumber)?.doubleValue
+    {
+      let gx = bounds.minX + bounds.width * max(0, min(1000, nx)) / 1000.0
+      let gy = bounds.minY + bounds.height * max(0, min(1000, ny)) / 1000.0
+      return clamp(CGPoint(x: gx, y: gy), in: bounds)
+    }
+    return nil
+  }
+
+  static func resolvePoints(_ raw: Any?, bounds: CGRect) -> [CGPoint] {
+    guard let list = raw as? [Any] else { return [] }
+    var out: [CGPoint] = []
+    out.reserveCapacity(list.count)
+    for item in list {
+      if let dict = item as? Packet, let pt = resolvePoint(dict, bounds: bounds) {
+        out.append(pt)
+      } else if let pair = item as? [Any], pair.count >= 2,
+        let nx = (pair[0] as? NSNumber)?.doubleValue,
+        let ny = (pair[1] as? NSNumber)?.doubleValue
+      {
+        let gx = bounds.minX + bounds.width * max(0, min(1000, nx)) / 1000.0
+        let gy = bounds.minY + bounds.height * max(0, min(1000, ny)) / 1000.0
+        out.append(clamp(CGPoint(x: gx, y: gy), in: bounds))
+      }
+    }
+    return out
+  }
+
+  @MainActor private static var heldButton: String?
+
+  @MainActor static func releaseHeldButtons(cursor: ZipCursor) {
+    guard let btn = heldButton else { return }
+    heldButton = nil
+    let spec = mouseButtonSpec(btn)
+    let pt = currentCursor()
+    let src = CGEventSource(stateID: .hidSystemState)
+    postMouse(src: src, type: spec.up, at: pt, button: spec.button, clickState: 1)
+    cursor.move(toGlobal: pt, kind: "move", label: nil, fast: true, continuous: true, penDown: false)
+  }
+
+  private static func currentCursor() -> CGPoint {
+    CGEvent(source: nil)?.location ?? .zero
+  }
+
+  private static func postMouse(
+    src: CGEventSource?, type: CGEventType, at pt: CGPoint, button: CGMouseButton,
+    flags: CGEventFlags = [], clickState: Int64 = 0, delta: CGPoint? = nil
+  ) {
+    guard let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: pt, mouseButton: button)
+    else { return }
+    if !flags.isEmpty { ev.flags = flags }
+    if clickState > 0 { ev.setIntegerValueField(.mouseEventClickState, value: clickState) }
+    if let d = delta {
+      ev.setIntegerValueField(.mouseEventDeltaX, value: Int64(d.x.rounded()))
+      ev.setIntegerValueField(.mouseEventDeltaY, value: Int64(d.y.rounded()))
+    }
+    ZipSyntheticInput.tag(ev)
+    ev.post(tap: .cghidEventTap)
+  }
+
+  private static func mouseButtonSpec(_ name: String?) -> (
+    button: CGMouseButton, down: CGEventType, up: CGEventType, drag: CGEventType
+  ) {
+    switch (name ?? "left").lowercased() {
+    case "right": return (.right, .rightMouseDown, .rightMouseUp, .rightMouseDragged)
+    case "middle", "center": return (.center, .otherMouseDown, .otherMouseUp, .otherMouseDragged)
+    default: return (.left, .leftMouseDown, .leftMouseUp, .leftMouseDragged)
+    }
+  }
+
+  @MainActor private static func activateAppIfNamed(_ appName: String?) async {
+    guard let raw = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return
+    }
+    let lower = raw.lowercased()
+    let bundleHints: [String: String] = [
+      "google chrome": "com.google.Chrome",
+      "chrome": "com.google.Chrome",
+      "safari": "com.apple.Safari",
+      "arc": "company.thebrowser.Browser",
+      "brave browser": "com.brave.Browser",
+      "brave": "com.brave.Browser",
+      "microsoft edge": "com.microsoft.edgemac",
+      "vivaldi": "com.vivaldi.Vivaldi",
+    ]
+    let targetBundle = bundleHints[lower]
+    let running = NSWorkspace.shared.runningApplications.first { app in
+      if let b = targetBundle, app.bundleIdentifier == b { return true }
+      if app.bundleIdentifier?.lowercased() == lower { return true }
+      if app.localizedName?.lowercased() == lower { return true }
+      return false
+    }
+    guard let app = running, !app.isTerminated else { return }
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier { return }
+    NSApp.yieldActivation(to: app)
+    _ = app.activate(options: [])
+    for _ in 0..<12 {
+      try? await Task.sleep(for: .milliseconds(18))
+      if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
+        return
+      }
+    }
+  }
+
+  @MainActor private static func glide(
+    src: CGEventSource?, to target: CGPoint, kind: String, label: String?, fast: Bool,
+    curved: Bool, penDown: Bool, dragSpec: (CGMouseButton, CGEventType)?,
+    flags: CGEventFlags, cursor: ZipCursor, source: CaptureTarget
+  ) async throws {
+    let start = currentCursor()
+    let dist = hypot(target.x - start.x, target.y - start.y)
+    let dur: Double
+    if dragSpec != nil {
+      dur = min(0.44, max(0.14, dist / 1800.0))
+    } else if fast {
+      dur = min(0.11, max(0.045, dist / 5200.0))
+    } else {
+      dur = min(0.22, max(0.095, dist / 3000.0))
+    }
+    let steps = dist < 3.0 ? 1 : max(2, Int((dur * 60.0).rounded()))
+    let stepMs = max(6, Int((dur * 1000.0 / Double(steps)).rounded()))
+    let points = interpolateArc(from: start, to: target, steps: steps, curved: curved)
+    var trail: [CGPoint] = [start]
+    var prev = start
+    let own = ProcessInfo.processInfo.processIdentifier
+
+    for (idx, pt) in points.enumerated() {
+      try Task.checkCancellation()
+      if NSWorkspace.shared.frontmostApplication?.processIdentifier == own {
+        throw JobError("Paused · Zip was frontmost.")
+      }
+      if idx >= 2 {
+        let obs = currentCursor()
+        let minTrailDist = trail.map { hypot(obs.x - $0.x, obs.y - $0.y) }.min() ?? 0
+        if minTrailDist > 58.0 {
+          throw JobError("Paused · You took over control.")
+        }
+      }
+      let delta = CGPoint(x: pt.x - prev.x, y: pt.y - prev.y)
+      if let (btn, dragType) = dragSpec {
+        postMouse(src: src, type: dragType, at: pt, button: btn, flags: flags, delta: delta)
+      } else {
+        postMouse(src: src, type: .mouseMoved, at: pt, button: .left, flags: flags, delta: delta)
+      }
+      cursor.move(
+        toGlobal: pt, kind: kind, label: label, fast: true, continuous: true, penDown: penDown)
+      trail.append(pt)
+      if trail.count > 4 { trail.removeFirst() }
+      prev = pt
+      if idx + 1 < points.count {
+        try await Task.sleep(for: .milliseconds(stepMs))
+      }
+    }
+    try source.verify(["screen_x": target.x, "screen_y": target.y])
+  }
+
+  @MainActor static func perform(
+    _ request: Packet, source: CaptureTarget, cursor: ZipCursor, enterHUD: ((CGRect?) -> Void)?
+  ) async throws -> Packet {
+    try Task.checkCancellation()
+    guard AXIsProcessTrusted() else { throw SightError.denied }
+
+    let action = (request["action"] as? String ?? "click").lowercased()
+    let label = request["label"] as? String
+    let fast = request["fast"] as? Bool ?? false
+    let mods = modifierFlags(for: request["modifiers"] as? [String] ?? [])
+    let bounds = source.bounds
+    let src = CGEventSource(stateID: .hidSystemState)
+
+    let primaryPoint = resolvePoint(request, bounds: bounds)
+    var allPoints: [CGPoint] = primaryPoint.map { [$0] } ?? []
+    if let p2 = resolvePoint(request, bounds: bounds, xKey: "x2", yKey: "y2") {
+      allPoints.append(p2)
+    }
+    allPoints.append(contentsOf: resolvePoints(request["points"], bounds: bounds))
+    if let rawStrokes = request["strokes"] as? [Packet] {
+      for st in rawStrokes {
+        allPoints.append(contentsOf: resolvePoints(st["points"], bounds: bounds))
+      }
+    }
+    if !allPoints.isEmpty, let screen = NSScreen.screens.first {
+      let minX = allPoints.map(\.x).min() ?? 0
+      let maxX = allPoints.map(\.x).max() ?? 0
+      let minY = allPoints.map(\.y).min() ?? 0
+      let maxY = allPoints.map(\.y).max() ?? 0
+      let hudTarget = CGRect(
+        x: minX - 4,
+        y: screen.frame.height - maxY - 4,
+        width: max(8, maxX - minX + 8),
+        height: max(8, maxY - minY + 8))
+      enterHUD?(hudTarget)
+    } else {
+      enterHUD?(nil)
+    }
+
+    await activateAppIfNamed(request["app"] as? String)
+    let own = ProcessInfo.processInfo.processIdentifier
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == own {
+      try await source.activateWindow(fast: true)
+    }
+
+    switch action {
+    case "move":
+      guard let pt = primaryPoint else { throw Problem.malformed }
+      try source.verify(["screen_x": pt.x, "screen_y": pt.y])
+      let activeDrag = heldButton.map { b -> (CGMouseButton, CGEventType) in
+        let s = mouseButtonSpec(b)
+        return (s.button, s.drag)
+      }
+      try await glide(
+        src: src, to: pt, kind: activeDrag != nil ? "drag" : "move", label: label, fast: fast,
+        curved: !fast && activeDrag == nil, penDown: activeDrag != nil, dragSpec: activeDrag,
+        flags: mods, cursor: cursor, source: source)
+      return ["ok": true, "via": "cursor", "action": action, "x": pt.x, "y": pt.y]
+
+    case "click", "double_click", "right_click", "multi_click":
+      let listPoints = resolvePoints(request["points"], bounds: bounds)
+      let resolvedPoints: [CGPoint] =
+        listPoints.isEmpty ? (primaryPoint.map { [$0] } ?? []) : listPoints
+      guard !resolvedPoints.isEmpty else { throw Problem.malformed }
+      let btnName =
+        action == "right_click" ? "right" : (request["button"] as? String ?? "left")
+      let spec = mouseButtonSpec(btnName)
+      let clicks =
+        action == "double_click"
+        ? 2
+        : max(1, min(20, (request["clicks"] as? NSNumber)?.intValue
+            ?? (request["count"] as? NSNumber)?.intValue ?? 1))
+      let intervalMs = max(25, min(500, (request["interval_ms"] as? NSNumber)?.intValue ?? 55))
+      var lastPt = resolvedPoints[0]
+
+      for (pIdx, pt) in resolvedPoints.enumerated() {
+        try source.verify(["screen_x": pt.x, "screen_y": pt.y])
+        try await glide(
+          src: src, to: pt, kind: "move", label: label, fast: fast || pIdx > 0,
+          curved: !fast && pIdx == 0, penDown: false, dragSpec: nil, flags: mods,
+          cursor: cursor, source: source)
+        try await Task.sleep(for: .milliseconds(fast ? 16 : 26))
+        cursor.move(toGlobal: pt, kind: action, label: label, fast: true, continuous: false)
+        for c in 1...clicks {
+          try Task.checkCancellation()
+          let clickState = Int64(action == "double_click" ? c : 1)
+          postMouse(
+            src: src, type: spec.down, at: pt, button: spec.button, flags: mods,
+            clickState: clickState)
+          try await Task.sleep(for: .milliseconds(14))
+          postMouse(
+            src: src, type: spec.up, at: pt, button: spec.button, flags: mods,
+            clickState: clickState)
+          if c < clicks {
+            try await Task.sleep(for: .milliseconds(intervalMs))
+          }
+        }
+        lastPt = pt
+        if pIdx + 1 < resolvedPoints.count {
+          try await Task.sleep(for: .milliseconds(intervalMs))
+        }
+      }
+      return ["ok": true, "via": "cursor", "action": action, "x": lastPt.x, "y": lastPt.y]
+
+    case "mouse_hold":
+      guard let pt = primaryPoint else { throw Problem.malformed }
+      let spec = mouseButtonSpec(request["button"] as? String)
+      let durMs = max(50, min(8000, (request["duration_ms"] as? NSNumber)?.intValue ?? 600))
+      try source.verify(["screen_x": pt.x, "screen_y": pt.y])
+      try await glide(
+        src: src, to: pt, kind: "move", label: label, fast: fast, curved: !fast,
+        penDown: false, dragSpec: nil, flags: mods, cursor: cursor, source: source)
+      var held = false
+      defer {
+        if held {
+          postMouse(src: src, type: spec.up, at: pt, button: spec.button, flags: mods)
+          cursor.move(toGlobal: pt, kind: "move", label: label, fast: true, continuous: true, penDown: false)
+        }
+      }
+      postMouse(src: src, type: spec.down, at: pt, button: spec.button, flags: mods, clickState: 1)
+      held = true
+      cursor.move(toGlobal: pt, kind: "drag", label: label, fast: true, continuous: true, penDown: true)
+      var elapsed = 0
+      while elapsed < durMs {
+        try Task.checkCancellation()
+        let slice = min(25, durMs - elapsed)
+        try await Task.sleep(for: .milliseconds(slice))
+        elapsed += slice
+      }
+      postMouse(src: src, type: spec.up, at: pt, button: spec.button, flags: mods, clickState: 1)
+      held = false
+      cursor.move(toGlobal: pt, kind: "move", label: label, fast: true, continuous: true, penDown: false)
+      return ["ok": true, "via": "cursor", "action": action, "x": pt.x, "y": pt.y]
+
+    case "mouse_down", "mouse_up":
+      let pt = primaryPoint ?? currentCursor()
+      let btnName = request["button"] as? String ?? heldButton ?? "left"
+      let spec = mouseButtonSpec(btnName)
+      if action == "mouse_down" {
+        try source.verify(["screen_x": pt.x, "screen_y": pt.y])
+        try await glide(
+          src: src, to: pt, kind: "move", label: label, fast: true, curved: false,
+          penDown: false, dragSpec: nil, flags: mods, cursor: cursor, source: source)
+        postMouse(src: src, type: spec.down, at: pt, button: spec.button, flags: mods, clickState: 1)
+        heldButton = btnName
+        cursor.move(toGlobal: pt, kind: "drag", label: label, fast: true, continuous: true, penDown: true)
+      } else {
+        postMouse(src: src, type: spec.up, at: pt, button: spec.button, flags: mods, clickState: 1)
+        heldButton = nil
+        cursor.move(toGlobal: pt, kind: "move", label: label, fast: true, continuous: true, penDown: false)
+      }
+      return ["ok": true, "via": "cursor", "action": action, "x": pt.x, "y": pt.y]
+
+    case "move_path":
+      let pts = resolvePoints(request["points"], bounds: bounds)
+      guard !pts.isEmpty else { throw Problem.malformed }
+      let activeDrag = heldButton.map { b -> (CGMouseButton, CGEventType) in
+        let s = mouseButtonSpec(b)
+        return (s.button, s.drag)
+      }
+      for (i, pt) in pts.enumerated() {
+        try await glide(
+          src: src, to: pt, kind: activeDrag != nil ? "drag" : "move", label: label,
+          fast: i > 0 && activeDrag == nil, curved: false, penDown: activeDrag != nil,
+          dragSpec: activeDrag, flags: mods, cursor: cursor, source: source)
+      }
+      let last = pts.last!
+      return ["ok": true, "via": "cursor", "action": action, "x": last.x, "y": last.y]
+
+    case "drag":
+      var pts = resolvePoints(request["points"], bounds: bounds)
+      if pts.count < 2, let p1 = primaryPoint,
+        let p2 = resolvePoint(request, bounds: bounds, xKey: "x2", yKey: "y2")
+      {
+        pts = [p1, p2]
+      }
+      guard pts.count >= 2 else { throw Problem.malformed }
+      let spec = mouseButtonSpec(request["button"] as? String)
+      let isDnd = (request["mode"] as? String)?.lowercased() == "dnd"
+      let holdBefore = max(
+        25, min(800, (request["hold_before_ms"] as? NSNumber)?.intValue ?? (isDnd ? 120 : 55)))
+      let holdAfter = max(
+        20, min(800, (request["hold_after_ms"] as? NSNumber)?.intValue ?? (isDnd ? 90 : 45)))
+      let startPt = pts[0]
+      var currentPt = startPt
+      var held = false
+      defer {
+        if held {
+          postMouse(src: src, type: spec.up, at: currentPt, button: spec.button, flags: mods)
+          cursor.move(
+            toGlobal: currentPt, kind: "move", label: label, fast: true, continuous: true,
+            penDown: false)
+        }
+      }
+      try source.verify(["screen_x": startPt.x, "screen_y": startPt.y])
+      try await glide(
+        src: src, to: startPt, kind: "move", label: label ?? "Drag", fast: fast, curved: !fast,
+        penDown: false, dragSpec: nil, flags: mods, cursor: cursor, source: source)
+      postMouse(src: src, type: spec.down, at: startPt, button: spec.button, flags: mods, clickState: 1)
+      held = true
+      cursor.move(
+        toGlobal: startPt, kind: "drag", label: label ?? "Drag", fast: true, continuous: true,
+        penDown: true)
+      try await Task.sleep(for: .milliseconds(holdBefore))
+      // Small initial nudge helps macOS / Chrome tab strips engage drag sessions cleanly.
+      let second = pts[1]
+      let dx0 = second.x - startPt.x
+      let dy0 = second.y - startPt.y
+      let d0 = hypot(dx0, dy0)
+      if d0 > 10 {
+        let nudge = CGPoint(
+          x: (startPt.x + (dx0 / d0) * 6.0).rounded(),
+          y: (startPt.y + (dy0 / d0) * 6.0).rounded())
+        postMouse(
+          src: src, type: spec.drag, at: nudge, button: spec.button, flags: mods,
+          delta: CGPoint(x: nudge.x - startPt.x, y: nudge.y - startPt.y))
+        currentPt = nudge
+        try await Task.sleep(for: .milliseconds(24))
+      }
+      for nextPt in pts.dropFirst() {
+        try await glide(
+          src: src, to: nextPt, kind: "drag", label: label ?? "Drag", fast: false, curved: false,
+          penDown: true, dragSpec: (spec.button, spec.drag), flags: mods, cursor: cursor,
+          source: source)
+        currentPt = nextPt
+      }
+      try await Task.sleep(for: .milliseconds(holdAfter))
+      postMouse(src: src, type: spec.up, at: currentPt, button: spec.button, flags: mods, clickState: 1)
+      held = false
+      cursor.move(
+        toGlobal: currentPt, kind: "move", label: label, fast: true, continuous: true,
+        penDown: false)
+      return ["ok": true, "via": "cursor", "action": action, "x": currentPt.x, "y": currentPt.y]
+
+    case "draw":
+      let strokes = request["strokes"] as? [Packet] ?? []
+      guard !strokes.isEmpty else { throw Problem.malformed }
+      let spec = mouseButtonSpec(request["button"] as? String)
+      var lastPt = currentCursor()
+      var held = false
+      defer {
+        if held {
+          postMouse(src: src, type: spec.up, at: lastPt, button: spec.button, flags: mods)
+          cursor.move(
+            toGlobal: lastPt, kind: "move", label: label, fast: true, continuous: true,
+            penDown: false)
+        }
+      }
+      for stroke in strokes {
+        let pts = resolvePoints(stroke["points"], bounds: bounds)
+        guard pts.count >= 2 else { continue }
+        try await glide(
+          src: src, to: pts[0], kind: "move", label: label ?? "Draw", fast: true, curved: false,
+          penDown: false, dragSpec: nil, flags: mods, cursor: cursor, source: source)
+        postMouse(src: src, type: spec.down, at: pts[0], button: spec.button, flags: mods, clickState: 1)
+        held = true
+        lastPt = pts[0]
+        cursor.move(
+          toGlobal: pts[0], kind: "draw", label: label ?? "Draw", fast: true, continuous: true,
+          penDown: true)
+        try await Task.sleep(for: .milliseconds(16))
+        for pt in pts.dropFirst() {
+          try Task.checkCancellation()
+          let delta = CGPoint(x: pt.x - lastPt.x, y: pt.y - lastPt.y)
+          postMouse(src: src, type: spec.drag, at: pt, button: spec.button, flags: mods, delta: delta)
+          cursor.move(
+            toGlobal: pt, kind: "draw", label: label ?? "Draw", fast: true, continuous: true,
+            penDown: true)
+          lastPt = pt
+          try await Task.sleep(for: .milliseconds(9))
+        }
+        postMouse(src: src, type: spec.up, at: lastPt, button: spec.button, flags: mods, clickState: 1)
+        held = false
+        cursor.move(
+          toGlobal: lastPt, kind: "move", label: label, fast: true, continuous: true, penDown: false)
+        try await Task.sleep(for: .milliseconds(25))
+      }
+      return ["ok": true, "via": "cursor", "action": action, "x": lastPt.x, "y": lastPt.y]
+
+    case "scroll", "smooth_scroll":
+      let pt = primaryPoint ?? CGPoint(x: bounds.midX, y: bounds.midY)
+      try source.verify(["screen_x": pt.x, "screen_y": pt.y])
+      try await glide(
+        src: src, to: pt, kind: "move", label: label ?? "Scroll", fast: true, curved: false,
+        penDown: false, dragSpec: nil, flags: mods, cursor: cursor, source: source)
+      let totalDy = (request["dy"] as? NSNumber)?.doubleValue ?? 0
+      let totalDx = (request["dx"] as? NSNumber)?.doubleValue ?? 0
+      let steps = max(1, min(32, Int((max(abs(totalDy), abs(totalDx)) / 48.0).rounded())))
+      let stepDy = Int32((-totalDy / Double(steps)).rounded())
+      let stepDx = Int32((-totalDx / Double(steps)).rounded())
+      for i in 0..<steps {
+        try Task.checkCancellation()
+        if let ev = CGEvent(
+          scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: stepDy,
+          wheel2: stepDx, wheel3: 0)
+        {
+          if !mods.isEmpty { ev.flags = mods }
+          ZipSyntheticInput.tag(ev)
+          ev.post(tap: .cghidEventTap)
+        }
+        if i + 1 < steps { try await Task.sleep(for: .milliseconds(16)) }
+      }
+      return ["ok": true, "via": "cursor", "action": action, "x": pt.x, "y": pt.y]
+
+    case "type":
+      let text = request["text"] as? String ?? ""
+      guard !text.isEmpty else { return ["ok": true, "via": "keyboard", "action": action] }
+      let utf16 = Array(text.utf16)
+      var idx = 0
+      while idx < utf16.count {
+        try Task.checkCancellation()
+        let ch = utf16[idx]
+        if ch == 10 || ch == 13 {
+          if let d = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true),
+            let u = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false)
+          {
+            ZipSyntheticInput.tag(d)
+            ZipSyntheticInput.tag(u)
+            d.post(tap: .cgSessionEventTap)
+            u.post(tap: .cgSessionEventTap)
+          }
+          idx += 1
+          continue
+        }
+        if ch == 9 {
+          if let d = CGEvent(keyboardEventSource: src, virtualKey: 48, keyDown: true),
+            let u = CGEvent(keyboardEventSource: src, virtualKey: 48, keyDown: false)
+          {
+            ZipSyntheticInput.tag(d)
+            ZipSyntheticInput.tag(u)
+            d.post(tap: .cgSessionEventTap)
+            u.post(tap: .cgSessionEventTap)
+          }
+          idx += 1
+          continue
+        }
+        var end = idx + 1
+        while end < utf16.count && end - idx < 16 && utf16[end] != 10 && utf16[end] != 13
+          && utf16[end] != 9
+        {
+          end += 1
+        }
+        let chunk = Array(utf16[idx..<end])
+        if let d = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+          let u = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)
+        {
+          d.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+          u.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+          ZipSyntheticInput.tag(d)
+          ZipSyntheticInput.tag(u)
+          d.post(tap: .cgSessionEventTap)
+          u.post(tap: .cgSessionEventTap)
+        }
+        idx = end
+        if idx < utf16.count { try await Task.sleep(for: .milliseconds(8)) }
+      }
+      return ["ok": true, "via": "keyboard", "action": action, "length": text.count]
+
+    case "press":
+      let raw = request["text"] as? String ?? request["key"] as? String ?? ""
+      let (code, chordMods) = parseChord(raw)
+      guard let keyCode = code else { throw Problem.malformed }
+      let allFlags = chordMods.union(mods)
+      if let d = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+        let u = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false)
+      {
+        if !allFlags.isEmpty {
+          d.flags = allFlags
+          u.flags = allFlags
+        }
+        ZipSyntheticInput.tag(d)
+        ZipSyntheticInput.tag(u)
+        d.post(tap: .cghidEventTap)
+        try await Task.sleep(for: .milliseconds(16))
+        u.post(tap: .cghidEventTap)
+      }
+      return ["ok": true, "via": "keyboard", "action": action, "key": raw]
+
+    case "key_hold", "key_repeat":
+      let rawKeys: [String]
+      if let arr = request["keys"] as? [String], !arr.isEmpty {
+        rawKeys = arr
+      } else if let txt = request["text"] as? String, !txt.isEmpty {
+        rawKeys = [txt]
+      } else {
+        throw Problem.malformed
+      }
+      let codes = rawKeys.compactMap { virtualKeyCode(for: $0) }
+      guard !codes.isEmpty else { throw Problem.malformed }
+      if action == "key_repeat" {
+        let count = max(1, min(60, (request["count"] as? NSNumber)?.intValue ?? 5))
+        let intervalMs = max(20, min(500, (request["interval_ms"] as? NSNumber)?.intValue ?? 60))
+        for i in 0..<count {
+          try Task.checkCancellation()
+          for code in codes {
+            if let d = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
+              let u = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)
+            {
+              if !mods.isEmpty {
+                d.flags = mods
+                u.flags = mods
+              }
+              ZipSyntheticInput.tag(d)
+              ZipSyntheticInput.tag(u)
+              d.post(tap: .cghidEventTap)
+              u.post(tap: .cghidEventTap)
+            }
+          }
+          if i + 1 < count { try await Task.sleep(for: .milliseconds(intervalMs)) }
+        }
+      } else {
+        let durMs = max(50, min(8000, (request["duration_ms"] as? NSNumber)?.intValue ?? 600))
+        var downCodes: [CGKeyCode] = []
+        defer {
+          for code in downCodes.reversed() {
+            if let u = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
+              if !mods.isEmpty { u.flags = mods }
+              ZipSyntheticInput.tag(u)
+              u.post(tap: .cghidEventTap)
+            }
+          }
+        }
+        for code in codes {
+          if let d = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true) {
+            if !mods.isEmpty { d.flags = mods }
+            ZipSyntheticInput.tag(d)
+            d.post(tap: .cghidEventTap)
+            downCodes.append(code)
+          }
+        }
+        var elapsed = 0
+        while elapsed < durMs {
+          try Task.checkCancellation()
+          let slice = min(25, durMs - elapsed)
+          try await Task.sleep(for: .milliseconds(slice))
+          elapsed += slice
+        }
+        for code in downCodes.reversed() {
+          if let u = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
+            if !mods.isEmpty { u.flags = mods }
+            ZipSyntheticInput.tag(u)
+            u.post(tap: .cghidEventTap)
+          }
+        }
+        downCodes.removeAll()
+      }
+      return ["ok": true, "via": "keyboard", "action": action]
+
+    default:
+      throw Problem.malformed
+    }
+  }
+}
+
 enum ReflexEngine {
   @MainActor static func click(at point: CGPoint) {
     let src = CGEventSource(stateID: .hidSystemState)
@@ -1609,8 +2328,10 @@ enum MediaWatcher {
     if target.isDisplay {
       let (_, dispFilter) = try await Snapshot.displayFilter(for: target.displayID)
       filter = dispFilter
+    } else if let targetFilter = target.filter {
+      filter = targetFilter
     } else {
-      filter = target.filter
+      throw SightError.window
     }
     let area = filter.contentRect.size
     guard area.width > 1, area.height > 1 else { throw SightError.window }

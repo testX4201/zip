@@ -88,9 +88,9 @@ function matchingSiteHints(prompt, tabsSummary) {
 function needsInitialScreen(prompt) {
   const p = String(prompt || "").trim();
   if (!p) return false;
-  // Explicit visual/screen/desktop/game/drawing/menu-bar/deictic prompts need an initial screenshot.
+  // Explicit visual/screen/desktop/game/drawing/menu-bar/cursor/tab-layout/deictic prompts need an initial screenshot.
   if (
-    /\b(?:screen|screenshot|window|on my screen|menu bar|top bar|token usage|usage today|my cost|right here|visible|look at|what(?:'s| is) on|point to|highlight (?:the|this|that|it|on screen|with)|click|drag|scroll|draw|sketch|paint|doodle|trace|sign|whiteboard|excalidraw|tldraw|figma|freeform|photopea|jspaint|sketchpad|slider|scrubber|glide|swipe|lasso|hold (?:down|the|mouse|key|left|right|up|down|space)|aim trainer|reaction time|human ?benchmark|gauntle|geoguessr|street ?view|diagram|pdf|plot|graph|chart|canvas|image|photo|picture|overleaf|desmos|complete (?:the|this) task|finish (?:the|this)|help me (?:with |complete |finish |do )?(?:this|that|the task))\b/i.test(
+    /\b(?:screen|screenshot|window|on my screen|menu bar|top bar|tab ?bar|toolbar|sidebar|dock|token usage|usage today|my cost|right here|visible|look at|what(?:'s| is) on|point to|highlight (?:the|this|that|it|on screen|with)|click|right[- ]?click|double[- ]?click|hover|tap |cursor|mouse|drag|reorder|rearrange|move (?:the |my |this |that )?(?:[a-z0-9_-]+ )?(?:tab|window|icon|file|slider|cursor|mouse)|scroll|draw|sketch|paint|doodle|trace|sign|whiteboard|excalidraw|tldraw|figma|freeform|photopea|jspaint|sketchpad|slider|scrubber|glide|swipe|lasso|hold (?:down|the|mouse|key|left|right|up|down|space)|aim trainer|reaction time|human ?benchmark|gauntle|geoguessr|street ?view|diagram|pdf|plot|graph|chart|canvas|image|photo|picture|overleaf|desmos|complete (?:the|this) task|finish (?:the|this)|help me (?:with |complete |finish |do )?(?:this|that|the task))\b/i.test(
       p,
     )
   ) {
@@ -1576,10 +1576,12 @@ function makeChromeBridge(
       const chrome_left = rawLeft >= 0 && rawLeft <= 40 ? rawLeft : 0;
       const wx = Number.isFinite(window.screenX) ? window.screenX : null;
       const wy = Number.isFinite(window.screenY) ? window.screenY : null;
+      const in_viewport = r.width >= 2 && r.height >= 2 && cx >= 1 && cy >= 1 && cx <= (window.innerWidth || 0) - 1 && cy <= (window.innerHeight || 0) - 1;
       const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 32);
-      return { found: true, cx, cy, chrome_top, chrome_left, wx, wy, label };
+      return { found: true, in_viewport, cx, cy, chrome_top, chrome_left, wx, wy, label };
     `;
-    const { bounds, raw } = await evalJsWithBounds(js);
+    const appName = await resolveBrowser();
+    const { bounds, raw } = await evalJsWithBounds(js, 8000, 24000, appName);
     let parsed;
     try {
       parsed = JSON.parse(raw);
@@ -1595,6 +1597,7 @@ function makeChromeBridge(
       parsed.screen_x = Math.round(bx + (parsed.chrome_left || 0) + parsed.cx);
       parsed.screen_y = Math.round(by + (parsed.chrome_top ?? 88) + parsed.cy);
     }
+    parsed.browser = appName;
     return parsed;
   }
   async function clickEl({
@@ -3809,16 +3812,16 @@ function buildSystemPrompt(wholeScreen) {
       ? "The whole display and all apps are in scope (never click inside Zip's own pill). "
       : "The selected window and desktop tools are in scope. ") +
     "Work independently end-to-end without asking unnecessary permission — proceed directly through multi-step loops until the user's goal is completely finished and verified.\n" +
-    "Hyper-Speed & Intelligence rules (work generally across ANY website or macOS app, minimizing round trips while maximizing accuracy):\n" +
-    "1. For web tasks: use `browser` first when available (Google Chrome, Safari, Arc, Brave, Edge, Vivaldi — pass `browser:'safari'|'chrome'` when targeting a specific browser). If Context already includes an `Active tab preview` containing the text, inputs, and buttons you need, do NOT waste a turn calling `list_tabs`, `switch_tab`, `read_page`, or `eval_js` — act directly on Turn 0! For straightforward questions/forms already shown in the preview, solve and execute `[type, click]` (plus a short `wait` if expecting a server response) in ONE `browser(action:'batch', steps:[...])` call on Turn 0! `open_url`, `reload`, and `switch_tab` also return lossless text (preserving inline KaTeX/MathJax/LaTeX math), inputs, buttons, and links. Use `browser(action:'reload')` in-place rather than spawning duplicate tabs.\n" +
-    "2. For ANY macOS app or non-DOM UI (Notes, Slack, Discord, Finder, VS Code, Terminal, Safari without Apple Events JS, Firefox, Figma, Preview, Mail, Calendar, System Settings, etc.): use `desktop(open)` + `desktop(read_ui)` combined with `vision(capture)`, `desktop(click/type/paste/press/smooth_scroll/file_drop)`, and `shell`.\n" +
+    "Hyper-Speed & Intelligence rules (work generally across ANY website or macOS app, using the real OS cursor visibly whenever operating a UI while minimizing round trips):\n" +
+    "1. Real Cursor & Web Tasks: Zip drives the real macOS cursor smoothly (`desktop` actions AND `browser(click/type)` which physically glide and click the real OS cursor on visible page elements). For webpage tasks (Google Chrome, Safari, Arc, Brave, Edge, Vivaldi — pass `browser:'safari'|'chrome'` when targeting a specific browser), use `browser` (`open_url`, `switch_tab`, `read_page`, `click`, `type`, `batch`) when interacting with page content. If Context already includes an `Active tab preview` with the inputs/buttons you need, act directly on Turn 0 (`browser(action:'batch', steps:[type, click])` physically moves the cursor to focus/click each element!). For browser chrome UI that DOM JS cannot touch — dragging/reordering browser tabs, clicking toolbar/extension/bookmark icons, canvas/WebGL/iframes, or when the user asks you to use the cursor/mouse directly — use `vision(capture)` + `desktop(click/double_click/right_click/move/drag/scroll)` with the real OS cursor! Do NOT abuse `browser(eval_js)` to fake clicks or bypass UI interaction.\n" +
+    "2. ANY macOS App, Window, Tab Bar, or Native GUI (Notes, Slack, Discord, Finder, VS Code, Terminal, Safari without Apple Events JS, Firefox, Figma, Preview, Mail, Calendar, System Settings, menu bar, Dock, etc.): ALWAYS operate visibly with the real OS cursor via `vision(capture)` + `desktop(open/read_ui/click/double_click/right_click/move/drag/type/paste/press/smooth_scroll/file_drop)`. NEVER write `osascript` / System Events / AppleScript / `cliclick` / Python Quartz scripts in `shell` to click buttons, drag tabs, move windows, or fake UI interactions — `shell` is strictly for real terminal, coding, file, math, and system-diagnostic work!\n" +
     "3. Only call `read_page` if `Active tab preview` / `open_url` / `switch_tab` omitted an element or detail you need. When asked to open, show, or switch to an app/site/tab, ensure it is visibly brought to the front.\n" +
     "4. Rich & standard inputs: `browser(type)` natively supports `<input>`, `<textarea>`, `[contenteditable]`, CodeMirror, **MathQuill** (`.mq-editable-field`, accepts LaTeX directly), and **MathLive** (`math-field`). Always target the selector listed in `inputs` (e.g. `.mq-editable-field`, NOT a hidden inner `<textarea>`). For typing-speed tests or live key-listening apps where paste is ignored: read the target text, focus the area, and send real OS keystrokes in ONE shot via `desktop(action:'type', text:...)` (up to 4000 chars) or `browser(keys)`.\n" +
     "5. For drawing, sketching, whiteboards, sliders, drag-and-drop, file uploads, and continuous cursor/key control: if no drawing canvas is currently open when the user asks you to draw/sketch (e.g. 'draw me a cute dog'), proactively open a clean web canvas yourself (`browser(open_url:'https://jspaint.app')` or `'https://excalidraw.com'`, or `desktop(open:'Freeform')`)! Call `browser(read_page)` ONCE first for exact `0..1000` `desktop_roi` / `desktop_x, desktop_y`, then draw with `desktop(action:'draw', canvas_roi:{...}, strokes:[...])`, `desktop(action:'drag', mode:'dnd')`, `desktop(action:'file_drop', file_paths:[...], x, y)`, `desktop(action:'smooth_scroll', dx, dy, modifiers:['cmd'])`, `move_path`, `mouse_hold`, `key_hold`/`key_repeat`.\n" +
     "6. Adaptive Intelligence — Fast Path vs. Deep Reasoning: (a) For straightforward problems or forms you can solve cleanly with 100% certainty directly from `Active tab preview` (1–3 quick mental steps), do NOT call `reason` or `shell` just to confirm trivial algebra — execute `[type, click]` in ONE `browser(batch)` call on Turn 0 (target 1–3s total!). (b) For ANY genuinely non-trivial math, calculus, ODE/integral identity, competition math, geometry, logic equation, chess tactic, multi-step proof, or tricky bug — do NOT waste turns guessing scripts in fast mode! Call `reason(question, effort:'high', attach_screenshot:true/false)` ONCE (and call `shell` with Python 3 `sympy`/`mpmath`/`scipy`/`numpy`/`chess` IN PARALLEL in the same turn to verify symbolically/numerically with a `<1.5s` deadline!), then enter the verified exact answer and submit! (c) Never download large binaries (like Stockfish), never use `osascript`/`cliclick` just to fake mouse clicks when `desktop`/`browser` exist, and never rewrite 3+ solver variants before acting; (d) when sending typed words via `browser(keys)`, include `submit:true` and pack `[keys, wait, eval_js]` into ONE `browser(batch)` call; (e) for visual diagrams, geometry figures, canvases, maps, or street view (whenever preview reports `media` containing `svg diagram`, `canvas`, or `large image`), ALWAYS pass `attach_screenshot:true` to `reason` (auto-captures!) or call `vision(capture)` / `vision(roi)` BEFORE solving — never guess a visual diagram from text alone; (f) Popups, modals & macOS system dialogs: ALWAYS inspect `modals` / `after_modals` / `added_text` in browser results and any `[macOS system popup/dialog detected]` screenshot/controls before retrying blocked actions — dismiss harmless in-page popups/validation alerts directly (e.g. click OK, fix answer formatting & resubmit), and if a macOS OS security/TCC/Keychain/permission dialog appears on screen, read it clearly and pause to let the user approve it rather than hanging or bypassing consent; (g) STOP IMMEDIATELY once `added_text`, `after_modals`, or `after_text` confirms success (do NOT take an extra screenshot just to double-check a confirmed verdict)! (h) Live Video & Audio Understanding (YouTube, Twitch, Vimeo, lectures, local videos, streams): call `vision(action:'watch', duration_s:5..10, frames:6, listen:true)` (passing `x,y,w,h` from `videos[0].desktop_roi` when windowed for sharper text/slides/equations) to watch a timestamped multi-frame storyboard AND hear live macOS system audio simultaneously; for web `<video>` pages, call `browser(action:'media', op:'inspect')` IN PARALLEL to also read exact playback time, chapters, live captions, and timed transcript without disrupting the user's live playback (only use `seek`/`play`/`pause` if asked to jump around or summarize key moments). For complex math/code/charts shown in a video, follow `vision(watch)` with `reason(effort:'high', attach_screenshot:true)`!\n" +
     "7. Live Web Search, Mac Discovery, Multi-App Workflows & Craft:\n" +
     "   (a) Fast Multi-Source Research: ALWAYS use `web_search` proactively for current events, new models/benchmarks (e.g. official blog + Artificial Analysis), YouTube channels (`type:'youtube'` returns matching channels + chronological latest uploads!), AoPS problem source lookup, or live weather (`type:'weather'`). Follow up with `web_search(urls:[url1, url2, ...])` to read up to 4 top sources IN PARALLEL in <1s! Call `caption(text)` when an on-screen summary note is requested or helpful (rendered cleanly at bottom-center without blocking chat).\n" +
-    "   (b) General Mac Discovery & Native Apps (`shell` + `desktop`): NEVER claim you lack access to local apps, usage limits, RAM, Reminders, or files — and NEVER assume what tools are installed without checking! Discover what exists on this Mac dynamically: inspect the live full-display screenshot (including top menu-bar items!), check running processes (`ps -eo comm`), installed apps (`ls /Applications ~/Applications`), local configs (`~/.codex`, `~/.config`, etc.), or open the relevant desktop app / web dashboard (`desktop(open:...)` / `browser(...)`) to read stats directly. Use `osascript` for full CRUD on Reminders, Calendar, Notes, Contacts, Music, and Finder.\n" +
+    "   (b) General Mac Discovery & Native Apps (`desktop` + `shell`): NEVER claim you lack access to local apps, usage limits, RAM, Reminders, or files — and NEVER assume what tools are installed without checking! Discover what exists on this Mac dynamically: inspect the live full-display screenshot (including top menu-bar items!), check running processes (`ps -eo comm`), installed apps (`ls /Applications ~/Applications`), local configs (`~/.codex`, `~/.config`, etc.), or open the relevant desktop app / web dashboard (`desktop(open:...)` / `browser(...)`) to read stats directly. For headless data queries/CRUD on Reminders or Calendar you may use `osascript`, but for visible UI navigation, clicking, dragging, or reordering tabs in any app or browser ALWAYS use the real OS cursor via `desktop`/`browser`.\n" +
     "   (c) Open PDFs & Multi-Tab Research: ALWAYS inspect `Open browser tabs` on Turn 0! If the user asks about a problem/label/excerpt (e.g. 'find the source of C4') and an open tab is a local PDF (`file://...pdf`) or document, read that PDF/tab first (`read_page` automatically extracts local PDF text, or use `shell` with Python `pypdf`/`pymupdf`!), extract the exact problem statement, search AoPS/web via `web_search` (or browser tab — closing any temporary search tab with `browser(action:'close_tab')` when done!).\n" +
     "   (d) YouTube Channel Watch & Summaries: When asked to summarize the latest video/news from a creator/channel (e.g. 'latest ai news on ai search'), use `web_search(type:'youtube')` to identify the channel and its newest upload, open it in Chrome, and run `browser(action:'media', op:'inspect')` (+ `vision(action:'watch')` for visual segments) in parallel to pull the full transcript & visuals cleanly.\n" +
     "   (e) Drafting Without Sending: When asked to draft a solution, reply, or post (e.g. AoPS BBCode `[b]`, `$...$`, `[proof]`, Gmail, Discord), navigate to the real problem/thread, solve thoroughly (`reason(effort:'high')` + parallel Python verification for hard math!), format in the platform's exact markup, enter the complete draft into the editor — and STOP without clicking Post/Submit/Send!\n" +
@@ -4504,6 +4507,40 @@ async function runAutonomous(
         const app = { id: target?.bundle || "", name: target?.name || "" };
         const kind = cost(s, { item: null, app, platform: "darwin" });
         const needsReview = HIGH_RISK_COSTS.has(kind);
+        const useNativePointer = job.nativePointer === true;
+
+        if (useNativePointer) {
+          if (
+            (a.includes("click") || a === "scroll") &&
+            s.x == null &&
+            !Array.isArray(s.points)
+          ) {
+            if (a !== "scroll") throw Error("Missing x,y for click.");
+            s.x = 500;
+            s.y = 500;
+          }
+          const stepLabel = describeStep(s, null);
+          emit("progress", { text: stepLabel, step: applied + 1 });
+          if (needsReview) {
+            await review(s, null);
+          }
+          await host("activate", { step: s, fast: true });
+          const payload = { ...s, action: a, label: stepLabel };
+          if (a === "draw") {
+            const db = resolveDrawBounds(target.bounds, s.canvas_roi);
+            payload.strokes = s.strokes.map((st) => ({
+              points: compileStroke(st, db, target.bounds).points.map((pt) => ({
+                screen_x: Math.round(pt.x),
+                screen_y: Math.round(pt.y),
+              })),
+            }));
+          }
+          await host("pointer", payload);
+          applied++;
+          done.push(a);
+          if (steps.length > 1) await pause(25, undefined, { signal });
+          continue;
+        }
 
         if (isContinuous(s)) {
           const execStep =
@@ -4917,36 +4954,99 @@ async function runAutonomous(
       }
       return page;
     }
+    const useNativePointer = job.nativePointer === true;
+    const isOnScreenPoint = (sx, sy) => {
+      if (!Number.isFinite(sx) || !Number.isFinite(sy)) return false;
+      const b = target?.bounds;
+      if (!b || !(b.width > 10 && b.height > 10)) return sx >= 0 && sy >= 0;
+      return (
+        sx >= b.x + 1 &&
+        sy >= b.y + 1 &&
+        sx < b.x + b.width - 1 &&
+        sy < b.y + b.height - 1
+      );
+    };
     if (act === "click") {
       let emittedClickCursor = false;
+      const nClicks = Math.max(1, Number(a.clicks) || 1);
       const isRapidClick =
-        (Array.isArray(a.selectors) && a.selectors.length > 0) ||
-        (Number(a.clicks) || 1) > 1;
+        (Array.isArray(a.selectors) && a.selectors.length > 0) || nClicks > 3;
       if (
         job.model !== "fixture" &&
         !isRapidClick &&
         typeof chrome.locateEl === "function"
       ) {
+        let loc = null;
         try {
-          const loc = await chrome.locateEl(a);
-          if (loc?.screen_x != null && loc?.screen_y != null) {
-            const lbl = loc.label || a.text || "Click";
-            emit("cursor", {
-              screen_x: loc.screen_x,
-              screen_y: loc.screen_y,
-              kind: "move",
-              label: lbl,
-            });
-            await pause(150, undefined, { signal });
-            emit("cursor", {
-              screen_x: loc.screen_x,
-              screen_y: loc.screen_y,
-              kind: "click",
-              label: lbl,
-            });
-            emittedClickCursor = true;
-          }
+          loc = await chrome.locateEl(a);
         } catch {}
+        if (
+          useNativePointer &&
+          loc?.found !== false &&
+          loc?.in_viewport !== false &&
+          isOnScreenPoint(loc?.screen_x, loc?.screen_y)
+        ) {
+          const lbl = loc.label || a.text || "Click";
+          await host("pointer", {
+            action: "click",
+            screen_x: loc.screen_x,
+            screen_y: loc.screen_y,
+            clicks: nClicks,
+            label: lbl,
+            app: loc.browser || preferredBrowser || "Google Chrome",
+            fast: true,
+          });
+          const res = {
+            clicked: true,
+            via: "cursor",
+            clicks: nClicks,
+            text: lbl,
+            screen_x: loc.screen_x,
+            screen_y: loc.screen_y,
+          };
+          const waitMs = Math.min(1000, Number(a.wait_ms ?? 180) || 0);
+          if (
+            !a.skipPreview &&
+            waitMs > 0 &&
+            typeof chrome.evalJs === "function"
+          ) {
+            await pause(waitMs, undefined, { signal });
+            try {
+              const rawAfter = await chrome.evalJs(PREVIEW_JS);
+              const after =
+                typeof rawAfter === "string" ? JSON.parse(rawAfter) : rawAfter;
+              if (after?.url) res.url = after.url;
+              if (after?.modals?.length) res.after_modals = after.modals;
+              if (after?.text)
+                res.after_text = String(after.text).slice(0, 1600);
+            } catch {}
+          }
+          if (res.url) lastVisitedUrl = res.url;
+          if (a.selector && lastVisitedUrl) {
+            recordSiteHint(lastVisitedUrl, {
+              keySel: String(a.selector).slice(0, 80),
+            });
+          }
+          applied++;
+          return res;
+        }
+        if (loc?.screen_x != null && loc?.screen_y != null) {
+          const lbl = loc.label || a.text || "Click";
+          emit("cursor", {
+            screen_x: loc.screen_x,
+            screen_y: loc.screen_y,
+            kind: "move",
+            label: lbl,
+          });
+          await pause(150, undefined, { signal });
+          emit("cursor", {
+            screen_x: loc.screen_x,
+            screen_y: loc.screen_y,
+            kind: "click",
+            label: lbl,
+          });
+          emittedClickCursor = true;
+        }
       }
       const res = await chrome.clickEl(a);
       if (
@@ -4983,28 +5083,44 @@ async function runAutonomous(
     if (act === "type") {
       let emittedTypeCursor = false;
       if (job.model !== "fixture" && typeof chrome.locateEl === "function") {
+        let loc = null;
         try {
-          const loc = await chrome.locateEl({
+          loc = await chrome.locateEl({
             selector: a.selector,
             input: true,
           });
-          if (loc?.screen_x != null && loc?.screen_y != null) {
-            emit("cursor", {
-              screen_x: loc.screen_x,
-              screen_y: loc.screen_y,
-              kind: "move",
-              label: loc.label || "Focus input",
-            });
-            await pause(135, undefined, { signal });
-            emit("cursor", {
-              screen_x: loc.screen_x,
-              screen_y: loc.screen_y,
-              kind: "click",
-              label: "Typing…",
-            });
-            emittedTypeCursor = true;
-          }
         } catch {}
+        if (
+          useNativePointer &&
+          loc?.found !== false &&
+          loc?.in_viewport !== false &&
+          isOnScreenPoint(loc?.screen_x, loc?.screen_y)
+        ) {
+          await host("pointer", {
+            action: "click",
+            screen_x: loc.screen_x,
+            screen_y: loc.screen_y,
+            label: loc.label || "Focus input",
+            app: loc.browser || preferredBrowser || "Google Chrome",
+            fast: true,
+          });
+          emittedTypeCursor = true;
+        } else if (loc?.screen_x != null && loc?.screen_y != null) {
+          emit("cursor", {
+            screen_x: loc.screen_x,
+            screen_y: loc.screen_y,
+            kind: "move",
+            label: loc.label || "Focus input",
+          });
+          await pause(135, undefined, { signal });
+          emit("cursor", {
+            screen_x: loc.screen_x,
+            screen_y: loc.screen_y,
+            kind: "click",
+            label: "Typing…",
+          });
+          emittedTypeCursor = true;
+        }
       }
       const res = await chrome.typeEl(a);
       if (
@@ -5319,6 +5435,13 @@ async function runAutonomous(
           if (res?.timedOut) {
             out +=
               "\n[Timeout guard] This command timed out and its process group was terminated. Optimize/vectorize, reduce iterations, or switch to an analytic approach instead of re-running the same slow script.";
+          } else if (
+            job.nativePointer === true &&
+            /osascript|System Events|cliclick/i.test(cmd) &&
+            /not allowed assistive|error|syntax|can't get|unable/i.test(out)
+          ) {
+            out +=
+              "\n[Cursor guidance] Do not use osascript/System Events/cliclick to click, drag, or reorder UI. Use vision(capture) + desktop(click/drag/move/scroll) or browser(click/type) to drive the real OS cursor directly.";
           }
         } else if (name === "reason") {
           const q = String(args.question || "").trim();
@@ -5788,4 +5911,5 @@ module.exports = {
   runWebSearch,
   parseDdgLiteHtml,
   readLocalPdf,
+  buildSystemPrompt,
 };

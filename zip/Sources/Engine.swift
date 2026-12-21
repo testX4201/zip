@@ -170,21 +170,24 @@ struct Approval: Identifiable {
   func run(
     _ text: String, model: Model?, shot: Snapshot?, point: LabelBox?, trust: String = "strict",
     thinking: String = "auto", memory: [String: String] = [:], history: [[String: String]] = [],
+    fallbackTarget: CaptureTarget? = nil,
     onEvent: Event? = nil, handler: @escaping Handler
   ) async throws -> Packet {
     var packet: Packet = [
       "op": "start", "text": text, "trust": trust, "thinking": thinking,
       "hostPid": Int(ProcessInfo.processInfo.processIdentifier),
+      "nativePointer": true,
     ]
     if !memory.isEmpty { packet["memory"] = memory }
     if !history.isEmpty { packet["history"] = history }
     if let model { packet["model"] = model.rawValue }
     if let p = point { packet["point"] = ["x": 1000 * p.rect.midX, "y": 1000 * p.rect.midY] }
-    if let target = shot?.source {
+    if let target = shot?.source ?? fallbackTarget {
       let f = target.bounds
-      let app = NSRunningApplication(processIdentifier: target.pid)
+      let app = target.pid > 0 ? NSRunningApplication(processIdentifier: target.pid) : nil
       var destination: Packet = [
-        "pid": Int(target.pid), "bundle": app?.bundleIdentifier ?? "", "name": shot?.name ?? "",
+        "pid": Int(target.pid), "bundle": app?.bundleIdentifier ?? "",
+        "name": shot?.name ?? (target.isDisplay ? "Main Display" : ""),
         "bounds": ["x": f.minX, "y": f.minY, "width": f.width, "height": f.height],
       ]
       if target.isDisplay { destination["display"] = true }
@@ -202,23 +205,68 @@ struct Approval: Identifiable {
 }
 
 extension CaptureTarget {
+  @MainActor static func clickThroughWindowIDs(from windows: [NSWindow]) -> Set<CGWindowID> {
+    Set(
+      windows
+        .filter { ($0.ignoresMouseEvents || !$0.isVisible || $0.alphaValue <= 0.01) && $0.windowNumber > 0 }
+        .map { CGWindowID($0.windowNumber) })
+  }
+
+  static func isObstructed(
+    point pt: CGPoint?, ownPID own: pid_t, windowList windows: [Packet],
+    clickThroughIDs: Set<CGWindowID>
+  ) -> Bool {
+    guard let pt else { return false }
+    for w in windows {
+      if let wid = w[kCGWindowNumber as String] as? CGWindowID, clickThroughIDs.contains(wid) {
+        continue
+      }
+      if let widNum = w[kCGWindowNumber as String] as? NSNumber,
+        clickThroughIDs.contains(CGWindowID(widNum.uint32Value))
+      {
+        continue
+      }
+      let owner: pid_t?
+      if let p = w[kCGWindowOwnerPID as String] as? pid_t {
+        owner = p
+      } else if let n = w[kCGWindowOwnerPID as String] as? NSNumber {
+        owner = pid_t(n.int32Value)
+      } else {
+        owner = nil
+      }
+      let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+      guard owner == own, alpha > 0,
+        let b = w[kCGWindowBounds as String] as? NSDictionary,
+        let rect = CGRect(dictionaryRepresentation: b),
+        rect.contains(pt)
+      else { continue }
+      return true
+    }
+    return false
+  }
+
   @MainActor func activateWindow(fast: Bool = false) async throws {
     try check()
     guard AXIsProcessTrusted() else {
-      _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
       throw SightError.denied
     }
     if isDisplay {
       let own = ProcessInfo.processInfo.processIdentifier
       if NSWorkspace.shared.frontmostApplication?.processIdentifier == own {
-        if pid > 0, let app = NSRunningApplication(processIdentifier: pid) {
+        if pid > 0, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
+          NSApp.yieldActivation(to: app)
           _ = app.activate(options: [])
         } else {
           NSApp.deactivate()
         }
         let stepMs = fast ? 15 : 45
-        for _ in 0..<(fast ? 16 : 10) {
+        for _ in 0..<(fast ? 18 : 10) {
           try await Task.sleep(for: .milliseconds(stepMs))
+          if NSWorkspace.shared.frontmostApplication?.processIdentifier != own { return }
+        }
+        NSApp.deactivate()
+        for _ in 0..<8 {
+          try await Task.sleep(for: .milliseconds(20))
           if NSWorkspace.shared.frontmostApplication?.processIdentifier != own { return }
         }
         throw SightError.moved
@@ -229,6 +277,7 @@ extension CaptureTarget {
       pid != ProcessInfo.processInfo.processIdentifier
     else { throw SightError.moved }
     if fast && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return }
+    NSApp.yieldActivation(to: app)
     _ = app.activate(options: [])
     for _ in 0..<18 {
       try await Task.sleep(for: .milliseconds(fast ? 20 : 45))
@@ -254,8 +303,15 @@ extension CaptureTarget {
       let windows = CGWindowListCopyWindowInfo(
         [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [Packet]
     else { throw SightError.moved }
+    let clickThroughIDs = Self.clickThroughWindowIDs(from: NSApp.windows)
     let pt: CGPoint?
-    if let x = step["x"] as? Double, let y = step["y"] as? Double {
+    if let sx = (step["screen_x"] as? NSNumber)?.doubleValue,
+      let sy = (step["screen_y"] as? NSNumber)?.doubleValue
+    {
+      pt = CGPoint(x: sx, y: sy)
+    } else if let x = (step["x"] as? NSNumber)?.doubleValue,
+      let y = (step["y"] as? NSNumber)?.doubleValue
+    {
       pt = CGPoint(
         x: bounds.minX + min(bounds.width - 1, (bounds.width * x / 1000).rounded()),
         y: bounds.minY + min(bounds.height - 1, (bounds.height * y / 1000).rounded()))
@@ -263,18 +319,19 @@ extension CaptureTarget {
       pt = nil
     }
     if isDisplay {
-      for w in windows {
-        guard w[kCGWindowOwnerPID as String] as? pid_t == own,
-          (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
-          let b = w[kCGWindowBounds as String] as? NSDictionary,
-          let rect = CGRect(dictionaryRepresentation: b),
-          let pt, rect.contains(pt)
-        else { continue }
+      if Self.isObstructed(
+        point: pt, ownPID: own, windowList: windows, clickThroughIDs: clickThroughIDs)
+      {
         throw SightError.moved
       }
       return
     }
     for w in windows {
+      if let widNum = w[kCGWindowNumber as String] as? NSNumber,
+        clickThroughIDs.contains(CGWindowID(widNum.uint32Value))
+      {
+        continue
+      }
       if (w[kCGWindowNumber as String] as? CGWindowID) == id { return }
       guard (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
         let b = w[kCGWindowBounds as String] as? NSDictionary,
