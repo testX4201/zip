@@ -173,6 +173,7 @@ enum Compose {
   @Published var current = ""
   @Published var failure = ""
   @Published var info = ""
+  @Published var permissionIssue: PermissionIssue? = nil
   @Published var working = false
   @Published var listening = false
   @Published var choosing = false
@@ -377,6 +378,7 @@ enum Compose {
     point = nil
     failure = ""
     info = ""
+    permissionIssue = nil
     if !input.isEmpty { liveEdit() }
   }
   func connect(_ secret: String, _ selected: Model, _ test: String) {
@@ -449,6 +451,58 @@ enum Compose {
     point = nil
     info = ""
     failure = ""
+    permissionIssue = nil
+  }
+  func dismissNotices() {
+    failure = ""
+    info = ""
+    live.message = ""
+    permissionIssue = nil
+  }
+  func applyFailure(_ error: Error) {
+    if let e = error as? JobError {
+      failure = e.detail
+    } else if let e = error as? SightError {
+      failure = e.localizedDescription
+    } else {
+      failure = messageFor(error)
+    }
+    if failure == "Cancelled" {
+      failure = ""
+      permissionIssue = nil
+      info = "Cancelled."
+      return
+    }
+    permissionIssue = Self.detectPermissionIssue(error: error, message: failure)
+  }
+  static func detectPermissionIssue(error: Error? = nil, message: String) -> PermissionIssue? {
+    if let se = error as? SightError {
+      if se == .screenRecording { return .screenRecording }
+      if se == .denied { return .accessibility }
+    }
+    let lower = message.lowercased()
+    if lower.contains("screen recording") || lower.contains("screen & system audio") {
+      return .screenRecording
+    }
+    if lower.contains("accessibility access") || lower.contains("accessibility") {
+      return .accessibility
+    }
+    return nil
+  }
+  func fixPermission(_ issue: PermissionIssue? = nil) {
+    guard let target = issue ?? permissionIssue else { return }
+    Snapshot.resetScreenCaptureBackoff()
+    ZipPreferences.store.removeObject(forKey: "dev.zip.promptedScreenBuild")
+    Permissions.resetAndOpenSettings(for: target)
+    failure = ""
+    permissionIssue = target
+    info =
+      target == .screenRecording
+      ? "Toggle Zip on in Screen & System Audio Recording, then click Reopen Zip."
+      : "Toggle Zip on in Accessibility, then try again."
+  }
+  func reopenApp() {
+    Permissions.relaunchSelf()
   }
   func clear() {
     pendingWindowCommand = nil
@@ -701,7 +755,7 @@ enum Compose {
         if turns.count > 20 { turns.removeFirst() }
       } catch {
         guard token == id else { return }
-        failure = (error as? SightError)?.localizedDescription ?? messageFor(error)
+        applyFailure(error)
         pausedInput = question
         input = question
       }
@@ -774,22 +828,34 @@ enum Compose {
     Snapshot.resetScreenCaptureBackoff()
     stop()
     working = true
+    failure = ""
+    permissionIssue = nil
     info = "Reading screen…"
     task = Task { @MainActor [weak self] in
       guard let self else { return }
       defer { self.working = false }
       do {
-        let fresh = try await Snapshot.captureDisplay()
+        let fresh = try await Snapshot.captureDisplay(interactive: true)
         self.setPhoto(fresh)
         self.contextLocked = true
         self.info = ""
       } catch {
         self.info = ""
-        self.failure = SightError.window.localizedDescription
+        if let se = error as? SightError {
+          self.applyFailure(se)
+        } else {
+          self.applyFailure(SightError.window)
+        }
       }
     }
   }
   func captureActiveWindowNow(pid: pid_t? = nil) {
+    if !Permissions.hasScreenRecording {
+      Snapshot.resetScreenCaptureBackoff()
+      _ = try? Snapshot.ensureScreenRecordingAccess(interactive: true)
+      applyFailure(SightError.screenRecording)
+      return
+    }
     let app =
       pid.flatMap { NSRunningApplication(processIdentifier: $0) }
       ?? preferredCapturePID.flatMap { NSRunningApplication(processIdentifier: $0) }
@@ -801,6 +867,8 @@ enum Compose {
       return
     }
     working = true
+    failure = ""
+    permissionIssue = nil
     info = "Reading active window…"
     task = Task { @MainActor [weak self] in
       guard let self else { return }
@@ -811,7 +879,7 @@ enum Compose {
         self.info = ""
       } else {
         self.info = ""
-        self.failure = SightError.window.localizedDescription
+        self.applyFailure(Permissions.hasScreenRecording ? SightError.window : SightError.screenRecording)
       }
     }
   }

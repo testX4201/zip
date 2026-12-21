@@ -163,6 +163,7 @@ extension Session {
     working = true
     failure = ""
     info = ""
+    permissionIssue = nil
     point = nil
     stream = kind == "agent" ? "Working…" : "Preparing local command…"
     let startedAt = ProcessInfo.processInfo.systemUptime
@@ -187,7 +188,9 @@ extension Session {
       do {
         var effectiveShot = saved
         if autoWholeScreen && (effectiveShot?.source == nil || effectiveShot?.source?.isDisplay != true) {
-          if let whole = try? await Snapshot.captureDisplay(maxDim: 1152, quality: 0.68) {
+          if let whole = try? await Snapshot.captureDisplay(
+            maxDim: 1152, quality: 0.68, interactive: false)
+          {
             effectiveShot = whole
             if !contextLocked { replacePreview(whole) }
           }
@@ -285,17 +288,7 @@ extension Session {
         }
       } catch {
         guard engineTurn == token else { return }
-        if let e = error as? JobError {
-          failure = e.detail
-        } else if let e = error as? SightError {
-          failure = e.localizedDescription
-        } else {
-          failure = messageFor(error)
-        }
-        if failure == "Cancelled" {
-          failure = ""
-          info = "Cancelled."
-        }
+        applyFailure(error)
         pausedInput = q
         input = q
       }

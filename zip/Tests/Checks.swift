@@ -292,31 +292,66 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
     precondition(!s.working && s.turns.isEmpty && s.info == "Cancelled.")
     print("PASS  Native refusal cancels launch before the OpenSky driver")
     s.clear()
+    precondition(!Permissions.buildToken.isEmpty && Permissions.buildToken == Permissions.buildToken)
+    s.applyFailure(SightError.screenRecording)
+    precondition(s.permissionIssue == .screenRecording && !s.failure.isEmpty)
+    s.dismissNotices()
+    precondition(s.permissionIssue == nil && s.failure.isEmpty && s.info.isEmpty)
+    s.applyFailure(SightError.denied)
+    precondition(s.permissionIssue == .accessibility)
+    s.resetThread()
+    precondition(s.permissionIssue == nil && s.failure.isEmpty)
+    precondition(
+      Session.detectPermissionIssue(message: "Accessibility access is required.") == .accessibility)
+    precondition(
+      Session.detectPermissionIssue(message: "Screen Recording isn’t active.") == .screenRecording)
+    precondition(Session.detectPermissionIssue(message: "Network timed out.") == nil)
+    print("PASS  Permission issue detection, build token stability, and notice dismissal")
     try await checkMenu(s)
     if CommandLine.arguments.contains("--render") {
-      try await render(s, "home")
+      try await render(s, "home", dark: false)
+      try await render(s, "home-dark", dark: true)
       s.sample()
       s.liveEdit()
       try await Task.sleep(for: .milliseconds(820))
-      try await render(s, "point")
+      try await render(s, "point", dark: false)
       s.turns = [
         Turn(
-          mode: .ask, question: "Which unpaid invoice is due first?",
-          answer: "Leto & Co. is due first, on 14 January. The outstanding amount is $2,180.")
+          mode: .ask, question: "open discord",
+          answer:
+            "Discord is now the active tab in Chrome, showing the **W² Education** server in `#material-development`.",
+          timing: 3404),
+        Turn(
+          mode: .ask, question: "check pineapple island",
+          answer:
+            "I've opened **Pineapple Island** in Discord (`#chat_room`). There are 2 unread messages since 21:24.",
+          timing: 12763),
       ]
+      s.photo = nil
       s.isConnected = true
       s.input = ""
-      try await render(s, "reply")
+      try await render(s, "reply-light", dark: false)
+      try await render(s, "reply-dark", dark: true)
+      s.applyFailure(SightError.screenRecording)
+      try await render(s, "permission-light", dark: false)
+      s.dismissNotices()
     }
   }
-  @MainActor static func render(_ s: Session, _ file: String) async throws {
+  @MainActor static func render(_ s: Session, _ file: String, dark: Bool = true) async throws {
     let size = NSSize(width: 756, height: 536)
-    let v = NSHostingView(rootView: WorkspaceView(s).frame(width: size.width, height: size.height))
+    let bg = dark ? Color(red: 0.11, green: 0.12, blue: 0.15) : Color(red: 0.93, green: 0.95, blue: 0.98)
+    let root = WorkspaceView(s)
+      .frame(width: size.width, height: size.height)
+      .background(bg, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+      .environment(\.colorScheme, dark ? .dark : .light)
+    let v = NSHostingView(rootView: root)
     let w = NSWindow(
       contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered,
       defer: false)
+    w.isOpaque = false
+    w.backgroundColor = .clear
     w.contentView = v
-    w.appearance = NSAppearance(named: .darkAqua)
+    w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     w.setFrameOrigin(NSPoint(x: -5000, y: -5000))
     w.orderBack(nil)
     try await Task.sleep(for: .milliseconds(480))

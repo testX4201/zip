@@ -226,6 +226,15 @@ struct QuickPrompt: View {
       Toggle("Speak replies", isOn: $s.speakReplies)
       Toggle("Keep open", isOn: $s.pinned)
       Divider()
+      Menu("Permissions") {
+        Text(
+          "Screen Recording: " + (Permissions.hasScreenRecording ? "Granted" : "Needs setup"))
+        Text("Accessibility: " + (Permissions.hasAccessibility ? "Granted" : "Needs setup"))
+        Divider()
+        Button("Reset & Open Screen Recording…") { s.fixPermission(.screenRecording) }
+        Button("Reset & Open Accessibility…") { s.fixPermission(.accessibility) }
+        Button("Reopen Zip") { s.reopenApp() }
+      }
       Button("Open workspace", systemImage: "arrow.up.left.and.arrow.down.right") {
         s.expanded = true
       }
@@ -354,7 +363,20 @@ struct QuickPrompt: View {
     }
   }
   @ViewBuilder private var details: some View {
-    if !status.isEmpty {
+    if let issue = s.permissionIssue {
+      PermissionBanner(
+        issue: issue,
+        message: status.isEmpty
+          ? (issue == .screenRecording
+            ? SightError.screenRecording.localizedDescription
+            : SightError.denied.localizedDescription)
+          : status,
+        compact: true,
+        onResetAndOpen: { s.fixPermission(issue) },
+        onReopen: { s.reopenApp() },
+        onDismiss: { s.dismissNotices() }
+      )
+    } else if !status.isEmpty {
       HStack(spacing: 6) {
         Text(status).font(.callout).foregroundStyle(
           s.failure.isEmpty && live.message.isEmpty ? Color.secondary : .orange
@@ -362,9 +384,7 @@ struct QuickPrompt: View {
         .fixedSize(horizontal: false, vertical: true).frame(
           maxWidth: .infinity, alignment: .leading)
         MiniIcon("xmark.circle", "Dismiss message") {
-          s.failure = ""
-          live.message = ""
-          s.info = ""
+          s.dismissNotices()
         }
       }.padding(.leading, 4)
     }

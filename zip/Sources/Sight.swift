@@ -21,6 +21,75 @@ struct LabelBox: Identifiable, Equatable, Sendable {
     return boxes.first { $0.id == n }
   }
 }
+enum PermissionIssue: Equatable {
+  case screenRecording
+  case accessibility
+  var title: String {
+    switch self {
+    case .screenRecording: return "Screen Recording needed"
+    case .accessibility: return "Accessibility needed"
+    }
+  }
+  var tccService: String {
+    switch self {
+    case .screenRecording: return "ScreenCapture"
+    case .accessibility: return "Accessibility"
+    }
+  }
+  var settingsURL: URL? {
+    switch self {
+    case .screenRecording:
+      return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+    case .accessibility:
+      return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+    }
+  }
+}
+
+enum Permissions {
+  static var isTestBundle: Bool { Bundle.main.bundleIdentifier == "dev.zip.test" }
+  static var hasScreenRecording: Bool { isTestBundle || CGPreflightScreenCaptureAccess() }
+  static var hasAccessibility: Bool { isTestBundle || AXIsProcessTrusted() }
+  static var buildToken: String {
+    guard let url = Bundle.main.executableURL,
+      let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+    else { return Bundle.main.bundleIdentifier ?? "dev.zip.mac" }
+    let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+    let mtime = Int64(((attrs[.modificationDate] as? Date) ?? .distantPast).timeIntervalSince1970)
+    return "\(mtime):\(size)"
+  }
+  static func openSettings(for issue: PermissionIssue) {
+    guard !isTestBundle, let url = issue.settingsURL else { return }
+    NSWorkspace.shared.open(url)
+  }
+  static func resetAndOpenSettings(for issue: PermissionIssue) {
+    guard !isTestBundle else { return }
+    let bundleID = Bundle.main.bundleIdentifier ?? "dev.zip.mac"
+    let service = issue.tccService
+    DispatchQueue.global(qos: .userInitiated).async {
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+      proc.arguments = ["reset", service, bundleID]
+      proc.standardOutput = Pipe()
+      proc.standardError = Pipe()
+      try? proc.run()
+      proc.waitUntilExit()
+      DispatchQueue.main.async {
+        openSettings(for: issue)
+      }
+    }
+  }
+  @MainActor static func relaunchSelf() {
+    guard !isTestBundle else { return }
+    let appPath = Bundle.main.bundleURL.path
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+    proc.arguments = ["-c", "sleep 0.35 && /usr/bin/open -n \"$1\"", "_", appPath]
+    try? proc.run()
+    NSApp.terminate(nil)
+  }
+}
+
 enum SightError: Error, LocalizedError {
   case window, file, noText, noTarget, moved, denied, unsafe, unavailable, activation, screenRecording
   var errorDescription: String? {
@@ -32,7 +101,7 @@ enum SightError: Error, LocalizedError {
     case .moved: return "This window moved or changed. Refresh it and point again."
     case .denied:
       return
-        "Desktop control needs Accessibility access. Enable Zip in System Settings → Privacy & Security → Accessibility, then try again."
+        "Desktop clicks and typing need Accessibility access for this build of Zip. Click Reset & Open Settings, toggle Zip on, then try again."
     case .unsafe:
       return
         "Zip couldn’t verify a matching accessible button. Use the highlight to click it yourself."
@@ -43,7 +112,7 @@ enum SightError: Error, LocalizedError {
       return "Enable microphone and Speech Recognition access for Zip in System Settings."
     case .screenRecording:
       return
-        "Screen Recording permission needs refreshing for this build of Zip. Open System Settings → Privacy & Security → Screen & System Audio Recording, remove Zip (−), re-add Zip.app (+), and reopen Zip."
+        "Screen Recording isn’t active for this build of Zip. Click Reset & Open Settings to clear the stale entry, toggle Zip on, then click Reopen Zip."
     }
   }
 }
@@ -162,28 +231,36 @@ struct Snapshot: Identifiable {
   }
   @MainActor private static var cachedDisplay:
     (id: CGDirectDisplayID, filter: SCContentFilter, at: Double)?
-  @MainActor private static var promptedScreenPermission = false
   @MainActor private static var screenCaptureDeniedAt: Double?
   @MainActor static func resetScreenCaptureBackoff() {
     screenCaptureDeniedAt = nil
   }
-  @MainActor static func ensureScreenRecordingAccess() throws {
-    if Bundle.main.bundleIdentifier == "dev.zip.test" { return }
+  @MainActor static func ensureScreenRecordingAccess(interactive: Bool = true) throws {
+    if Permissions.isTestBundle { return }
+    if CGPreflightScreenCaptureAccess() {
+      screenCaptureDeniedAt = nil
+      return
+    }
+    if !interactive {
+      throw SightError.screenRecording
+    }
     if let deniedAt = screenCaptureDeniedAt, ProcessInfo.processInfo.systemUptime - deniedAt < 60 {
       throw SightError.screenRecording
     }
-    if CGPreflightScreenCaptureAccess() { return }
-    if !promptedScreenPermission {
-      promptedScreenPermission = true
+    let build = Permissions.buildToken
+    if ZipPreferences.store.string(forKey: "dev.zip.promptedScreenBuild") != build {
+      ZipPreferences.store.set(build, forKey: "dev.zip.promptedScreenBuild")
       _ = CGRequestScreenCaptureAccess()
     }
     screenCaptureDeniedAt = ProcessInfo.processInfo.systemUptime
     throw SightError.screenRecording
   }
-  @MainActor static func displayFilter(for wanted: CGDirectDisplayID?) async throws -> (
+  @MainActor static func displayFilter(
+    for wanted: CGDirectDisplayID?, interactive: Bool = true
+  ) async throws -> (
     CGDirectDisplayID, SCContentFilter
   ) {
-    try ensureScreenRecordingAccess()
+    try ensureScreenRecordingAccess(interactive: interactive)
     let now = ProcessInfo.processInfo.systemUptime
     if let cached = cachedDisplay, now - cached.at < 15, wanted == nil || cached.id == wanted {
       return (cached.id, cached.filter)
@@ -210,7 +287,7 @@ struct Snapshot: Identifiable {
     return (display.displayID, filter)
   }
   @MainActor static func captureDisplay(
-    maxDim: CGFloat = 1152, quality: CGFloat = 0.68, roi: CGRect? = nil
+    maxDim: CGFloat = 1152, quality: CGFloat = 0.68, roi: CGRect? = nil, interactive: Bool = true
   ) async throws -> Snapshot {
     let mouse = NSEvent.mouseLocation
     let mainID =
@@ -220,7 +297,7 @@ struct Snapshot: Identifiable {
       NSScreen.screens.first(where: { $0.frame.contains(mouse) })?.deviceDescription[
         NSDeviceDescriptionKey("NSScreenNumber")
       ] as? CGDirectDisplayID ?? mainID
-    let (displayID, filter) = try await displayFilter(for: wanted)
+    let (displayID, filter) = try await displayFilter(for: wanted, interactive: interactive)
     var frontPID: pid_t = 0
     if let rows = CGWindowListCopyWindowInfo(
       [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
