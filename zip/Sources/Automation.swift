@@ -425,6 +425,33 @@ extension Session {
       let hash = try fresh.fingerprint(roi)
       if let previous = photo, try previous.fingerprint(roi) != hash { throw SightError.moved }
       return hash
+    case "watch":
+      let dur = (m["duration_s"] as? NSNumber)?.doubleValue ?? 5.0
+      let frames = (m["frames"] as? NSNumber)?.intValue ?? 6
+      let listen = m["listen"] as? Bool ?? true
+      let maxDim = CGFloat((m["max_dim"] as? NSNumber)?.doubleValue ?? 1440)
+      let quality = CGFloat((m["quality"] as? NSNumber)?.doubleValue ?? 0.72)
+      var roiRect: CGRect?
+      if let roi = m["roi"] as? Packet,
+        let rw = (roi["w"] as? NSNumber)?.doubleValue,
+        let rh = (roi["h"] as? NSNumber)?.doubleValue,
+        rw > 1, rh > 1
+      {
+        roiRect = CGRect(
+          x: (roi["x"] as? NSNumber)?.doubleValue ?? 0,
+          y: (roi["y"] as? NSNumber)?.doubleValue ?? 0,
+          width: rw, height: rh)
+      }
+      let out = try await MediaWatcher.watch(
+        duration: dur, frames: frames, listen: listen, roi: roiRect, maxDim: maxDim,
+        quality: quality, target: source
+      ) { [weak self] msg in
+        self?.cursor.setStatus(msg)
+        self?.hudText = msg
+      }
+      try Task.checkCancellation()
+      guard engineTurn == token else { throw SightError.moved }
+      return out
     default: throw Problem.malformed
     }
   }

@@ -3089,3 +3089,306 @@ test("browser locateEl & pre-action cursor glide emit move before click with exa
     "dom_click",
   ]);
 });
+
+test("parseCaptionPayload & formatTranscriptCues handle JSON3, WebVTT/SRT, and TimedText XML", () => {
+  const {
+    parseCaptionPayload,
+    formatTranscriptCues,
+    formatTimecode,
+  } = require("../agent.cjs");
+
+  assert.equal(formatTimecode(0), "00:00");
+  assert.equal(formatTimecode(84), "01:24");
+  assert.equal(formatTimecode(3665), "1:01:05");
+
+  const json3 = JSON.stringify({
+    events: [
+      { tStartMs: 1200, segs: [{ utf8: "Euler&#39;s " }, { utf8: "formula" }] },
+      { tStartMs: 1200, segs: [{ utf8: "Euler's formula" }] },
+      { tStartMs: 65400, segs: [{ utf8: "relates e, i, and pi." }] },
+    ],
+  });
+  const jCues = parseCaptionPayload(json3);
+  assert.equal(jCues.length, 2);
+  assert.deepEqual(jCues[0], { start_s: 1.2, text: "Euler's formula" });
+  assert.deepEqual(jCues[1], { start_s: 65.4, text: "relates e, i, and pi." });
+
+  const vtt = `WEBVTT
+
+00:00:02.500 --> 00:00:05.000 align:start
+<c>First</c> line here
+
+00:01:10.000 --> 00:01:14.000
+Second &amp; final line`;
+  const vCues = parseCaptionPayload(vtt);
+  assert.equal(vCues.length, 2);
+  assert.equal(vCues[0].start_s, 2.5);
+  assert.equal(vCues[0].text, "First line here");
+  assert.equal(vCues[1].start_s, 70);
+  assert.equal(vCues[1].text, "Second & final line");
+
+  const xml = `<?xml version="1.0"?><transcript><text start="4.5" dur="2.0">Hello &quot;world&quot;</text><p t="90000" d="3000">At ninety seconds</p></transcript>`;
+  const xCues = parseCaptionPayload(xml);
+  assert.equal(xCues.length, 2);
+  assert.deepEqual(xCues[0], { start_s: 4.5, text: 'Hello "world"' });
+  assert.deepEqual(xCues[1], { start_s: 90, text: "At ninety seconds" });
+
+  const longCues = Array.from({ length: 120 }, (_, i) => ({
+    start_s: i * 10,
+    text: `Segment number ${i} discussing topic alpha beta gamma delta`,
+  }));
+  const fmt = formatTranscriptCues(longCues, 600, 1200);
+  assert.equal(fmt.total_cues, 120);
+  assert.match(fmt.around_now, /\[10:00\] Segment number 60/);
+  assert.match(fmt.transcript, /around 10:00/);
+});
+
+test("vision(watch) and browser(media:inspect) run in parallel, attach storyboard + live audio transcript, and map video desktop_roi", async () => {
+  const { makeChromeBridge, PREVIEW_JS } = require("../agent.cjs");
+  assert.match(PREVIEW_JS, /querySelectorAll\("video"\)/);
+
+  let evalStep = 0;
+  const bridge = makeChromeBridge(null, "Google Chrome", async (code) => {
+    evalStep++;
+    if (evalStep === 1) {
+      assert.match(code, /video/);
+      return JSON.stringify({
+        found: true,
+        tag: "video",
+        title: "Euler's Formula - YouTube",
+        url: "https://www.youtube.com/watch?v=demo",
+        op: "inspect",
+        playing: true,
+        paused: false,
+        ended: false,
+        time_s: 84.2,
+        duration_s: 612.0,
+        rate: 1,
+        muted: false,
+        volume: 1,
+        resolution: "1920x1080",
+        viewport: { w: 1440, h: 900 },
+        _rect: {
+          l: 72,
+          t: 90,
+          w_px: 864,
+          h_px: 486,
+          vx: 50,
+          vy: 100,
+          vw: 600,
+          vh: 540,
+        },
+        _win: { x: 0, y: 0, w: 1440, h: 900, chrome_top: 0, chrome_left: 0 },
+        live_captions: "Notice how e to the i pi rotates by 180 degrees",
+        chapters: [{ start_s: 0, title: "Intro" }],
+        _syncCues: [],
+        _captionFetchStarted: true,
+        caption_lang: "en",
+      });
+    }
+    return JSON.stringify({
+      done: true,
+      status: 200,
+      text: JSON.stringify({
+        events: [
+          { tStartMs: 80000, segs: [{ utf8: "e^(i pi) + 1 = 0" }] },
+          { tStartMs: 85000, segs: [{ utf8: "rotates on the unit circle" }] },
+        ],
+      }),
+    });
+  });
+
+  const mediaInfo = await bridge.mediaControl(
+    { op: "inspect" },
+    { x: 0, y: 0, width: 1440, height: 900 },
+  );
+  assert.equal(mediaInfo.found, true);
+  assert.equal(mediaInfo.playing, true);
+  assert.equal(mediaInfo.time_fmt, "01:24");
+  assert.equal(mediaInfo.duration_fmt, "10:12");
+  assert.deepEqual(mediaInfo.desktop_roi, { x: 50, y: 100, w: 600, h: 540 });
+  assert.equal(mediaInfo.transcript_cues, 2);
+  assert.match(mediaInfo.transcript_around_now, /e\^\(i pi\) \+ 1 = 0/);
+
+  let watchActive = false;
+  let sawConcurrentMedia = false;
+  let turn = 0;
+  let sawStoryboardImg = false;
+  let sawAudioTranscript = false;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42, name: "Google Chrome" }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 500, y: 500 }),
+    open: async () => {},
+    chrome: {
+      listTabs: async () => [
+        {
+          active: true,
+          title: "Euler's Formula - YouTube",
+          url: "https://www.youtube.com/watch?v=demo",
+        },
+      ],
+      mediaControl: async (opts) => {
+        if (watchActive) sawConcurrentMedia = true;
+        return {
+          found: true,
+          playing: true,
+          op: opts.op,
+          time_fmt: "01:24",
+          desktop_roi: { x: 50, y: 100, w: 600, h: 540 },
+          transcript_around_now: "[01:24] rotating along the unit circle",
+        };
+      },
+    },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  const res = await runJob(
+    {
+      text: "Watch this YouTube video live and analyze what it's explaining",
+      model: "live-sim",
+      target: displayTarget,
+      trust: "auto",
+      dualBrain: false,
+      hostPid: 999,
+    },
+    native,
+    async (op, payload) => {
+      if (op === "watch") {
+        watchActive = true;
+        await new Promise((r) => setTimeout(r, 30));
+        watchActive = false;
+        assert.equal(payload.listen, true);
+        assert.equal(payload.frames, 6);
+        assert.deepEqual(payload.roi, { x: 50, y: 100, w: 600, h: 540 });
+        return {
+          image: "data:image/jpeg;base64,storyboardJPEG",
+          duration_s: 5.0,
+          frames_captured: 6,
+          grid: "3x2",
+          timestamps: [
+            "#1 +0.0s",
+            "#2 +1.0s",
+            "#3 +2.0s",
+            "#4 +3.0s",
+            "#5 +4.0s",
+            "#6 +5.0s",
+          ],
+          motion: 0.142,
+          video_moving: true,
+          audio_captured: true,
+          audio_active: true,
+          audio_db: -14.2,
+          audio_status: "ok",
+          audio_transcript:
+            "As theta increases, e to the i theta traces the unit circle.",
+        };
+      }
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: "",
+                    tool_calls: [
+                      {
+                        id: "w1",
+                        type: "function",
+                        function: {
+                          name: "vision",
+                          arguments: JSON.stringify({
+                            action: "watch",
+                            duration_s: 5,
+                            frames: 6,
+                            listen: true,
+                            x: 50,
+                            y: 100,
+                            w: 600,
+                            h: 540,
+                          }),
+                        },
+                      },
+                      {
+                        id: "m1",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "media",
+                            op: "inspect",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        const msgs = payload?.body?.messages || [];
+        for (const m of msgs) {
+          if (
+            m.role === "tool" &&
+            typeof m.content === "string" &&
+            m.content.includes("traces the unit circle")
+          ) {
+            sawAudioTranscript = true;
+          }
+          if (
+            m.role === "user" &&
+            Array.isArray(m.content) &&
+            m.content.some(
+              (p) =>
+                p?.type === "image_url" &&
+                p.image_url?.url === "data:image/jpeg;base64,storyboardJPEG",
+            )
+          ) {
+            sawStoryboardImg = true;
+          }
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content:
+                    "The video animates e^(i*theta) tracing the unit circle.",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(sawConcurrentMedia, true);
+  assert.equal(sawStoryboardImg, true);
+  assert.equal(sawAudioTranscript, true);
+  assert.match(res.text, /unit circle/i);
+});

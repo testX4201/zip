@@ -239,6 +239,25 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
     let b = try original.fingerprint(part)
     let other = try original.fingerprint(["x": 100.0, "y": 500.0, "w": 100.0, "h": 150.0])
     precondition(a == b && other != a)
+    let cgSrc = CGImageSourceCreateWithData(sample as CFData, nil)!
+    let baseImg = CGImageSourceCreateImageAtIndex(cgSrc, 0, nil)!
+    let staticBoard = try MediaWatcher.composeStoryboard([
+      (baseImg, "#1 +0.0s"), (baseImg, "#2 +1.0s"), (baseImg, "#3 +2.0s"), (baseImg, "#4 +3.0s"),
+    ])
+    precondition(staticBoard.grid == "2x2" && staticBoard.motion < 0.005 && !staticBoard.jpeg.isEmpty)
+    let darkRep = NSBitmapImageRep(
+      bitmapDataPlanes: nil, pixelsWide: baseImg.width, pixelsHigh: baseImg.height,
+      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+      colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    let darkImg = darkRep.cgImage!
+    let movingBoard = try MediaWatcher.composeStoryboard([
+      (baseImg, "#1 +0.0s"), (darkImg, "#2 +1.0s"), (baseImg, "#3 +2.0s"),
+      (darkImg, "#4 +3.0s"), (baseImg, "#5 +4.0s"), (baseImg, "#6 +5.0s"),
+    ])
+    precondition(movingBoard.grid == "3x2" && movingBoard.motion > 0.15)
+    let boardLabels = try Snapshot.read(movingBoard.jpeg)
+    precondition(boardLabels.contains(where: { $0.text.contains("+0.0s") || $0.text.contains("#1") }))
+    print("PASS  MediaWatcher storyboard compositing (2x2 & 3x2), motion scoring & Vision OCR badges")
     s.input = "label Zip · Opensky connected"
     s.liveEdit()
     for _ in 0..<80 {

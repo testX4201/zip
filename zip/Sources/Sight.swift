@@ -1,7 +1,11 @@
+import AVFoundation
 import AppKit
 import ApplicationServices
+import CoreMedia
+import CoreText
 import ImageIO
 import ScreenCaptureKit
+import Speech
 import Vision
 
 struct LabelBox: Identifiable, Equatable, Sendable {
@@ -1204,6 +1208,477 @@ enum ReflexEngine {
     }
     guard cnt >= 24 else { return nil }
     return CGPoint(x: (sx / Double(cnt)) / Double(w), y: (sy / Double(cnt)) / Double(h))
+  }
+}
+
+private final class AudioWatchSink: NSObject, SCStreamOutput, @unchecked Sendable {
+  private let lock = NSLock()
+  private var bufferCount = 0
+  private var activeBuffers = 0
+  private var peakRms: Double = 0
+  private var sumRms: Double = 0
+  private var speechRequest: SFSpeechAudioBufferRecognitionRequest?
+
+  init(speechRequest: SFSpeechAudioBufferRecognitionRequest?) {
+    self.speechRequest = speechRequest
+    super.init()
+  }
+
+  func detachSpeech() {
+    lock.lock()
+    speechRequest = nil
+    lock.unlock()
+  }
+
+  func stats() -> (bufferCount: Int, activeBuffers: Int, peakRms: Double, avgRms: Double) {
+    lock.lock()
+    let out = (
+      bufferCount, activeBuffers, peakRms,
+      bufferCount > 0 ? sumRms / Double(bufferCount) : 0.0
+    )
+    lock.unlock()
+    return out
+  }
+
+  func stream(
+    _ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+    of type: SCStreamOutputType
+  ) {
+    guard type == .audio, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+    let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
+    guard numSamples > 0,
+      let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+      let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc)?.pointee
+    else { return }
+
+    var ablSize = 0
+    CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+      sampleBuffer, bufferListSizeNeededOut: &ablSize, bufferListOut: nil, bufferListSize: 0,
+      blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil)
+    guard ablSize >= MemoryLayout<AudioBufferList>.size else { return }
+    let rawPtr = UnsafeMutableRawPointer.allocate(
+      byteCount: ablSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+    defer { rawPtr.deallocate() }
+    let ablPtr = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
+    var blockBuf: CMBlockBuffer?
+    let st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+      sampleBuffer, bufferListSizeNeededOut: nil, bufferListOut: ablPtr, bufferListSize: ablSize,
+      blockBufferAllocator: kCFAllocatorDefault, blockBufferMemoryAllocator: kCFAllocatorDefault,
+      flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, blockBufferOut: &blockBuf)
+    guard st == noErr else { return }
+
+    let sampleRate = asbd.mSampleRate > 0 ? asbd.mSampleRate : 48000.0
+    guard
+      let monoFmt = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
+      let monoBuf = AVAudioPCMBuffer(
+        pcmFormat: monoFmt, frameCapacity: AVAudioFrameCount(numSamples)),
+      let dst = monoBuf.floatChannelData?[0]
+    else { return }
+    monoBuf.frameLength = AVAudioFrameCount(numSamples)
+
+    let bufs = UnsafeMutableAudioBufferListPointer(ablPtr)
+    let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+    let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+    let channels = max(1, Int(asbd.mChannelsPerFrame))
+
+    var sumSq: Double = 0
+    if isFloat && isNonInterleaved && !bufs.isEmpty {
+      let chCount = bufs.count
+      let invCh = Float(1.0 / Double(chCount))
+      for i in 0..<numSamples { dst[i] = 0 }
+      for b in bufs {
+        guard let ptr = b.mData else { continue }
+        let count = min(numSamples, Int(b.mDataByteSize) / MemoryLayout<Float>.size)
+        let src = ptr.assumingMemoryBound(to: Float.self)
+        for i in 0..<count { dst[i] += src[i] * invCh }
+      }
+      for i in 0..<numSamples {
+        let s = Double(dst[i])
+        sumSq += s * s
+      }
+    } else if isFloat, let first = bufs.first, let ptr = first.mData {
+      let totalFloats = Int(first.mDataByteSize) / MemoryLayout<Float>.size
+      let src = ptr.assumingMemoryBound(to: Float.self)
+      let frames = min(numSamples, totalFloats / channels)
+      let invCh = Float(1.0 / Double(channels))
+      for i in 0..<frames {
+        var acc: Float = 0
+        for c in 0..<channels { acc += src[i * channels + c] }
+        let v = acc * invCh
+        dst[i] = v
+        sumSq += Double(v) * Double(v)
+      }
+      monoBuf.frameLength = AVAudioFrameCount(frames)
+    } else if let first = bufs.first, let ptr = first.mData {
+      let totalShorts = Int(first.mDataByteSize) / MemoryLayout<Int16>.size
+      let src = ptr.assumingMemoryBound(to: Int16.self)
+      let frames = min(numSamples, totalShorts / channels)
+      let inv = Float(1.0 / (32768.0 * Double(channels)))
+      for i in 0..<frames {
+        var acc: Float = 0
+        for c in 0..<channels { acc += Float(src[i * channels + c]) }
+        let v = acc * inv
+        dst[i] = v
+        sumSq += Double(v) * Double(v)
+      }
+      monoBuf.frameLength = AVAudioFrameCount(frames)
+    }
+
+    let frameCount = Int(monoBuf.frameLength)
+    guard frameCount > 0 else { return }
+    let rms = sqrt(sumSq / Double(frameCount))
+
+    lock.lock()
+    bufferCount += 1
+    sumRms += rms
+    if rms > peakRms { peakRms = rms }
+    if rms > 0.0025 { activeBuffers += 1 }
+    let req = speechRequest
+    lock.unlock()
+
+    req?.append(monoBuf)
+  }
+}
+
+private final class TranscriptBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var text = ""
+  private var final = false
+  func update(_ value: String, isFinal: Bool) {
+    lock.lock()
+    if !value.isEmpty { text = value }
+    if isFinal { final = true }
+    lock.unlock()
+  }
+  func snapshot() -> (text: String, isFinal: Bool) {
+    lock.lock()
+    let out = (text, final)
+    lock.unlock()
+    return out
+  }
+}
+
+enum MediaWatcher {
+  struct Storyboard {
+    let jpeg: Data
+    let width: Int
+    let height: Int
+    let grid: String
+    let motion: Double
+    let frameDiffs: [Double]
+  }
+
+  private static func luminanceThumb(_ cg: CGImage, w: Int = 48, h: Int = 27) -> [UInt8]? {
+    var buf = [UInt8](repeating: 0, count: w * h * 4)
+    guard
+      let ctx = CGContext(
+        data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return nil }
+    ctx.interpolationQuality = .low
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    var lum = [UInt8](repeating: 0, count: w * h)
+    for i in 0..<(w * h) {
+      let o = i * 4
+      let r = Int(buf[o]) * 77
+      let g = Int(buf[o + 1]) * 150
+      let b = Int(buf[o + 2]) * 29
+      lum[i] = UInt8((r + g + b) >> 8)
+    }
+    return lum
+  }
+
+  static func composeStoryboard(
+    _ items: [(image: CGImage, label: String)], maxDim: CGFloat = 1440, quality: CGFloat = 0.72
+  ) throws -> Storyboard {
+    guard let first = items.first else { throw SightError.file }
+    let n = items.count
+    let thumbs = items.compactMap { luminanceThumb($0.image) }
+    var diffs: [Double] = []
+    if thumbs.count >= 2 {
+      for i in 1..<thumbs.count {
+        let a = thumbs[i - 1]
+        let b = thumbs[i]
+        let cnt = min(a.count, b.count)
+        guard cnt > 0 else { continue }
+        var sum = 0
+        for k in 0..<cnt { sum += abs(Int(a[k]) - Int(b[k])) }
+        let d = Double(sum) / (Double(cnt) * 255.0)
+        diffs.append((d * 1000).rounded() / 1000)
+      }
+    }
+    let avgMotion = diffs.isEmpty ? 0.0 : diffs.reduce(0, +) / Double(diffs.count)
+
+    let cols = n == 1 ? 1 : (n == 2 || n == 4 ? 2 : 3)
+    let rows = (n + cols - 1) / cols
+    let gap = 4
+    let aspect = max(
+      0.45, min(2.8, Double(first.image.width) / Double(max(1, first.image.height))))
+    let cap = Int(max(480, min(1800, maxDim)))
+    let maxTileW = max(160, (cap - (cols + 1) * gap) / cols)
+    let maxTileH = max(90, (cap - (rows + 1) * gap) / rows)
+    let tileW: Int
+    let tileH: Int
+    if Int(Double(maxTileW) / aspect) <= maxTileH {
+      tileW = maxTileW
+      tileH = max(90, Int((Double(maxTileW) / aspect).rounded()))
+    } else {
+      tileH = maxTileH
+      tileW = max(160, Int((Double(maxTileH) * aspect).rounded()))
+    }
+    let totalW = cols * tileW + (cols + 1) * gap
+    let totalH = rows * tileH + (rows + 1) * gap
+
+    guard
+      let cgCtx = CGContext(
+        data: nil, width: totalW, height: totalH, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { throw SightError.file }
+
+    cgCtx.interpolationQuality = .high
+    cgCtx.setFillColor(CGColor(red: 0.07, green: 0.08, blue: 0.10, alpha: 1))
+    cgCtx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+
+    let fontSize: CGFloat = tileW >= 420 ? 15 : 13
+    let ctFont = CTFontCreateUIFontForLanguage(.system, fontSize, nil)
+      ?? CTFontCreateWithName("Helvetica-Bold" as CFString, fontSize, nil)
+    let ctAttrs: [NSAttributedString.Key: Any] = [
+      NSAttributedString.Key(kCTFontAttributeName as String): ctFont,
+      NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(
+        red: 1, green: 1, blue: 1, alpha: 1),
+    ]
+    for (idx, item) in items.enumerated() {
+      let col = idx % cols
+      let row = idx / cols
+      let tx = CGFloat(gap + col * (tileW + gap))
+      let ty = CGFloat(totalH - gap - (row + 1) * tileH - row * gap)
+      let cell = CGRect(x: tx, y: ty, width: CGFloat(tileW), height: CGFloat(tileH))
+      cgCtx.draw(item.image, in: cell)
+
+      let attrStr = NSAttributedString(string: item.label, attributes: ctAttrs)
+      let line = CTLineCreateWithAttributedString(attrStr)
+      var ascent: CGFloat = 0
+      var descent: CGFloat = 0
+      var leading: CGFloat = 0
+      let textW = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+      let padX: CGFloat = 8
+      let padY: CGFloat = 4
+      let bw = min(cell.width - 12, ceil(textW) + padX * 2)
+      let bh = ceil(ascent + descent) + padY * 2
+      let badgeRect = CGRect(x: tx + 6, y: ty + CGFloat(tileH) - bh - 6, width: bw, height: bh)
+      let pillPath = CGPath(
+        roundedRect: badgeRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
+      cgCtx.setFillColor(CGColor(red: 0.04, green: 0.05, blue: 0.07, alpha: 0.84))
+      cgCtx.addPath(pillPath)
+      cgCtx.fillPath()
+      cgCtx.textMatrix = .identity
+      cgCtx.textPosition = CGPoint(x: badgeRect.minX + padX, y: badgeRect.minY + padY + descent)
+      CTLineDraw(line, cgCtx)
+    }
+
+    guard let outCg = cgCtx.makeImage() else { throw SightError.file }
+    let jpeg = try Snapshot.jpegData(outCg, quality: quality)
+    return Storyboard(
+      jpeg: jpeg, width: totalW, height: totalH, grid: "\(cols)x\(rows)",
+      motion: (avgMotion * 1000).rounded() / 1000, frameDiffs: diffs)
+  }
+
+  @MainActor static func watch(
+    duration: Double = 5.0, frames: Int = 6, listen: Bool = true, roi: CGRect? = nil,
+    maxDim: CGFloat = 1440, quality: CGFloat = 0.72, target: CaptureTarget,
+    onStatus: (@MainActor (String) -> Void)? = nil
+  ) async throws -> Packet {
+    let dur = min(18.0, max(1.2, duration))
+    let count = min(9, max(2, frames))
+    let outMaxDim = min(1600, max(768, maxDim))
+
+    let filter: SCContentFilter
+    if target.isDisplay {
+      let (_, dispFilter) = try await Snapshot.displayFilter(for: target.displayID)
+      filter = dispFilter
+    } else {
+      filter = target.filter
+    }
+    let area = filter.contentRect.size
+    guard area.width > 1, area.height > 1 else { throw SightError.window }
+
+    let tileTargetMax: CGFloat = count <= 4 ? 760 : 540
+    let shotConfig = SCStreamConfiguration()
+    if let roi, roi.width > 1, roi.height > 1 {
+      let sx = area.width * max(0, min(1000, roi.minX)) / 1000
+      let sy = area.height * max(0, min(1000, roi.minY)) / 1000
+      let sw = max(16, min(area.width - sx, area.width * roi.width / 1000))
+      let sh = max(16, min(area.height - sy, area.height * roi.height / 1000))
+      shotConfig.sourceRect = CGRect(x: sx, y: sy, width: sw, height: sh)
+      shotConfig.scalesToFit = true
+      let scale = min(tileTargetMax / max(sw, sh), CGFloat(filter.pointPixelScale))
+      shotConfig.width = max(160, Int(sw * scale))
+      shotConfig.height = max(100, Int(sh * scale))
+    } else {
+      let scale = min(tileTargetMax / max(area.width, area.height), CGFloat(filter.pointPixelScale))
+      shotConfig.width = max(160, Int(area.width * scale))
+      shotConfig.height = max(100, Int(area.height * scale))
+    }
+    shotConfig.showsCursor = false
+    shotConfig.capturesAudio = false
+
+    var audioStream: SCStream?
+    var audioSink: AudioWatchSink?
+    var speechReq: SFSpeechAudioBufferRecognitionRequest?
+    var speechTask: SFSpeechRecognitionTask?
+    let transcriptBox = TranscriptBox()
+    var speechState = listen ? "unavailable" : "disabled"
+    var audioStreamFailed = false
+
+    if listen {
+      if let recognizer = SFSpeechRecognizer(locale: .current),
+        recognizer.supportsOnDeviceRecognition
+      {
+        var auth = SFSpeechRecognizer.authorizationStatus()
+        let hasSpeechPlist =
+          Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil
+        // Only trigger the macOS TCC Speech prompt when launched directly as a GUI app (ppid == 1),
+        // because subshell launches inherit the parent terminal's Info.plist and abort under TCC.
+        if auth == .notDetermined && hasSpeechPlist && getppid() == 1 {
+          SFSpeechRecognizer.requestAuthorization { _ in }
+          try? await Task.sleep(for: .milliseconds(180))
+          auth = SFSpeechRecognizer.authorizationStatus()
+        }
+        if auth == .authorized && recognizer.isAvailable {
+          let req = SFSpeechAudioBufferRecognitionRequest()
+          req.requiresOnDeviceRecognition = true
+          req.shouldReportPartialResults = true
+          req.addsPunctuation = true
+          speechReq = req
+          speechTask = recognizer.recognitionTask(with: req) { result, _ in
+            if let result {
+              transcriptBox.update(
+                result.bestTranscription.formattedString, isFinal: result.isFinal)
+            }
+          }
+          speechState = "ready"
+        } else if auth == .notDetermined {
+          speechState = hasSpeechPlist && getppid() == 1 ? "permission_prompted" : "permission_needed"
+        } else {
+          speechState = "permission_denied"
+        }
+      }
+
+      let sink = AudioWatchSink(speechRequest: speechReq)
+      audioSink = sink
+      let audioConfig = SCStreamConfiguration()
+      audioConfig.width = 320
+      audioConfig.height = 180
+      audioConfig.minimumFrameInterval = CMTime(value: 1, timescale: 2)
+      audioConfig.showsCursor = false
+      audioConfig.capturesAudio = true
+      audioConfig.excludesCurrentProcessAudio = true
+      audioConfig.sampleRate = 48000
+      audioConfig.channelCount = 2
+      let audioQueue = DispatchQueue(label: "dev.zip.media.audio", qos: .userInitiated)
+      let stream = SCStream(filter: filter, configuration: audioConfig, delegate: nil)
+      do {
+        try stream.addStreamOutput(sink, type: .screen, sampleHandlerQueue: audioQueue)
+        try stream.addStreamOutput(sink, type: .audio, sampleHandlerQueue: audioQueue)
+        try await stream.startCapture()
+        audioStream = stream
+      } catch {
+        audioStreamFailed = true
+        sink.detachSpeech()
+        speechReq?.endAudio()
+        speechTask?.cancel()
+        speechReq = nil
+        speechTask = nil
+      }
+    }
+
+    var captured: [(image: CGImage, label: String)] = []
+    let t0 = ProcessInfo.processInfo.systemUptime
+    let stepSec = dur / Double(max(1, count - 1))
+
+    do {
+      for i in 0..<count {
+        try Task.checkCancellation()
+        let targetT = t0 + Double(i) * stepSec
+        while true {
+          try Task.checkCancellation()
+          let rem = targetT - ProcessInfo.processInfo.systemUptime
+          if rem <= 0.015 { break }
+          try await Task.sleep(for: .milliseconds(Int(min(0.12, rem) * 1000)))
+        }
+        onStatus?(listen ? "Watching & listening (\(i + 1)/\(count))…" : "Watching live (\(i + 1)/\(count))…")
+        let img = try await SCScreenshotManager.captureImage(
+          contentFilter: filter, configuration: shotConfig)
+        let rel = max(0, ProcessInfo.processInfo.systemUptime - t0)
+        captured.append((image: img, label: String(format: "#%d +%.1fs", i + 1, rel)))
+      }
+    } catch {
+      audioSink?.detachSpeech()
+      if let s = audioStream { try? await s.stopCapture() }
+      speechReq?.endAudio()
+      speechTask?.cancel()
+      throw error
+    }
+
+    let actualDuration = max(0.1, ProcessInfo.processInfo.systemUptime - t0)
+    audioSink?.detachSpeech()
+    if let s = audioStream { try? await s.stopCapture() }
+    speechReq?.endAudio()
+
+    let stats =
+      audioSink?.stats() ?? (bufferCount: 0, activeBuffers: 0, peakRms: 0.0, avgRms: 0.0)
+    if speechTask != nil && stats.activeBuffers > 0 {
+      for _ in 0..<10 {
+        if transcriptBox.snapshot().isFinal { break }
+        try? await Task.sleep(for: .milliseconds(75))
+      }
+    }
+    speechTask?.cancel()
+
+    let transcript = transcriptBox.snapshot().text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let audioActive = stats.activeBuffers > 0
+    let audioDb =
+      stats.peakRms > 1e-6 ? ((20.0 * log10(stats.peakRms)) * 10).rounded() / 10 : -96.0
+    let audioStatus: String
+    if !listen {
+      audioStatus = "disabled"
+    } else if audioStreamFailed {
+      audioStatus = "capture_unavailable"
+    } else if !transcript.isEmpty {
+      audioStatus = "ok"
+    } else if !audioActive {
+      audioStatus = "silent"
+    } else if speechState == "permission_denied" || speechState == "permission_prompted"
+      || speechState == "permission_needed"
+    {
+      audioStatus = "speech_" + speechState
+    } else if speechState == "unavailable" {
+      audioStatus = "speech_unavailable"
+    } else {
+      audioStatus = "music_or_non_speech"
+    }
+
+    let board = try composeStoryboard(captured, maxDim: outMaxDim, quality: quality)
+    return [
+      "image": "data:image/jpeg;base64," + board.jpeg.base64EncodedString(),
+      "duration_s": (actualDuration * 10).rounded() / 10,
+      "frames_captured": captured.count,
+      "grid": board.grid,
+      "width": board.width,
+      "height": board.height,
+      "timestamps": captured.map { $0.label },
+      "motion": board.motion,
+      "frame_diffs": board.frameDiffs,
+      "video_moving": board.motion > 0.012,
+      "audio_captured": stats.bufferCount > 0,
+      "audio_active": audioActive,
+      "audio_db": audioDb,
+      "audio_status": audioStatus,
+      "audio_transcript": String(transcript.prefix(3000)),
+    ]
   }
 }
 
