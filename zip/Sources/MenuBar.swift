@@ -35,6 +35,7 @@ import SwiftUI
   private var lastReturnedApp: (pid: pid_t, at: Double)?
   private var showingFirstTime = true
   private var focusedApp: NSRunningApplication?
+  private var hudOffsetSide: Int = 0
   init(session: Session) {
     self.session = session
     super.init()
@@ -91,19 +92,57 @@ import SwiftUI
     }
     session.enterHUD = { [weak self] target in
       guard let self else { return }
+      let wasHUD = self.session.hudActive
+      self.panel.becomesKeyOnlyIfNeeded = true
       self.session.hudActive = true
+      let oldSide = self.hudOffsetSide
+      var nextSide = 0
+      var shouldFade = false
+      if let target {
+        let screen = self.hudScreen()
+        if let screen {
+          let area = screen.visibleFrame
+          let hudSize = CGSize(width: max(268, self.layoutSize.width), height: max(38, self.layoutSize.height))
+          let candidates: [Int] = [0, 1, -1]
+          var foundSide: Int?
+          for side in candidates {
+            let rect = Self.placement(
+              size: hudSize, below: self.hudAnchor(side: side, in: area, width: hudSize.width),
+              in: area)
+            if !rect.insetBy(dx: -16, dy: -16).intersects(target) {
+              foundSide = side
+              break
+            }
+          }
+          if let foundSide {
+            nextSide = foundSide
+          } else {
+            shouldFade = true
+          }
+        }
+      }
+      self.hudOffsetSide = nextSide
+      if shouldFade {
+        self.panel.ignoresMouseEvents = true
+        self.panel.alphaValue = 0
+        return
+      }
       self.panel.ignoresMouseEvents = false
-      self.layout()
-      if let target, self.panel.frame.insetBy(dx: -16, dy: -16).intersects(target) {
-        self.panel.orderOut(nil)
-      } else {
+      if self.panel.alphaValue < 0.99 { self.panel.alphaValue = 1 }
+      if !wasHUD || nextSide != oldSide || !self.panel.isVisible {
+        self.layout()
         self.panel.orderFrontRegardless()
       }
     }
     session.leaveHUD = { [weak self] in
       guard let self else { return }
+      let wasHUD = self.session.hudActive
+      self.hudOffsetSide = 0
+      self.panel.becomesKeyOnlyIfNeeded = false
+      self.panel.ignoresMouseEvents = false
+      self.panel.alphaValue = 1
       self.session.hudActive = false
-      self.layout()
+      if wasHUD { self.layout() }
     }
     let host = NSHostingView(
       rootView: ZipSurface(session) { [weak self] size in
@@ -185,22 +224,37 @@ import SwiftUI
     else { return nil }
     return rect
   }
+  private func hudScreen() -> NSScreen? {
+    let rect = anchor ?? buttonRect()
+    return rect.flatMap { r in
+      NSScreen.screens.first { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }
+    } ?? NSScreen.main ?? NSScreen.screens.first
+  }
+  private func hudAnchor(side: Int, in area: CGRect, width: CGFloat) -> CGRect {
+    let margin: CGFloat = 12
+    let cx: CGFloat
+    if side < 0 {
+      cx = area.minX + margin + width / 2
+    } else if side > 0 {
+      cx = area.maxX - margin - width / 2
+    } else {
+      cx = area.midX
+    }
+    return CGRect(x: cx - 11, y: area.maxY, width: 22, height: 22)
+  }
   private func layout() {
     let rect = anchor ?? buttonRect()
-    let screen =
-      rect.flatMap { r in
-        NSScreen.screens.first { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }
-      } ?? NSScreen.main
+    let screen = hudScreen()
     guard let screen else { return }
     let area = screen.visibleFrame
     let fallback = CGRect(x: area.midX - 11, y: area.maxY, width: 22, height: 22)
     let anchorRect =
       session.hudActive
-      ? CGRect(x: area.midX - 11, y: area.maxY, width: 22, height: 22)
+      ? hudAnchor(side: hudOffsetSide, in: area, width: layoutSize.width)
       : (rect ?? fallback)
     let target = Self.placement(size: layoutSize, below: anchorRect, in: area)
     if panel.frame != target {
-      let restoreKey = panel.isKeyWindow || NSApp.isActive
+      let restoreKey = !session.hudActive && (panel.isKeyWindow || NSApp.isActive)
       panel.setFrame(target, display: true)
       panel.invalidateShadow()
       if restoreKey && panel.isVisible {

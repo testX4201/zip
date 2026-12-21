@@ -703,11 +703,56 @@ const RICH_TEXT_FN_JS = `function __zipRichText(root,maxLen,skipChrome){if(!root
 
 const PREVIEW_JS = `(function(){try{${RICH_TEXT_FN_JS}var vw=window.innerWidth||1,vh=window.innerHeight||1;var av=function(v){return String(v||"").replace(/["\\\\]/g,"");};var isUnique=function(s){try{return document.querySelectorAll(s).length===1;}catch(e){return false;}};var sel=function(e){var t=e.tagName.toLowerCase();if(e.id&&/^[a-zA-Z_][a-zA-Z0-9_\\-:.]*$/.test(e.id))return "#"+e.id;var clStr=typeof e.className==="string"?e.className:"";if(/(?:^|\\s)mq-editable-field(?:\\s|$)/.test(clStr))return ".mq-editable-field";if(t==="math-field")return "math-field";var clList=clStr?clStr.trim().split(/\\s+/).filter(function(c){return /^[a-zA-Z_][a-zA-Z0-9_\\-]*$/.test(c);}).slice(0,2):[];var clSel=clList.length?t+"."+clList.join("."):"";var nm=e.getAttribute("name");if(nm&&(t==="input"||t==="textarea"||t==="select"||t==="button")){var s0=t+'[name="'+av(nm)+'"]';if(isUnique(s0))return s0;}for(var k of["data-testid","data-test","data-cy","data-aim-target"])if(e.hasAttribute(k)){var v=e.getAttribute(k);var s1=v?'['+k+'="'+av(v)+'"]':'['+k+']';if(isUnique(s1))return s1;}var ar=e.getAttribute("aria-label");if(ar&&ar.length<=36&&ar.indexOf("\\n")<0){var s2=t+'[aria-label="'+av(ar)+'"]';if(isUnique(s2))return s2;}if(clSel&&isUnique(clSel))return clSel;var ph=e.getAttribute("placeholder");if(ph&&ph.length<=36){var s3=t+'[placeholder="'+av(ph)+'"]';if(isUnique(s3))return s3;if(clSel)return clSel;}return clSel||t;};var mainEl=document.querySelector('main,article,[role="main"],#main,#content,#main-content');var mainRaw=mainEl?__zipRichText(mainEl,5200,false):"";var bodyStripped=document.body?__zipRichText(document.body,5200,true):"";var bodyFull=bodyStripped.length>=120?bodyStripped:(document.body?__zipRichText(document.body,5200,false):"");var raw=mainRaw.length>=220?mainRaw:bodyFull;var modals=__zipModals(sel);var modalBanner=modals.length?modals.map(function(m){return "[ACTIVE POPUP ON SCREEN: "+m.text.slice(0,240)+(m.buttons.length?" | Buttons: "+m.buttons.map(function(b){return b.label+" ("+b.sel+")";}).join(", "):"")+"]";}).join("\\n")+"\\n\\n":"";var txt=modalBanner+(raw.length>4200?(raw.slice(0,3600)+"\\n...\\n"+raw.slice(-600)):raw);var inputs=[],buttons=[];var seenB=new Set();for(var m of modals){for(var mb of m.buttons){if(buttons.length<12&&!seenB.has(mb.label)){seenB.add(mb.label);buttons.push(mb);}}}for(var e of document.querySelectorAll('.mq-editable-field,math-field,input,textarea,select,[contenteditable="true"],.cm-content')){if(inputs.length>=8)break;if(e.tagName==="TEXTAREA"&&e.closest(".mq-editable-field,.mq-textarea"))continue;var r=e.getBoundingClientRect();var isMath=e.tagName==="MATH-FIELD"||(typeof e.className==="string"&&e.className.indexOf("mq-editable-field")>=0);if((isMath?(r.width<4||r.height<8):(r.width<10||r.height<10))||r.bottom<0||r.top>vh*1.5)continue;if(e.type==="hidden")continue;try{var ecs=getComputedStyle(e);if(ecs.display==="none"||ecs.visibility==="hidden")continue;}catch(ex){}inputs.push({sel:sel(e),type:isMath?(e.tagName==="MATH-FIELD"?"mathlive":"mathquill"):(e.type||e.tagName.toLowerCase()),label:(e.getAttribute("placeholder")||e.getAttribute("aria-label")||e.getAttribute("name")||(isMath?"Math input":"")).slice(0,40)});}for(var b of document.querySelectorAll('button,[role="button"],input[type="submit"],input[type="button"]')){if(buttons.length>=14)break;var r=b.getBoundingClientRect();if(r.width<8||r.height<8||r.bottom<0||r.top>vh*1.5)continue;var lb=(b.innerText||b.getAttribute("aria-label")||b.value||"").replace(/\\s+/g," ").trim().slice(0,40);if(!lb||seenB.has(lb))continue;seenB.add(lb);buttons.push({sel:sel(b),label:lb});}var byHref=new Map();var primary=[],secondary=[];for(var a of document.querySelectorAll("a[href]")){var r=a.getBoundingClientRect();if(r.width<8||r.height<8||r.bottom<0||r.top>vh*3)continue;var lb=(a.innerText||a.getAttribute("aria-label")||"").replace(/\\s+/g," ").trim().slice(0,65);var hr=a.href||"";if(!lb||!/^https?:/i.test(hr))continue;var inChrome=!!a.closest("header,nav,footer,.pagetop,#header");var prev=byHref.get(hr);if(prev){if(/comment|discuss|release|pdf|abs/i.test(lb)&&!/comment|discuss|release|pdf|abs/i.test(prev.text))prev.text=lb;continue;}var item={text:lb,href:hr.slice(0,150)};byHref.set(hr,item);if(!inChrome&&primary.length<24)primary.push(item);else if(inChrome&&secondary.length<8)secondary.push(item);}var links=primary.concat(secondary).slice(0,26);var canvasList=[...document.querySelectorAll("canvas")].map(function(c){var r=c.getBoundingClientRect();return {c:c,r:r,area:r.width*r.height};}).filter(function(x){return x.r.width>=220&&x.r.height>=140&&x.r.bottom>0&&x.r.top<vh;}).sort(function(a,b){return b.area-a.area;});var canvases=canvasList.length;var canvas_rects=canvasList.slice(0,4).map(function(x){return {sel:sel(x.c),vx:Math.round((x.r.left/vw)*1000),vy:Math.round((x.r.top/vh)*1000),vw:Math.round((x.r.width/vw)*1000),vh:Math.round((x.r.height/vh)*1000)};});var images=[...document.querySelectorAll("img")].filter(function(im){var r=im.getBoundingClientRect();return r.width>=180&&r.height>=80&&r.bottom>0&&r.top<vh;}).length;var diagrams=[...document.querySelectorAll("svg")].filter(function(s){if(s.closest(".katex,mjx-container"))return false;var r=s.getBoundingClientRect();return r.width>=160&&r.height>=120&&r.bottom>0&&r.top<vh;}).length;var videoList=[...document.querySelectorAll("video")].map(function(v){var r=v.getBoundingClientRect();return {v:v,r:r,area:r.width*r.height};}).filter(function(x){return x.r.width>=160&&x.r.height>=90&&x.r.bottom>0&&x.r.top<vh;}).sort(function(a,b){return b.area-a.area;});var capAll=[...document.querySelectorAll('[class*="caption-segment"],[class*="captions-text"],[class*="subtitle-text"],[data-testid*="caption"]')].filter(function(n){var r=n.getBoundingClientRect();return r.width>4&&r.height>4&&r.bottom>0&&r.top<vh;});var capNodes=capAll.filter(function(n){return !capAll.some(function(o){return o!==n&&n.contains(o);});});var liveCap=[...new Set(capNodes.map(function(n){return (n.innerText||"").replace(/\\s+/g," ").trim();}).filter(Boolean))].join(" ").slice(0,220);var videos=videoList.slice(0,2).map(function(x){var v=x.v,r=x.r;var actCue="";try{for(var ti=0;ti<(v.textTracks||[]).length;ti++){var tr=v.textTracks[ti];if(tr.activeCues&&tr.activeCues.length){actCue=[...tr.activeCues].map(function(c){return c.text||"";}).join(" ").replace(/\\s+/g," ").trim().slice(0,220);break;}}}catch(e){}return {playing:!v.paused&&!v.ended&&v.readyState>=2,paused:!!v.paused,time_s:Math.round((v.currentTime||0)*10)/10,duration_s:Number.isFinite(v.duration)?Math.round(v.duration*10)/10:null,rate:v.playbackRate||1,muted:!!v.muted,l:Math.round(r.left),t:Math.round(r.top),w_px:Math.round(r.width),h_px:Math.round(r.height),vx:Math.round((r.left/vw)*1000),vy:Math.round((r.top/vh)*1000),vw:Math.round((r.width/vw)*1000),vh:Math.round((r.height/vh)*1000),live_caption:actCue||liveCap||""};});var bodyLen=document.body?(document.body.innerText||"").length:0;var res={title:document.title,url:location.href,ready:document.readyState,bodyLen:bodyLen,rawLen:raw.length,text:txt,inputs:inputs,buttons:buttons,links:links,canvases:canvases,images:images,diagrams:diagrams};if(modals.length)res.modals=modals;if(canvas_rects.length)res.canvas_rects=canvas_rects;if(videos.length){res.videos=videos;var rt0=Math.round((window.outerHeight||0)-(window.innerHeight||0));var rl0=Math.round(((window.outerWidth||0)-(window.innerWidth||0))/2);if(Number.isFinite(window.screenX)&&Number.isFinite(window.screenY))res._win={x:window.screenX,y:window.screenY,w:window.outerWidth||vw,h:window.outerHeight||vh,chrome_top:rt0>=0&&rt0<=220?rt0:88,chrome_left:rl0>=0&&rl0<=40?rl0:0};}return JSON.stringify(res);}catch(e){return JSON.stringify({error:String(e)});}})()`;
 
+function computeBrowserScreenPoint(parsed, bounds, targetBounds = null) {
+  if (!parsed || parsed.cx == null || parsed.cy == null) return null;
+  const ih = Number(parsed.ih) || 0;
+  const oh = Number(parsed.oh) || 0;
+  const iw = Number(parsed.iw) || 0;
+  const chromeLeft = Number(parsed.chrome_left) || 0;
+  const chromeTop = parsed.chrome_top != null ? Number(parsed.chrome_top) : 88;
+
+  if (bounds && Number.isFinite(bounds.x) && Number.isFinite(bounds.y)) {
+    const bh = Number(bounds.h) || 0;
+    const bw = Number(bounds.w) || 0;
+    const viewportTop =
+      ih > 0 && bh >= ih && bh - ih <= 220
+        ? bounds.y + (bh - ih)
+        : bounds.y + chromeTop;
+    const viewportLeft =
+      iw > 0 && bw >= iw && bw - iw <= 40
+        ? bounds.x + Math.round((bw - iw) / 2)
+        : bounds.x + chromeLeft;
+    return {
+      screen_x: Math.round(viewportLeft + parsed.cx),
+      screen_y: Math.round(viewportTop + parsed.cy),
+    };
+  }
+
+  const bx = parsed.wx;
+  const by = parsed.wy;
+  if (bx == null || by == null) return null;
+  const displayBottom =
+    targetBounds &&
+    Number.isFinite(targetBounds.y) &&
+    Number.isFinite(targetBounds.height)
+      ? targetBounds.y + targetBounds.height
+      : 0;
+  const viewportTop =
+    displayBottom > 0 && ih > 0 && oh > 0 && by + oh > displayBottom + 2
+      ? displayBottom - ih
+      : by + chromeTop;
+  return {
+    screen_x: Math.round(bx + chromeLeft + parsed.cx),
+    screen_y: Math.round(viewportTop + parsed.cy),
+  };
+}
+
 function makeChromeBridge(
   fastEval = null,
   preferredBrowser = null,
   customExec = null,
   fastSafariEval = null,
+  defaultTargetBounds = null,
 ) {
   let explicitPreferred =
     normalizeBrowserName(preferredBrowser) || preferredBrowser || null;
@@ -1357,28 +1402,40 @@ function makeChromeBridge(
     }
     if (typeof fastEval === "function" && appName === "Google Chrome") {
       try {
-        const fastOut = await fastEval(wrapped);
-        if (typeof fastOut === "string" && fastOut.length > 0) {
+        const fastRes = await fastEval(wrapped, true);
+        const fastRaw =
+          fastRes && typeof fastRes === "object" ? fastRes.raw : fastRes;
+        const fastBounds =
+          fastRes && typeof fastRes === "object"
+            ? fastRes.bounds || null
+            : null;
+        if (typeof fastRaw === "string" && fastRaw.length > 0) {
           return {
-            bounds: null,
+            bounds: fastBounds,
             raw:
-              fastOut.length > maxChars
-                ? fastOut.slice(0, maxChars) + "…[truncated]"
-                : fastOut,
+              fastRaw.length > maxChars
+                ? fastRaw.slice(0, maxChars) + "…[truncated]"
+                : fastRaw,
           };
         }
       } catch {}
     }
     if (typeof fastSafariEval === "function" && appName === "Safari") {
       try {
-        const fastOut = await fastSafariEval(wrapped);
-        if (typeof fastOut === "string" && fastOut.length > 0) {
+        const fastRes = await fastSafariEval(wrapped, true);
+        const fastRaw =
+          fastRes && typeof fastRes === "object" ? fastRes.raw : fastRes;
+        const fastBounds =
+          fastRes && typeof fastRes === "object"
+            ? fastRes.bounds || null
+            : null;
+        if (typeof fastRaw === "string" && fastRaw.length > 0) {
           return {
-            bounds: null,
+            bounds: fastBounds,
             raw:
-              fastOut.length > maxChars
-                ? fastOut.slice(0, maxChars) + "…[truncated]"
-                : fastOut,
+              fastRaw.length > maxChars
+                ? fastRaw.slice(0, maxChars) + "…[truncated]"
+                : fastRaw,
           };
         }
       } catch {}
@@ -1544,17 +1601,35 @@ function makeChromeBridge(
         const overlayPrimary = overlayRoots.flatMap(r => [...r.querySelectorAll(primarySel)]);
         const primary = queryAllDeep(primarySel);
         const secondary = queryAllDeep('[tabindex],li,div,span');
-        const matchExact = (arr) => arr.find(n => {
-          if (!visibleBox(n)) return false;
-          const raw = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
-          if (raw === txt) return true;
-          return raw.split(/\\n+/).map(s => s.trim()).filter(Boolean).includes(txt);
-        });
-        const matchPartial = (arr) => arr.find(n => {
+        const pickSmallest = (list) => {
+          let best = null, bestArea = Infinity;
+          for (const n of list) {
+            const vb = visibleBox(n);
+            if (!vb) continue;
+            const area = vb.r.width * vb.r.height;
+            if (area < bestArea) { best = n; bestArea = area; }
+          }
+          return best;
+        };
+        const matchExact = (arr) => {
+          const strict = arr.filter(n => {
+            if (!visibleBox(n)) return false;
+            const raw = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
+            return raw === txt;
+          });
+          if (strict.length) return pickSmallest(strict);
+          const byLine = arr.filter(n => {
+            if (!visibleBox(n)) return false;
+            const raw = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
+            return raw.split(/\\n+/).map(s => s.trim()).filter(Boolean).includes(txt);
+          });
+          return pickSmallest(byLine);
+        };
+        const matchPartial = (arr) => pickSmallest(arr.filter(n => {
           if (!visibleBox(n)) return false;
           const t = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
           return t.includes(txt) && t.length < 100;
-        });
+        }));
         el = matchExact(overlayPrimary) || matchPartial(overlayPrimary) || matchExact(primary) || matchPartial(primary) || matchExact(secondary) || matchPartial(secondary);
       }
       if (!el) return { found: false };
@@ -1578,7 +1653,7 @@ function makeChromeBridge(
       const wy = Number.isFinite(window.screenY) ? window.screenY : null;
       const in_viewport = r.width >= 2 && r.height >= 2 && cx >= 1 && cy >= 1 && cx <= (window.innerWidth || 0) - 1 && cy <= (window.innerHeight || 0) - 1;
       const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 32);
-      return { found: true, in_viewport, cx, cy, chrome_top, chrome_left, wx, wy, label };
+      return { found: true, in_viewport, cx, cy, chrome_top, chrome_left, wx, wy, iw: window.innerWidth || 0, ih: window.innerHeight || 0, ow: window.outerWidth || 0, oh: window.outerHeight || 0, label };
     `;
     const appName = await resolveBrowser();
     const { bounds, raw } = await evalJsWithBounds(js, 8000, 24000, appName);
@@ -1591,11 +1666,14 @@ function makeChromeBridge(
     if (!parsed?.found || parsed.cx == null || parsed.cy == null) {
       return { found: false };
     }
-    const bx = bounds ? bounds.x : parsed.wx;
-    const by = bounds ? bounds.y : parsed.wy;
-    if (bx != null && by != null) {
-      parsed.screen_x = Math.round(bx + (parsed.chrome_left || 0) + parsed.cx);
-      parsed.screen_y = Math.round(by + (parsed.chrome_top ?? 88) + parsed.cy);
+    const screenPt = computeBrowserScreenPoint(
+      parsed,
+      bounds,
+      defaultTargetBounds,
+    );
+    if (screenPt) {
+      parsed.screen_x = screenPt.screen_x;
+      parsed.screen_y = screenPt.screen_y;
     }
     parsed.browser = appName;
     return parsed;
@@ -1693,18 +1771,36 @@ function makeChromeBridge(
         const overlayPrimary = overlayRoots.flatMap(r => [...r.querySelectorAll(primarySel)]);
         const primary = queryAllDeep(primarySel);
         const secondary = queryAllDeep('[tabindex],li,div,span');
-        const matchExact = (arr) => arr.find(n => {
-          if (!visibleBox(n)) return false;
-          const raw = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
-          if (raw === txt) return true;
-          const lines = raw.split(/\\n+/).map(s => s.trim()).filter(Boolean);
-          return lines.includes(txt);
-        });
-        const matchPartial = (arr) => arr.find(n => {
+        const pickSmallest = (list) => {
+          let best = null, bestArea = Infinity;
+          for (const n of list) {
+            const vb = visibleBox(n);
+            if (!vb) continue;
+            const area = vb.r.width * vb.r.height;
+            if (area < bestArea) { best = n; bestArea = area; }
+          }
+          return best;
+        };
+        const matchExact = (arr) => {
+          const strict = arr.filter(n => {
+            if (!visibleBox(n)) return false;
+            const raw = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
+            return raw === txt;
+          });
+          if (strict.length) return pickSmallest(strict);
+          const byLine = arr.filter(n => {
+            if (!visibleBox(n)) return false;
+            const raw = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
+            const lines = raw.split(/\\n+/).map(s => s.trim()).filter(Boolean);
+            return lines.includes(txt);
+          });
+          return pickSmallest(byLine);
+        };
+        const matchPartial = (arr) => pickSmallest(arr.filter(n => {
           if (!visibleBox(n)) return false;
           const t = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
           return t.includes(txt) && t.length < 100 && !new RegExp('[a-z0-9]_' + txt.replace(/[.*+?^$()|[\\]\\\\]/g, '\\\\$&')).test(t);
-        });
+        }));
         el = matchExact(overlayPrimary) || matchPartial(overlayPrimary) || matchExact(primary) || matchPartial(primary) || matchExact(secondary) || matchPartial(secondary);
       }
       if (!el) return { clicked: false, error: "Element not found" };
@@ -1712,7 +1808,7 @@ function makeChromeBridge(
         .split(/\\n+/).map(s => s.trim()).filter(s => s.length >= 2).slice(0, 260);
       const preUrl = location.href;
       const pt = fireClick(el, nClicks);
-      return { clicked: true, clicks: nClicks, tag: el.tagName.toLowerCase(), text: (el.innerText || "").trim().slice(0, 60), _preLines: preLines, _preUrl: preUrl, ...pt };
+      return { clicked: true, clicks: nClicks, tag: el.tagName.toLowerCase(), text: (el.innerText || "").trim().slice(0, 60), _preLines: preLines, _preUrl: preUrl, iw: window.innerWidth || 0, ih: window.innerHeight || 0, ow: window.outerWidth || 0, oh: window.outerHeight || 0, ...pt };
     `;
     const { bounds, raw } = await evalJsWithBounds(js);
     let parsed;
@@ -1729,11 +1825,14 @@ function makeChromeBridge(
       delete parsed._preLines;
       delete parsed._preUrl;
     }
-    const bx = bounds ? bounds.x : parsed?.wx;
-    const by = bounds ? bounds.y : parsed?.wy;
-    if (bx != null && by != null && parsed?.cx != null && parsed?.cy != null) {
-      parsed.screen_x = Math.round(bx + (parsed.chrome_left || 0) + parsed.cx);
-      parsed.screen_y = Math.round(by + (parsed.chrome_top ?? 88) + parsed.cy);
+    const screenPt = computeBrowserScreenPoint(
+      parsed,
+      bounds,
+      defaultTargetBounds,
+    );
+    if (screenPt) {
+      parsed.screen_x = screenPt.screen_x;
+      parsed.screen_y = screenPt.screen_y;
     }
     const diffAdded = (txt) => {
       if (!txt || !preLineSet.size) return "";
@@ -2000,6 +2099,10 @@ function makeChromeBridge(
         chrome_left,
         wx: Number.isFinite(window.screenX) ? window.screenX : null,
         wy: Number.isFinite(window.screenY) ? window.screenY : null,
+        iw: window.innerWidth || 0,
+        ih: window.innerHeight || 0,
+        ow: window.outerWidth || 0,
+        oh: window.outerHeight || 0,
         preview: ("value" in el && el.tagName !== "DIV" ? String(el.value) : (el.innerText || "")).slice(0, 180)
       };
     `;
@@ -2010,11 +2113,14 @@ function makeChromeBridge(
     } catch {
       return { raw };
     }
-    const bx = bounds ? bounds.x : parsed?.wx;
-    const by = bounds ? bounds.y : parsed?.wy;
-    if (bx != null && by != null && parsed?.cx != null && parsed?.cy != null) {
-      parsed.screen_x = Math.round(bx + (parsed.chrome_left || 0) + parsed.cx);
-      parsed.screen_y = Math.round(by + (parsed.chrome_top ?? 88) + parsed.cy);
+    const screenPt = computeBrowserScreenPoint(
+      parsed,
+      bounds,
+      defaultTargetBounds,
+    );
+    if (screenPt) {
+      parsed.screen_x = screenPt.screen_x;
+      parsed.screen_y = screenPt.screen_y;
     }
     if (parsed?.typed && submit && !skipPreview) {
       await pause(220);
@@ -3812,9 +3918,9 @@ function buildSystemPrompt(wholeScreen) {
       ? "The whole display and all apps are in scope (never click inside Zip's own pill). "
       : "The selected window and desktop tools are in scope. ") +
     "Work independently end-to-end without asking unnecessary permission — proceed directly through multi-step loops until the user's goal is completely finished and verified.\n" +
-    "Hyper-Speed & Intelligence rules (work generally across ANY website or macOS app, using the real OS cursor visibly whenever operating a UI while minimizing round trips):\n" +
-    "1. Real Cursor & Web Tasks: Zip drives the real macOS cursor smoothly (`desktop` actions AND `browser(click/type)` which physically glide and click the real OS cursor on visible page elements). For webpage tasks (Google Chrome, Safari, Arc, Brave, Edge, Vivaldi — pass `browser:'safari'|'chrome'` when targeting a specific browser), use `browser` (`open_url`, `switch_tab`, `read_page`, `click`, `type`, `batch`) when interacting with page content. If Context already includes an `Active tab preview` with the inputs/buttons you need, act directly on Turn 0 (`browser(action:'batch', steps:[type, click])` physically moves the cursor to focus/click each element!). For browser chrome UI that DOM JS cannot touch — dragging/reordering browser tabs, clicking toolbar/extension/bookmark icons, canvas/WebGL/iframes, or when the user asks you to use the cursor/mouse directly — use `vision(capture)` + `desktop(click/double_click/right_click/move/drag/scroll)` with the real OS cursor! Do NOT abuse `browser(eval_js)` to fake clicks or bypass UI interaction.\n" +
-    "2. ANY macOS App, Window, Tab Bar, or Native GUI (Notes, Slack, Discord, Finder, VS Code, Terminal, Safari without Apple Events JS, Firefox, Figma, Preview, Mail, Calendar, System Settings, menu bar, Dock, etc.): ALWAYS operate visibly with the real OS cursor via `vision(capture)` + `desktop(open/read_ui/click/double_click/right_click/move/drag/type/paste/press/smooth_scroll/file_drop)`. NEVER write `osascript` / System Events / AppleScript / `cliclick` / Python Quartz scripts in `shell` to click buttons, drag tabs, move windows, or fake UI interactions — `shell` is strictly for real terminal, coding, file, math, and system-diagnostic work!\n" +
+    "Hyper-Speed & Intelligence rules (work generally across ANY website or macOS app, using Zip's virtual cursor visibly whenever operating a UI while minimizing round trips):\n" +
+    "1. Virtual Cursor & Web Tasks: Zip operates with its own smooth virtual cursor without hijacking the user's physical mouse. For webpage tasks (Google Chrome, Safari, Arc, Brave, Edge, Vivaldi — pass `browser:'safari'|'chrome'` when targeting a specific browser), ALWAYS prefer `browser` (`click`, `type`, `batch`, `open_url`, `switch_tab`, `read_page`) for clicking links/buttons or typing into page inputs — `browser(click/type)` glides Zip's virtual cursor directly onto the target element and clicks/types accurately in ONE step even in fullscreen! If Context already includes an `Active tab preview` with the link/button/input you need, act directly on Turn 0! Only use `vision(capture)` + `desktop(click/double_click/right_click/move/drag/scroll)` on a browser for things DOM cannot touch: dragging/reordering browser tabs, toolbar/extension/bookmark icons, canvas/WebGL/cross-origin iframes, or native desktop scrolling.\n" +
+    "2. ANY macOS App, Window, Tab Bar, or Native GUI (Notes, Slack, Discord, Finder, VS Code, Terminal, Safari without Apple Events JS, Firefox, Figma, Preview, Mail, Calendar, System Settings, menu bar, Dock, etc.): ALWAYS operate visibly with Zip's cursor via `vision(capture)` + `desktop(open/read_ui/click/double_click/right_click/move/drag/type/paste/press/smooth_scroll/file_drop)`. NEVER write `osascript` / System Events / AppleScript / `cliclick` / Python Quartz scripts in `shell` to click buttons, drag tabs, move windows, or fake UI interactions — `shell` is strictly for real terminal, coding, file, math, and system-diagnostic work!\n" +
     "3. Only call `read_page` if `Active tab preview` / `open_url` / `switch_tab` omitted an element or detail you need. When asked to open, show, or switch to an app/site/tab, ensure it is visibly brought to the front.\n" +
     "4. Rich & standard inputs: `browser(type)` natively supports `<input>`, `<textarea>`, `[contenteditable]`, CodeMirror, **MathQuill** (`.mq-editable-field`, accepts LaTeX directly), and **MathLive** (`math-field`). Always target the selector listed in `inputs` (e.g. `.mq-editable-field`, NOT a hidden inner `<textarea>`). For typing-speed tests or live key-listening apps where paste is ignored: read the target text, focus the area, and send real OS keystrokes in ONE shot via `desktop(action:'type', text:...)` (up to 4000 chars) or `browser(keys)`.\n" +
     "5. For drawing, sketching, whiteboards, sliders, drag-and-drop, file uploads, and continuous cursor/key control: if no drawing canvas is currently open when the user asks you to draw/sketch (e.g. 'draw me a cute dog'), proactively open a clean web canvas yourself (`browser(open_url:'https://jspaint.app')` or `'https://excalidraw.com'`, or `desktop(open:'Freeform')`)! Call `browser(read_page)` ONCE first for exact `0..1000` `desktop_roi` / `desktop_x, desktop_y`, then draw with `desktop(action:'draw', canvas_roi:{...}, strokes:[...])`, `desktop(action:'drag', mode:'dnd')`, `desktop(action:'file_drop', file_paths:[...], x, y)`, `desktop(action:'smooth_scroll', dx, dy, modifiers:['cmd'])`, `move_path`, `mouse_hold`, `key_hold`/`key_repeat`.\n" +
@@ -3857,15 +3963,37 @@ async function runAutonomous(
 ) {
   const fastEval =
     typeof call === "function"
-      ? async (code) => {
-          const r = await call("chrome_eval", { code }).catch(() => null);
+      ? async (code, withBounds = false) => {
+          const r = await call(
+            "chrome_eval",
+            withBounds ? { code, withBounds: true } : { code },
+          ).catch(() => null);
+          if (
+            withBounds &&
+            r &&
+            typeof r === "object" &&
+            typeof r.raw === "string"
+          ) {
+            return r;
+          }
           return typeof r === "string" ? r : null;
         }
       : null;
   const fastSafariEval =
     typeof call === "function"
-      ? async (code) => {
-          const r = await call("safari_eval", { code }).catch(() => null);
+      ? async (code, withBounds = false) => {
+          const r = await call(
+            "safari_eval",
+            withBounds ? { code, withBounds: true } : { code },
+          ).catch(() => null);
+          if (
+            withBounds &&
+            r &&
+            typeof r === "object" &&
+            typeof r.raw === "string"
+          ) {
+            return r;
+          }
           return typeof r === "string" ? r : null;
         }
       : null;
@@ -3873,7 +4001,13 @@ async function runAutonomous(
     normalizeBrowserName(job.browser) || inferBrowserFromPrompt(job.text);
   const chrome =
     native.chrome ||
-    makeChromeBridge(fastEval, preferredBrowser, null, fastSafariEval);
+    makeChromeBridge(
+      fastEval,
+      preferredBrowser,
+      null,
+      fastSafariEval,
+      helpers?.target?.bounds || null,
+    );
   const runShell = native.shell || makeShellBridge();
   const {
     runner,
@@ -3912,13 +4046,18 @@ async function runAutonomous(
       initialFront.bundle === "com.apple.loginwindow");
   const initialSystemPopup = !screenLocked && isMacSystemPopup(initialFront);
   let initialFrameError = "";
-  const framePromise =
-    target && (wantsVisual || initialSystemPopup) && !screenLocked
-      ? (emit("progress", { text: "Looking at screen…", step: 0 }),
-        host("frame", { max_dim: 1152 }).catch((err) => {
+  const preCapturedFrame =
+    typeof job.initialFrame === "string" &&
+    job.initialFrame.startsWith("data:image/jpeg;base64,")
+      ? job.initialFrame
+      : null;
+  const framePromise = preCapturedFrame
+    ? Promise.resolve(preCapturedFrame)
+    : target && (wantsVisual || initialSystemPopup) && !screenLocked
+      ? host("frame", { max_dim: 1152 }).catch((err) => {
           initialFrameError = String(err?.message || err || "");
           return null;
-        }))
+        })
       : Promise.resolve(null);
 
   const canPrefetchActive =
@@ -4971,65 +5110,15 @@ async function runAutonomous(
       const nClicks = Math.max(1, Number(a.clicks) || 1);
       const isRapidClick =
         (Array.isArray(a.selectors) && a.selectors.length > 0) || nClicks > 3;
+      let loc = null;
       if (
         job.model !== "fixture" &&
         !isRapidClick &&
         typeof chrome.locateEl === "function"
       ) {
-        let loc = null;
         try {
           loc = await chrome.locateEl(a);
         } catch {}
-        if (
-          useNativePointer &&
-          loc?.found !== false &&
-          loc?.in_viewport !== false &&
-          isOnScreenPoint(loc?.screen_x, loc?.screen_y)
-        ) {
-          const lbl = loc.label || a.text || "Click";
-          await host("pointer", {
-            action: "click",
-            screen_x: loc.screen_x,
-            screen_y: loc.screen_y,
-            clicks: nClicks,
-            label: lbl,
-            app: loc.browser || preferredBrowser || "Google Chrome",
-            fast: true,
-          });
-          const res = {
-            clicked: true,
-            via: "cursor",
-            clicks: nClicks,
-            text: lbl,
-            screen_x: loc.screen_x,
-            screen_y: loc.screen_y,
-          };
-          const waitMs = Math.min(1000, Number(a.wait_ms ?? 180) || 0);
-          if (
-            !a.skipPreview &&
-            waitMs > 0 &&
-            typeof chrome.evalJs === "function"
-          ) {
-            await pause(waitMs, undefined, { signal });
-            try {
-              const rawAfter = await chrome.evalJs(PREVIEW_JS);
-              const after =
-                typeof rawAfter === "string" ? JSON.parse(rawAfter) : rawAfter;
-              if (after?.url) res.url = after.url;
-              if (after?.modals?.length) res.after_modals = after.modals;
-              if (after?.text)
-                res.after_text = String(after.text).slice(0, 1600);
-            } catch {}
-          }
-          if (res.url) lastVisitedUrl = res.url;
-          if (a.selector && lastVisitedUrl) {
-            recordSiteHint(lastVisitedUrl, {
-              keySel: String(a.selector).slice(0, 80),
-            });
-          }
-          applied++;
-          return res;
-        }
         if (loc?.screen_x != null && loc?.screen_y != null) {
           const lbl = loc.label || a.text || "Click";
           emit("cursor", {
@@ -5038,7 +5127,7 @@ async function runAutonomous(
             kind: "move",
             label: lbl,
           });
-          await pause(150, undefined, { signal });
+          await pause(110, undefined, { signal });
           emit("cursor", {
             screen_x: loc.screen_x,
             screen_y: loc.screen_y,
@@ -5049,6 +5138,33 @@ async function runAutonomous(
         }
       }
       const res = await chrome.clickEl(a);
+      if (
+        !res?.clicked &&
+        useNativePointer &&
+        loc?.found &&
+        loc?.in_viewport !== false &&
+        isOnScreenPoint(loc?.screen_x, loc?.screen_y)
+      ) {
+        const lbl = loc.label || a.text || "Click";
+        await host("pointer", {
+          action: "click",
+          screen_x: loc.screen_x,
+          screen_y: loc.screen_y,
+          clicks: nClicks,
+          label: lbl,
+          app: loc.browser || preferredBrowser || "Google Chrome",
+          fast: true,
+        });
+        applied++;
+        return {
+          clicked: true,
+          via: "cursor",
+          clicks: nClicks,
+          text: lbl,
+          screen_x: loc.screen_x,
+          screen_y: loc.screen_y,
+        };
+      }
       if (
         !emittedClickCursor &&
         res?.screen_x != null &&
@@ -5090,29 +5206,14 @@ async function runAutonomous(
             input: true,
           });
         } catch {}
-        if (
-          useNativePointer &&
-          loc?.found !== false &&
-          loc?.in_viewport !== false &&
-          isOnScreenPoint(loc?.screen_x, loc?.screen_y)
-        ) {
-          await host("pointer", {
-            action: "click",
-            screen_x: loc.screen_x,
-            screen_y: loc.screen_y,
-            label: loc.label || "Focus input",
-            app: loc.browser || preferredBrowser || "Google Chrome",
-            fast: true,
-          });
-          emittedTypeCursor = true;
-        } else if (loc?.screen_x != null && loc?.screen_y != null) {
+        if (loc?.screen_x != null && loc?.screen_y != null) {
           emit("cursor", {
             screen_x: loc.screen_x,
             screen_y: loc.screen_y,
             kind: "move",
             label: loc.label || "Focus input",
           });
-          await pause(135, undefined, { signal });
+          await pause(100, undefined, { signal });
           emit("cursor", {
             screen_x: loc.screen_x,
             screen_y: loc.screen_y,
@@ -5183,9 +5284,18 @@ async function runAutonomous(
   const recentToolSigs = [];
   const NON_POLLING_TOOLS = new Set(["web_search", "shell", "reason"]);
 
+  const recentClickPoints = [];
+  let lastProgressText = "";
+  const emitSmoothProgress = (text, step) => {
+    if (text && text !== lastProgressText) {
+      lastProgressText = text;
+      emit("progress", { text, step });
+    }
+  };
+
   for (let turn = 0; turn < maxTurns; turn++) {
     check();
-    pruneOldImages(messages, 16);
+    pruneOldImages(messages, 3);
 
     // Choose thinking effort:
     // - In Dual-Brain auto mode: Micro-Actor stays pinned at reasoning:"none" (92-98% Fireworks KV-cache hit rate, ~650ms/turn!)
@@ -5205,15 +5315,10 @@ async function runAutonomous(
     const prevHadError = hadError;
     hadError = false;
 
-    emit("progress", {
-      text:
-        think.reasoning_effort === "high"
-          ? "Deep thinking…"
-          : turn === 0
-            ? "Planning…"
-            : "Thinking…",
-      step: applied,
-    });
+    emitSmoothProgress(
+      think.reasoning_effort === "high" ? "Deep thinking…" : "Thinking…",
+      applied,
+    );
 
     const body = {
       model: job.model,
@@ -5724,6 +5829,7 @@ async function runAutonomous(
       await flushWave();
     }
 
+    if (toolOutcomes.length) lastProgressText = "";
     for (const r of toolOutcomes) {
       let toolContent = r.out;
       const toolName = r.tc.function?.name;
@@ -5736,6 +5842,47 @@ async function runAutonomous(
         }
         recentToolSigs.push(sig);
         if (recentToolSigs.length > 10) recentToolSigs.shift();
+      } else if (toolName === "desktop" || toolName === "browser") {
+        try {
+          const parsedArgs = JSON.parse(r.tc.function?.arguments || "{}");
+          if (toolName === "desktop") {
+            const stepsList = Array.isArray(parsedArgs.steps)
+              ? parsedArgs.steps
+              : parsedArgs.action
+                ? [parsedArgs]
+                : [];
+            if (stepsList.length === 1) {
+              const st = stepsList[0];
+              if (
+                (st.action === "click" || st.action === "double_click") &&
+                Number.isFinite(Number(st.x)) &&
+                Number.isFinite(Number(st.y))
+              ) {
+                const pt = { x: Number(st.x), y: Number(st.y) };
+                const nearHits = recentClickPoints.filter(
+                  (p) => Math.hypot(p.x - pt.x, p.y - pt.y) <= 26,
+                ).length;
+                if (nearHits >= 2) {
+                  toolContent +=
+                    "\n[Loop guard] You already clicked near this same spot multiple times without finishing. Stop repeating this click — for a webpage element use browser(action:'click', text:...) or browser(action:'read_page') instead, or inspect the screenshot for a different target.";
+                  hadError = true;
+                }
+                recentClickPoints.push(pt);
+                if (recentClickPoints.length > 6) recentClickPoints.shift();
+              }
+            }
+          } else if (toolName === "browser" && parsedArgs.action === "click") {
+            const bSig = `browser_click:${JSON.stringify([parsedArgs.selector || "", parsedArgs.text || ""])}`;
+            const repeatCount = recentToolSigs.filter((s) => s === bSig).length;
+            if (repeatCount >= 2) {
+              toolContent +=
+                "\n[Loop guard] You already ran this exact browser click multiple times. Call browser(action:'read_page') to inspect the exact link/URL or try a different selector/action instead of repeating it.";
+              hadError = true;
+            }
+            recentToolSigs.push(bSig);
+            if (recentToolSigs.length > 10) recentToolSigs.shift();
+          }
+        } catch {}
       }
       if (r.err) hadError = true;
       if (r.captured) capturedInTurn = r.captured;
@@ -5894,6 +6041,7 @@ module.exports = {
   buildSystemPrompt,
   needsInitialScreen,
   makeChromeBridge,
+  computeBrowserScreenPoint,
   makeShellBridge,
   agentTools,
   PREVIEW_JS,

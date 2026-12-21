@@ -170,7 +170,7 @@ struct Approval: Identifiable {
   func run(
     _ text: String, model: Model?, shot: Snapshot?, point: LabelBox?, trust: String = "strict",
     thinking: String = "auto", memory: [String: String] = [:], history: [[String: String]] = [],
-    fallbackTarget: CaptureTarget? = nil,
+    fallbackTarget: CaptureTarget? = nil, initialFrame: String? = nil,
     onEvent: Event? = nil, handler: @escaping Handler
   ) async throws -> Packet {
     var packet: Packet = [
@@ -178,6 +178,7 @@ struct Approval: Identifiable {
       "hostPid": Int(ProcessInfo.processInfo.processIdentifier),
       "nativePointer": true,
     ]
+    if let initialFrame, !initialFrame.isEmpty { packet["initialFrame"] = initialFrame }
     if !memory.isEmpty { packet["memory"] = memory }
     if !history.isEmpty { packet["history"] = history }
     if let model { packet["model"] = model.rawValue }
@@ -212,30 +213,65 @@ extension CaptureTarget {
         .map { CGWindowID($0.windowNumber) })
   }
 
+  private static func windowID(of row: Packet) -> CGWindowID? {
+    if let wid = row[kCGWindowNumber as String] as? CGWindowID { return wid }
+    if let num = row[kCGWindowNumber as String] as? NSNumber { return CGWindowID(num.uint32Value) }
+    return nil
+  }
+
+  private static func ownerPID(of row: Packet) -> pid_t? {
+    if let p = row[kCGWindowOwnerPID as String] as? pid_t { return p }
+    if let n = row[kCGWindowOwnerPID as String] as? NSNumber { return pid_t(n.int32Value) }
+    return nil
+  }
+
+  static func selectBestWindow(forPID pid: pid_t, from windows: [Packet]) -> (
+    id: CGWindowID, bounds: CGRect
+  )? {
+    var best: (id: CGWindowID, bounds: CGRect, area: CGFloat)?
+    for row in windows {
+      guard ownerPID(of: row) == pid,
+        (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+        (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0.01,
+        let box = row[kCGWindowBounds as String] as? NSDictionary,
+        let rect = CGRect(dictionaryRepresentation: box), rect.width >= 120, rect.height >= 80,
+        let wid = windowID(of: row)
+      else { continue }
+      let area = rect.width * rect.height
+      if best == nil || area > best!.area {
+        best = (wid, rect, area)
+      }
+    }
+    return best.map { ($0.id, $0.bounds) }
+  }
+
+  @MainActor static func largestWindowBounds(forBundleID bundleID: String) -> CGRect? {
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+    guard !apps.isEmpty,
+      let rows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [Packet]
+    else { return nil }
+    var best: (bounds: CGRect, area: CGFloat)?
+    for app in apps {
+      if let candidate = selectBestWindow(forPID: app.processIdentifier, from: rows) {
+        let area = candidate.bounds.width * candidate.bounds.height
+        if best == nil || area > best!.area {
+          best = (candidate.bounds, area)
+        }
+      }
+    }
+    return best?.bounds
+  }
+
   static func isObstructed(
     point pt: CGPoint?, ownPID own: pid_t, windowList windows: [Packet],
     clickThroughIDs: Set<CGWindowID>
   ) -> Bool {
     guard let pt else { return false }
     for w in windows {
-      if let wid = w[kCGWindowNumber as String] as? CGWindowID, clickThroughIDs.contains(wid) {
-        continue
-      }
-      if let widNum = w[kCGWindowNumber as String] as? NSNumber,
-        clickThroughIDs.contains(CGWindowID(widNum.uint32Value))
-      {
-        continue
-      }
-      let owner: pid_t?
-      if let p = w[kCGWindowOwnerPID as String] as? pid_t {
-        owner = p
-      } else if let n = w[kCGWindowOwnerPID as String] as? NSNumber {
-        owner = pid_t(n.int32Value)
-      } else {
-        owner = nil
-      }
+      if let wid = windowID(of: w), clickThroughIDs.contains(wid) { continue }
       let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-      guard owner == own, alpha > 0,
+      guard ownerPID(of: w) == own, alpha > 0.01,
         let b = w[kCGWindowBounds as String] as? NSDictionary,
         let rect = CGRect(dictionaryRepresentation: b),
         rect.contains(pt)
@@ -243,6 +279,36 @@ extension CaptureTarget {
       return true
     }
     return false
+  }
+
+  static func isTargetWindowObstructed(
+    targetID: CGWindowID, targetPID: pid_t, point pt: CGPoint?, ownPID own: pid_t,
+    windowList windows: [Packet], clickThroughIDs: Set<CGWindowID>
+  ) -> Bool {
+    for w in windows {
+      if let wid = windowID(of: w) {
+        if clickThroughIDs.contains(wid) { continue }
+        if wid == targetID { return false }
+      }
+      let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+      guard alpha > 0.01,
+        let b = w[kCGWindowBounds as String] as? NSDictionary,
+        let rect = CGRect(dictionaryRepresentation: b)
+      else { continue }
+      let owner = ownerPID(of: w)
+      let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+      if owner == own {
+        if let pt, rect.contains(pt) { return true }
+        continue
+      }
+      if layer != 0 { continue }
+      if owner == targetPID {
+        if let pt, rect.contains(pt) { return true }
+        continue
+      }
+      if let pt, rect.contains(pt) { return true }
+    }
+    return true
   }
 
   @MainActor func activateWindow(fast: Bool = false) async throws {
@@ -326,24 +392,12 @@ extension CaptureTarget {
       }
       return
     }
-    for w in windows {
-      if let widNum = w[kCGWindowNumber as String] as? NSNumber,
-        clickThroughIDs.contains(CGWindowID(widNum.uint32Value))
-      {
-        continue
-      }
-      if (w[kCGWindowNumber as String] as? CGWindowID) == id { return }
-      guard (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
-        let b = w[kCGWindowBounds as String] as? NSDictionary,
-        let rect = CGRect(dictionaryRepresentation: b)
-      else { continue }
-      if let pt, rect.contains(pt) { throw SightError.moved }
-      if w[kCGWindowOwnerPID as String] as? pid_t == pid && w[kCGWindowLayer as String] as? Int == 0
-      {
-        throw SightError.moved
-      }
+    if Self.isTargetWindowObstructed(
+      targetID: id, targetPID: pid, point: pt, ownPID: own, windowList: windows,
+      clickThroughIDs: clickThroughIDs)
+    {
+      throw SightError.moved
     }
-    throw SightError.moved
   }
 }
 extension Snapshot {

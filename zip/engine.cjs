@@ -238,14 +238,22 @@ async function runJob(
     }
     if (app?.pid !== target.pid) throw changed();
     const f = native.focus();
-    if (
-      !f?.window ||
-      !f.frame ||
-      !["x", "y", "width", "height"].every(
+    const exactFrame =
+      f?.window &&
+      f.frame &&
+      ["x", "y", "width", "height"].every(
         (k) => Math.abs(f.frame[k] - bounds[k]) <= 1,
-      )
-    )
-      throw changed();
+      );
+    const fullscreenSplitFrame =
+      !exactFrame &&
+      f?.window &&
+      f.frame &&
+      Math.abs(f.frame.x - bounds.x) <= 1 &&
+      Math.abs(f.frame.width - bounds.width) <= 1 &&
+      Math.abs(f.frame.y + f.frame.height - (bounds.y + bounds.height)) <= 1 &&
+      bounds.y >= f.frame.y &&
+      bounds.y - f.frame.y <= 180;
+    if (!exactFrame && !fullscreenSplitFrame) throw changed();
     return f;
   }
   function confirmTarget() {
@@ -311,8 +319,28 @@ async function runJob(
       const item = s.x != null ? hit(controls, s.x, s.y) : null;
       const app = { id: target?.bundle || "", name: target?.name || "" };
       const kind = cost(s, { item, app, platform: "darwin" });
-      const willReview = !smart || kind !== null;
+      const autoNativeLocal =
+        manual && job.trust === "auto" && job.nativePointer === true;
+      const willReview = autoNativeLocal
+        ? kind !== null
+        : !smart || kind !== null;
       emit("progress", { text: describeStep(s, item), step: applied + 1 });
+      if (autoNativeLocal && !willReview) {
+        if (!native.permitted())
+          throw Error("Accessibility access is required.");
+        await host("activate", { step: s, fast: true });
+        await host("pointer", {
+          ...s,
+          label: item?.name || describeStep(s, item),
+          fast: true,
+        });
+        applied++;
+        done.push(a);
+        previousFrame = frame;
+        lastAction = signature;
+        await pause(batch.length > 1 ? 70 : 100, undefined, { signal });
+        continue;
+      }
       // Snapshot and focus refer to the selected window or, for an explicit
       // whole-display target, to that display. The Swift host checks whether
       // its HUD overlaps this target point before input.

@@ -124,7 +124,19 @@ struct CaptureTarget {
   var isDisplay: Bool = false
   var displayID: CGDirectDisplayID? = nil
   static func mainDisplayFallback(preferredPID: pid_t = 0) -> CaptureTarget {
-    let displayID = CGMainDisplayID()
+    var displayID = CGMainDisplayID()
+    if preferredPID > 0,
+      let rows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [Packet],
+      let best = CaptureTarget.selectBestWindow(forPID: preferredPID, from: rows)
+    {
+      let center = CGPoint(x: best.bounds.midX, y: best.bounds.midY)
+      var count: UInt32 = 0
+      var found: CGDirectDisplayID = 0
+      if CGGetDisplaysWithPoint(center, 1, &found, &count) == .success && count > 0 {
+        displayID = found
+      }
+    }
     let bounds = CGDisplayBounds(displayID)
     return CaptureTarget(
       filter: nil, id: 0, pid: preferredPID, bounds: bounds,
@@ -218,21 +230,26 @@ struct Snapshot: Identifiable {
       let rows = CGWindowListCopyWindowInfo(
         [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
     else { return nil }
+    var candidates: [(win: SCWindow, area: CGFloat)] = []
     for row in rows {
-      guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
-        row[kCGWindowLayer as String] as? Int == 0,
-        row[kCGWindowAlpha as String] as? Double ?? 1 > 0,
+      let owner = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+      guard owner == pid,
+        (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+        (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0.01,
         let box = row[kCGWindowBounds as String] as? NSDictionary,
         let rect = CGRect(dictionaryRepresentation: box), rect.width >= 120, rect.height >= 80,
-        let wid = row[kCGWindowNumber as String] as? CGWindowID,
-        let matched = content.windows.first(where: { $0.windowID == wid })
+        let widNum = row[kCGWindowNumber as String] as? NSNumber,
+        let matched = content.windows.first(where: { $0.windowID == CGWindowID(widNum.uint32Value) })
       else { continue }
-      let filter = SCContentFilter(desktopIndependentWindow: matched)
+      candidates.append((matched, rect.width * rect.height))
+    }
+    candidates.sort { $0.area > $1.area }
+    for candidate in candidates {
+      let filter = SCContentFilter(desktopIndependentWindow: candidate.win)
       if let shot = try? await Snapshot.take(filter) {
         return Snapshot(
           name: shot.name, jpeg: shot.jpeg, source: shot.source, autoCaptured: true)
       }
-      return nil
     }
     return nil
   }
@@ -294,28 +311,43 @@ struct Snapshot: Identifiable {
     return (display.displayID, filter)
   }
   @MainActor static func captureDisplay(
-    maxDim: CGFloat = 1152, quality: CGFloat = 0.68, roi: CGRect? = nil, interactive: Bool = true
+    maxDim: CGFloat = 1152, quality: CGFloat = 0.68, roi: CGRect? = nil, interactive: Bool = true,
+    displayID pinnedDisplayID: CGDirectDisplayID? = nil, preferredPID: pid_t? = nil
   ) async throws -> Snapshot {
-    let mouse = NSEvent.mouseLocation
     let mainID =
       NSScreen.main?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
       as? CGDirectDisplayID
-    let wanted =
-      NSScreen.screens.first(where: { $0.frame.contains(mouse) })?.deviceDescription[
-        NSDeviceDescriptionKey("NSScreenNumber")
-      ] as? CGDirectDisplayID ?? mainID
-    let (displayID, filter) = try await displayFilter(for: wanted, interactive: interactive)
-    var frontPID: pid_t = 0
-    if let rows = CGWindowListCopyWindowInfo(
-      [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    let rows =
+      CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    var wanted: CGDirectDisplayID? = pinnedDisplayID
+    if wanted == nil, let pref = preferredPID, pref > 0, let rows,
+      let best = CaptureTarget.selectBestWindow(forPID: pref, from: rows)
     {
+      let center = CGPoint(x: best.bounds.midX, y: best.bounds.midY)
+      wanted = NSScreen.screens.compactMap {
+        $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+      }.first { CGDisplayBounds($0).contains(center) }
+    }
+    if wanted == nil {
+      let mouse = NSEvent.mouseLocation
+      wanted =
+        NSScreen.screens.first(where: { $0.frame.contains(mouse) })?.deviceDescription[
+          NSDeviceDescriptionKey("NSScreenNumber")
+        ] as? CGDirectDisplayID ?? mainID
+    }
+    let (displayID, filter) = try await displayFilter(for: wanted, interactive: interactive)
+    let displayRect = CGDisplayBounds(displayID)
+    var frontPID: pid_t = preferredPID ?? 0
+    if let rows {
       for row in rows {
-        guard row[kCGWindowLayer as String] as? Int == 0,
-          row[kCGWindowAlpha as String] as? Double ?? 1 > 0,
-          let owner = row[kCGWindowOwnerPID as String] as? pid_t,
+        guard (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+          (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0.01,
+          let owner = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
           owner != ProcessInfo.processInfo.processIdentifier,
           let box = row[kCGWindowBounds as String] as? NSDictionary,
-          let rect = CGRect(dictionaryRepresentation: box), rect.width >= 120, rect.height >= 80
+          let rect = CGRect(dictionaryRepresentation: box), rect.width >= 120, rect.height >= 80,
+          displayRect.intersects(rect)
         else { continue }
         frontPID = owner
         break
@@ -637,6 +669,7 @@ private final class ZipCursorView: NSView {
   private let penHalo = CAShapeLayer()
   private let pillLayer = CALayer()
   private let pillText = NSTextField(labelWithString: "Zip")
+  private var lastDisplayText = ""
 
   @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
   init() {
@@ -705,7 +738,12 @@ private final class ZipCursorView: NSView {
     updateLabel(nil)
   }
 
-  func updateLabel(_ raw: String?) {
+  func updateLabel(_ raw: String?, preserveIfNil: Bool = false) {
+    if preserveIfNil && (raw == nil || raw!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      && !lastDisplayText.isEmpty
+    {
+      return
+    }
     let cleaned = (raw ?? "")
       .components(separatedBy: .whitespacesAndNewlines)
       .filter { !$0.isEmpty }
@@ -716,6 +754,8 @@ private final class ZipCursorView: NSView {
     } else {
       display = "Zip · " + String(cleaned.prefix(26))
     }
+    if display == lastDisplayText { return }
+    lastDisplayText = display
     pillText.stringValue = display
     let measured = (display as NSString).size(withAttributes: [
       .font: NSFont.systemFont(ofSize: 11, weight: .semibold)
@@ -836,15 +876,26 @@ private final class ZipCursorView: NSView {
     scheduleAutoHide(seconds: 0.65)
   }
 
+  private func defaultStartPoint(near target: CGPoint? = nil) -> CGPoint {
+    if let existing = currentGlobal { return existing }
+    let mainBounds = CGDisplayBounds(CGMainDisplayID())
+    if let target {
+      let screenBounds =
+        NSScreen.screens.compactMap {
+          $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+        }.map { CGDisplayBounds($0) }.first { $0.contains(target) } ?? mainBounds
+      return CGPoint(x: screenBounds.midX, y: screenBounds.minY + min(110, screenBounds.height * 0.14))
+    }
+    return CGPoint(x: mainBounds.midX, y: mainBounds.minY + min(110, mainBounds.height * 0.14))
+  }
+
   func wake(label: String? = nil) {
     guard Bundle.main.bundleIdentifier != "dev.zip.test" else { return }
     hideTimer?.cancel()
     hideTimer = nil
-    let mouse = NSEvent.mouseLocation
-    let mainH = NSScreen.screens.first?.frame.height ?? 900
-    let start = currentGlobal ?? CGPoint(x: mouse.x + 18, y: (mainH - mouse.y) + 18)
+    let start = defaultStartPoint()
     let (p, v) = ensurePanel(at: start)
-    v.updateLabel(label)
+    v.updateLabel(label, preserveIfNil: true)
     if !isVisible {
       currentGlobal = start
       p.setFrameOrigin(origin(forGlobal: start))
@@ -861,6 +912,72 @@ private final class ZipCursorView: NSView {
     if !sessionActive { scheduleAutoHide(seconds: 6.0) }
   }
 
+  func glide(
+    toGlobal point: CGPoint, kind: String = "move", label: String? = nil, fast: Bool = false,
+    penDown: Bool = false
+  ) async {
+    guard Bundle.main.bundleIdentifier != "dev.zip.test" else { return }
+    hideTimer?.cancel()
+    hideTimer = nil
+    glideTask?.cancel()
+    glideTask = nil
+
+    let firstShow = !isVisible
+    let startPoint = firstShow ? defaultStartPoint(near: point) : (currentGlobal ?? defaultStartPoint(near: point))
+    let (p, v) = ensurePanel(at: startPoint)
+    v.updateLabel(label, preserveIfNil: true)
+    v.setPenDown(penDown)
+    if firstShow {
+      currentGlobal = startPoint
+      p.setFrameOrigin(origin(forGlobal: startPoint))
+      p.alphaValue = 1
+      p.orderFrontRegardless()
+      isVisible = true
+    } else {
+      p.alphaValue = 1
+      p.orderFrontRegardless()
+    }
+
+    let dx = point.x - startPoint.x
+    let dy = point.y - startPoint.y
+    let dist = hypot(dx, dy)
+
+    if dist >= 3.0 {
+      let dur: Double = fast ? min(0.10, max(0.05, Double(dist) / 5200.0)) : min(0.19, max(0.09, Double(dist) / 3600.0))
+      let steps = max(3, Int((dur * 60.0).rounded()))
+      let stepNs = UInt64((dur / Double(steps)) * 1_000_000_000)
+      let arcMag = fast ? min(10.0, dist * 0.03) : min(24.0, max(6.0, dist * 0.06))
+      let nx = -dy / dist
+      let ny = dx / dist
+      let ctrl = CGPoint(
+        x: (startPoint.x + point.x) * 0.5 + nx * arcMag,
+        y: (startPoint.y + point.y) * 0.5 + ny * arcMag)
+      for i in 1...steps {
+        if Task.isCancelled { return }
+        let rawT = Double(i) / Double(steps)
+        let u = 1.0 - pow(1.0 - rawT, 3.0)
+        let inv = 1.0 - u
+        let pt = CGPoint(
+          x: inv * inv * startPoint.x + 2 * inv * u * ctrl.x + u * u * point.x,
+          y: inv * inv * startPoint.y + 2 * inv * u * ctrl.y + u * u * point.y)
+        currentGlobal = pt
+        p.setFrameOrigin(origin(forGlobal: pt))
+        p.orderFrontRegardless()
+        if i < steps { try? await Task.sleep(nanoseconds: stepNs) }
+      }
+    }
+    guard !Task.isCancelled else { return }
+    currentGlobal = point
+    p.setFrameOrigin(origin(forGlobal: point))
+    let lower = kind.lowercased()
+    if lower.contains("click") || lower == "reflex" {
+      v.ripple(strong: true)
+    } else if lower == "type" || lower == "paste" || lower == "scroll" {
+      v.ripple(strong: false)
+    }
+    if !sessionActive { scheduleAutoHide(seconds: fast ? 2.5 : 4.5) }
+  }
+
   func move(
     toGlobal point: CGPoint, kind: String = "move", label: String? = nil, fast: Bool = false,
     continuous: Bool = false, penDown: Bool = false
@@ -872,17 +989,10 @@ private final class ZipCursorView: NSView {
     glideTask = nil
 
     let firstShow = !isVisible
-    let startPoint: CGPoint
-    if let existing = currentGlobal, !firstShow {
-      startPoint = existing
-    } else {
-      let mouse = NSEvent.mouseLocation
-      let mainH = NSScreen.screens.first?.frame.height ?? 900
-      startPoint = CGPoint(x: mouse.x, y: mainH - mouse.y)
-    }
+    let startPoint = firstShow ? defaultStartPoint(near: point) : (currentGlobal ?? defaultStartPoint(near: point))
 
     let (p, v) = ensurePanel(at: startPoint)
-    v.updateLabel(label)
+    v.updateLabel(label, preserveIfNil: true)
     v.setPenDown(penDown)
     if firstShow {
       currentGlobal = startPoint
@@ -1157,14 +1267,26 @@ enum NativePointer {
   }
 
   @MainActor private static var heldButton: String?
+  @MainActor private static var heldPoint: CGPoint?
+  @MainActor private static var savedBeforeHold: CGPoint?
+
+  private static func restorePhysicalCursor(to saved: CGPoint) {
+    CGWarpMouseCursorPosition(saved)
+    CGAssociateMouseAndMouseCursorPosition(1)
+  }
 
   @MainActor static func releaseHeldButtons(cursor: ZipCursor) {
     guard let btn = heldButton else { return }
     heldButton = nil
     let spec = mouseButtonSpec(btn)
-    let pt = currentCursor()
+    let pt = heldPoint ?? currentCursor()
+    heldPoint = nil
+    let saved = savedBeforeHold
+    savedBeforeHold = nil
     let src = CGEventSource(stateID: .hidSystemState)
+    src?.localEventsSuppressionInterval = 0.0
     postMouse(src: src, type: spec.up, at: pt, button: spec.button, clickState: 1)
+    if let saved { restorePhysicalCursor(to: saved) }
     cursor.move(toGlobal: pt, kind: "move", label: nil, fast: true, continuous: true, penDown: false)
   }
 
@@ -1232,25 +1354,16 @@ enum NativePointer {
     }
   }
 
-  @MainActor private static func glide(
-    src: CGEventSource?, to target: CGPoint, kind: String, label: String?, fast: Bool,
-    curved: Bool, penDown: Bool, dragSpec: (CGMouseButton, CGEventType)?,
+  @MainActor private static func dragGlide(
+    src: CGEventSource?, from start: CGPoint, to target: CGPoint, kind: String, label: String?,
+    fast: Bool, curved: Bool, penDown: Bool, dragSpec: (CGMouseButton, CGEventType),
     flags: CGEventFlags, cursor: ZipCursor, source: CaptureTarget
   ) async throws {
-    let start = currentCursor()
     let dist = hypot(target.x - start.x, target.y - start.y)
-    let dur: Double
-    if dragSpec != nil {
-      dur = min(0.44, max(0.14, dist / 1800.0))
-    } else if fast {
-      dur = min(0.11, max(0.045, dist / 5200.0))
-    } else {
-      dur = min(0.22, max(0.095, dist / 3000.0))
-    }
+    let dur = fast ? min(0.24, max(0.09, dist / 2800.0)) : min(0.40, max(0.13, dist / 2000.0))
     let steps = dist < 3.0 ? 1 : max(2, Int((dur * 60.0).rounded()))
     let stepMs = max(6, Int((dur * 1000.0 / Double(steps)).rounded()))
     let points = interpolateArc(from: start, to: target, steps: steps, curved: curved)
-    var trail: [CGPoint] = [start]
     var prev = start
     let own = ProcessInfo.processInfo.processIdentifier
 
@@ -1259,23 +1372,10 @@ enum NativePointer {
       if NSWorkspace.shared.frontmostApplication?.processIdentifier == own {
         throw JobError("Paused · Zip was frontmost.")
       }
-      if idx >= 2 {
-        let obs = currentCursor()
-        let minTrailDist = trail.map { hypot(obs.x - $0.x, obs.y - $0.y) }.min() ?? 0
-        if minTrailDist > 58.0 {
-          throw JobError("Paused · You took over control.")
-        }
-      }
       let delta = CGPoint(x: pt.x - prev.x, y: pt.y - prev.y)
-      if let (btn, dragType) = dragSpec {
-        postMouse(src: src, type: dragType, at: pt, button: btn, flags: flags, delta: delta)
-      } else {
-        postMouse(src: src, type: .mouseMoved, at: pt, button: .left, flags: flags, delta: delta)
-      }
+      postMouse(src: src, type: dragSpec.1, at: pt, button: dragSpec.0, flags: flags, delta: delta)
       cursor.move(
         toGlobal: pt, kind: kind, label: label, fast: true, continuous: true, penDown: penDown)
-      trail.append(pt)
-      if trail.count > 4 { trail.removeFirst() }
       prev = pt
       if idx + 1 < points.count {
         try await Task.sleep(for: .milliseconds(stepMs))
@@ -1296,6 +1396,7 @@ enum NativePointer {
     let mods = modifierFlags(for: request["modifiers"] as? [String] ?? [])
     let bounds = source.bounds
     let src = CGEventSource(stateID: .hidSystemState)
+    src?.localEventsSuppressionInterval = 0.0
 
     let primaryPoint = resolvePoint(request, bounds: bounds)
     var allPoints: [CGPoint] = primaryPoint.map { [$0] } ?? []
@@ -1333,14 +1434,20 @@ enum NativePointer {
     case "move":
       guard let pt = primaryPoint else { throw Problem.malformed }
       try source.verify(["screen_x": pt.x, "screen_y": pt.y])
-      let activeDrag = heldButton.map { b -> (CGMouseButton, CGEventType) in
+      if let b = heldButton {
         let s = mouseButtonSpec(b)
-        return (s.button, s.drag)
+        let start = heldPoint ?? pt
+        try await dragGlide(
+          src: src, from: start, to: pt, kind: "drag", label: label, fast: fast, curved: false,
+          penDown: true, dragSpec: (s.button, s.drag), flags: mods, cursor: cursor, source: source)
+        heldPoint = pt
+      } else {
+        await cursor.glide(toGlobal: pt, kind: "move", label: label, fast: fast, penDown: false)
+        let saved = currentCursor()
+        postMouse(src: src, type: .mouseMoved, at: pt, button: .left, flags: mods)
+        try await Task.sleep(for: .milliseconds(8))
+        restorePhysicalCursor(to: saved)
       }
-      try await glide(
-        src: src, to: pt, kind: activeDrag != nil ? "drag" : "move", label: label, fast: fast,
-        curved: !fast && activeDrag == nil, penDown: activeDrag != nil, dragSpec: activeDrag,
-        flags: mods, cursor: cursor, source: source)
       return ["ok": true, "via": "cursor", "action": action, "x": pt.x, "y": pt.y]
 
     case "click", "double_click", "right_click", "multi_click":
@@ -1354,26 +1461,32 @@ enum NativePointer {
       let clicks =
         action == "double_click"
         ? 2
-        : max(1, min(20, (request["clicks"] as? NSNumber)?.intValue
-            ?? (request["count"] as? NSNumber)?.intValue ?? 1))
+        : max(
+          1,
+          min(
+            20,
+            (request["clicks"] as? NSNumber)?.intValue
+              ?? (request["count"] as? NSNumber)?.intValue ?? 1))
       let intervalMs = max(25, min(500, (request["interval_ms"] as? NSNumber)?.intValue ?? 55))
       var lastPt = resolvedPoints[0]
 
       for (pIdx, pt) in resolvedPoints.enumerated() {
         try source.verify(["screen_x": pt.x, "screen_y": pt.y])
-        try await glide(
-          src: src, to: pt, kind: "move", label: label, fast: fast || pIdx > 0,
-          curved: !fast && pIdx == 0, penDown: false, dragSpec: nil, flags: mods,
-          cursor: cursor, source: source)
-        try await Task.sleep(for: .milliseconds(fast ? 16 : 26))
-        cursor.move(toGlobal: pt, kind: action, label: label, fast: true, continuous: false)
+        await cursor.glide(
+          toGlobal: pt, kind: action, label: label, fast: fast || pIdx > 0, penDown: false)
+        try Task.checkCancellation()
+        try source.verify(["screen_x": pt.x, "screen_y": pt.y])
+        let saved = currentCursor()
+        defer { restorePhysicalCursor(to: saved) }
+        postMouse(src: src, type: .mouseMoved, at: pt, button: spec.button, flags: mods)
+        try await Task.sleep(for: .milliseconds(8))
         for c in 1...clicks {
           try Task.checkCancellation()
           let clickState = Int64(action == "double_click" ? c : 1)
           postMouse(
             src: src, type: spec.down, at: pt, button: spec.button, flags: mods,
             clickState: clickState)
-          try await Task.sleep(for: .milliseconds(14))
+          try await Task.sleep(for: .milliseconds(12))
           postMouse(
             src: src, type: spec.up, at: pt, button: spec.button, flags: mods,
             clickState: clickState)
@@ -1381,6 +1494,7 @@ enum NativePointer {
             try await Task.sleep(for: .milliseconds(intervalMs))
           }
         }
+        try await Task.sleep(for: .milliseconds(6))
         lastPt = pt
         if pIdx + 1 < resolvedPoints.count {
           try await Task.sleep(for: .milliseconds(intervalMs))
@@ -1393,16 +1507,20 @@ enum NativePointer {
       let spec = mouseButtonSpec(request["button"] as? String)
       let durMs = max(50, min(8000, (request["duration_ms"] as? NSNumber)?.intValue ?? 600))
       try source.verify(["screen_x": pt.x, "screen_y": pt.y])
-      try await glide(
-        src: src, to: pt, kind: "move", label: label, fast: fast, curved: !fast,
-        penDown: false, dragSpec: nil, flags: mods, cursor: cursor, source: source)
+      await cursor.glide(toGlobal: pt, kind: "move", label: label, fast: fast, penDown: false)
+      try Task.checkCancellation()
+      let saved = currentCursor()
       var held = false
       defer {
         if held {
           postMouse(src: src, type: spec.up, at: pt, button: spec.button, flags: mods)
-          cursor.move(toGlobal: pt, kind: "move", label: label, fast: true, continuous: true, penDown: false)
+          cursor.move(
+            toGlobal: pt, kind: "move", label: label, fast: true, continuous: true, penDown: false)
         }
+        restorePhysicalCursor(to: saved)
       }
+      postMouse(src: src, type: .mouseMoved, at: pt, button: spec.button, flags: mods)
+      try await Task.sleep(for: .milliseconds(8))
       postMouse(src: src, type: spec.down, at: pt, button: spec.button, flags: mods, clickState: 1)
       held = true
       cursor.move(toGlobal: pt, kind: "drag", label: label, fast: true, continuous: true, penDown: true)
@@ -1419,20 +1537,28 @@ enum NativePointer {
       return ["ok": true, "via": "cursor", "action": action, "x": pt.x, "y": pt.y]
 
     case "mouse_down", "mouse_up":
-      let pt = primaryPoint ?? currentCursor()
+      let pt = primaryPoint ?? heldPoint ?? currentCursor()
       let btnName = request["button"] as? String ?? heldButton ?? "left"
       let spec = mouseButtonSpec(btnName)
       if action == "mouse_down" {
         try source.verify(["screen_x": pt.x, "screen_y": pt.y])
-        try await glide(
-          src: src, to: pt, kind: "move", label: label, fast: true, curved: false,
-          penDown: false, dragSpec: nil, flags: mods, cursor: cursor, source: source)
+        await cursor.glide(toGlobal: pt, kind: "move", label: label, fast: true, penDown: false)
+        try Task.checkCancellation()
+        if savedBeforeHold == nil { savedBeforeHold = currentCursor() }
+        postMouse(src: src, type: .mouseMoved, at: pt, button: spec.button, flags: mods)
+        try await Task.sleep(for: .milliseconds(8))
         postMouse(src: src, type: spec.down, at: pt, button: spec.button, flags: mods, clickState: 1)
         heldButton = btnName
+        heldPoint = pt
         cursor.move(toGlobal: pt, kind: "drag", label: label, fast: true, continuous: true, penDown: true)
       } else {
         postMouse(src: src, type: spec.up, at: pt, button: spec.button, flags: mods, clickState: 1)
         heldButton = nil
+        heldPoint = nil
+        if let saved = savedBeforeHold {
+          savedBeforeHold = nil
+          restorePhysicalCursor(to: saved)
+        }
         cursor.move(toGlobal: pt, kind: "move", label: label, fast: true, continuous: true, penDown: false)
       }
       return ["ok": true, "via": "cursor", "action": action, "x": pt.x, "y": pt.y]
@@ -1440,15 +1566,20 @@ enum NativePointer {
     case "move_path":
       let pts = resolvePoints(request["points"], bounds: bounds)
       guard !pts.isEmpty else { throw Problem.malformed }
-      let activeDrag = heldButton.map { b -> (CGMouseButton, CGEventType) in
+      if let b = heldButton {
         let s = mouseButtonSpec(b)
-        return (s.button, s.drag)
-      }
-      for (i, pt) in pts.enumerated() {
-        try await glide(
-          src: src, to: pt, kind: activeDrag != nil ? "drag" : "move", label: label,
-          fast: i > 0 && activeDrag == nil, curved: false, penDown: activeDrag != nil,
-          dragSpec: activeDrag, flags: mods, cursor: cursor, source: source)
+        var prev = heldPoint ?? pts[0]
+        for pt in pts {
+          try await dragGlide(
+            src: src, from: prev, to: pt, kind: "drag", label: label, fast: false, curved: false,
+            penDown: true, dragSpec: (s.button, s.drag), flags: mods, cursor: cursor, source: source)
+          prev = pt
+        }
+        heldPoint = prev
+      } else {
+        for (i, pt) in pts.enumerated() {
+          await cursor.glide(toGlobal: pt, kind: "move", label: label, fast: i > 0, penDown: false)
+        }
       }
       let last = pts.last!
       return ["ok": true, "via": "cursor", "action": action, "x": last.x, "y": last.y]
@@ -1469,6 +1600,11 @@ enum NativePointer {
         20, min(800, (request["hold_after_ms"] as? NSNumber)?.intValue ?? (isDnd ? 90 : 45)))
       let startPt = pts[0]
       var currentPt = startPt
+      try source.verify(["screen_x": startPt.x, "screen_y": startPt.y])
+      await cursor.glide(
+        toGlobal: startPt, kind: "move", label: label ?? "Drag", fast: fast, penDown: false)
+      try Task.checkCancellation()
+      let saved = currentCursor()
       var held = false
       defer {
         if held {
@@ -1477,11 +1613,10 @@ enum NativePointer {
             toGlobal: currentPt, kind: "move", label: label, fast: true, continuous: true,
             penDown: false)
         }
+        restorePhysicalCursor(to: saved)
       }
-      try source.verify(["screen_x": startPt.x, "screen_y": startPt.y])
-      try await glide(
-        src: src, to: startPt, kind: "move", label: label ?? "Drag", fast: fast, curved: !fast,
-        penDown: false, dragSpec: nil, flags: mods, cursor: cursor, source: source)
+      postMouse(src: src, type: .mouseMoved, at: startPt, button: spec.button, flags: mods)
+      try await Task.sleep(for: .milliseconds(8))
       postMouse(src: src, type: spec.down, at: startPt, button: spec.button, flags: mods, clickState: 1)
       held = true
       cursor.move(
@@ -1504,10 +1639,10 @@ enum NativePointer {
         try await Task.sleep(for: .milliseconds(24))
       }
       for nextPt in pts.dropFirst() {
-        try await glide(
-          src: src, to: nextPt, kind: "drag", label: label ?? "Drag", fast: false, curved: false,
-          penDown: true, dragSpec: (spec.button, spec.drag), flags: mods, cursor: cursor,
-          source: source)
+        try await dragGlide(
+          src: src, from: currentPt, to: nextPt, kind: "drag", label: label ?? "Drag", fast: false,
+          curved: false, penDown: true, dragSpec: (spec.button, spec.drag), flags: mods,
+          cursor: cursor, source: source)
         currentPt = nextPt
       }
       try await Task.sleep(for: .milliseconds(holdAfter))
@@ -1522,7 +1657,8 @@ enum NativePointer {
       let strokes = request["strokes"] as? [Packet] ?? []
       guard !strokes.isEmpty else { throw Problem.malformed }
       let spec = mouseButtonSpec(request["button"] as? String)
-      var lastPt = currentCursor()
+      let saved = currentCursor()
+      var lastPt = saved
       var held = false
       defer {
         if held {
@@ -1531,13 +1667,16 @@ enum NativePointer {
             toGlobal: lastPt, kind: "move", label: label, fast: true, continuous: true,
             penDown: false)
         }
+        restorePhysicalCursor(to: saved)
       }
       for stroke in strokes {
         let pts = resolvePoints(stroke["points"], bounds: bounds)
         guard pts.count >= 2 else { continue }
-        try await glide(
-          src: src, to: pts[0], kind: "move", label: label ?? "Draw", fast: true, curved: false,
-          penDown: false, dragSpec: nil, flags: mods, cursor: cursor, source: source)
+        await cursor.glide(
+          toGlobal: pts[0], kind: "move", label: label ?? "Draw", fast: true, penDown: false)
+        try Task.checkCancellation()
+        postMouse(src: src, type: .mouseMoved, at: pts[0], button: spec.button, flags: mods)
+        try await Task.sleep(for: .milliseconds(8))
         postMouse(src: src, type: spec.down, at: pts[0], button: spec.button, flags: mods, clickState: 1)
         held = true
         lastPt = pts[0]
@@ -1566,26 +1705,45 @@ enum NativePointer {
     case "scroll", "smooth_scroll":
       let pt = primaryPoint ?? CGPoint(x: bounds.midX, y: bounds.midY)
       try source.verify(["screen_x": pt.x, "screen_y": pt.y])
-      try await glide(
-        src: src, to: pt, kind: "move", label: label ?? "Scroll", fast: true, curved: false,
-        penDown: false, dragSpec: nil, flags: mods, cursor: cursor, source: source)
+      await cursor.glide(
+        toGlobal: pt, kind: "scroll", label: label ?? "Scroll", fast: true, penDown: false)
+      try Task.checkCancellation()
+      let saved = currentCursor()
+      defer { restorePhysicalCursor(to: saved) }
+      postMouse(src: src, type: .mouseMoved, at: pt, button: .left, flags: mods)
+      try await Task.sleep(for: .milliseconds(6))
       let totalDy = (request["dy"] as? NSNumber)?.doubleValue ?? 0
       let totalDx = (request["dx"] as? NSNumber)?.doubleValue ?? 0
-      let steps = max(1, min(32, Int((max(abs(totalDy), abs(totalDx)) / 48.0).rounded())))
-      let stepDy = Int32((-totalDy / Double(steps)).rounded())
-      let stepDx = Int32((-totalDx / Double(steps)).rounded())
+      let steps = max(1, min(16, Int((max(abs(totalDy), abs(totalDx)) / 55.0).rounded())))
+      let targetWheelY = Int32((-totalDy).rounded())
+      let targetWheelX = Int32((-totalDx).rounded())
+      var sentY: Int32 = 0
+      var sentX: Int32 = 0
       for i in 0..<steps {
         try Task.checkCancellation()
+        let nextY =
+          i + 1 == steps
+          ? targetWheelY - sentY
+          : Int32((Double(targetWheelY) * Double(i + 1) / Double(steps)).rounded()) - sentY
+        let nextX =
+          i + 1 == steps
+          ? targetWheelX - sentX
+          : Int32((Double(targetWheelX) * Double(i + 1) / Double(steps)).rounded()) - sentX
+        sentY += nextY
+        sentX += nextX
+        if nextY == 0 && nextX == 0 { continue }
         if let ev = CGEvent(
-          scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: stepDy,
-          wheel2: stepDx, wheel3: 0)
+          scrollWheelEvent2Source: src, units: .pixel, wheelCount: nextX != 0 ? 2 : 1,
+          wheel1: nextY, wheel2: nextX, wheel3: 0)
         {
+          ev.location = pt
           if !mods.isEmpty { ev.flags = mods }
           ZipSyntheticInput.tag(ev)
           ev.post(tap: .cghidEventTap)
         }
-        if i + 1 < steps { try await Task.sleep(for: .milliseconds(16)) }
+        if i + 1 < steps { try await Task.sleep(for: .milliseconds(10)) }
       }
+      try await Task.sleep(for: .milliseconds(6))
       return ["ok": true, "via": "cursor", "action": action, "x": pt.x, "y": pt.y]
 
     case "type":

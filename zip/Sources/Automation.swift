@@ -124,7 +124,8 @@ extension Session {
       return
     }
     let autoWholeScreen = (trust == .auto && kind == "agent")
-    if !autoWholeScreen && action != "label" && action != "open" && photo?.source == nil {
+    let autoLocal = (trust == .auto && kind == "local")
+    if !autoWholeScreen && !autoLocal && action != "label" && action != "open" && photo?.source == nil {
       pendingWindowCommand = q
       chooseWindow()
       return
@@ -146,7 +147,7 @@ extension Session {
     speculativeStatus = ""
     stop()
     if kind == "agent" {
-      cursor.beginSession(label: "Working")
+      cursor.beginSession(label: "Thinking")
       inputGuard.start { [weak self] in
         guard let self, self.working else { return }
         self.stopEngine()
@@ -154,7 +155,7 @@ extension Session {
       }
     }
     stepCount = 0
-    hudText = kind == "agent" ? "Looking…" : "Preparing…"
+    hudText = kind == "agent" ? "Thinking…" : "Running…"
     hudActive = false
     let token = UUID()
     engineTurn = token
@@ -165,7 +166,10 @@ extension Session {
     info = ""
     permissionIssue = nil
     point = nil
-    stream = kind == "agent" ? "Working…" : "Preparing local command…"
+    stream = kind == "agent" ? "Thinking…" : "Running…"
+    if autoWholeScreen {
+      enterHUD?(nil)
+    }
     let startedAt = ProcessInfo.processInfo.systemUptime
     task = Task { @MainActor in
       defer {
@@ -188,35 +192,53 @@ extension Session {
       }
       do {
         var effectiveShot = saved
+        var freshInitialFrame: String?
         if autoWholeScreen && (effectiveShot?.source == nil || effectiveShot?.source?.isDisplay != true) {
           if let whole = try? await Snapshot.captureDisplay(
-            maxDim: 1152, quality: 0.68, interactive: false)
+            maxDim: 1152, quality: 0.68, interactive: false, preferredPID: preferredCapturePID)
           {
             effectiveShot = whole
+            freshInitialFrame = "data:image/jpeg;base64," + whole.jpeg.base64EncodedString()
             if !contextLocked { replacePreview(whole) }
           }
         }
-        var activeSource: CaptureTarget? =
-          effectiveShot?.source
-          ?? (autoWholeScreen
-            ? CaptureTarget.mainDisplayFallback(preferredPID: preferredCapturePID ?? 0) : nil)
+        var activeSource: CaptureTarget?
+        if autoLocal {
+          if let existing = effectiveShot?.source, existing.isDisplay {
+            activeSource = existing
+          } else {
+            activeSource = CaptureTarget.mainDisplayFallback(
+              preferredPID: effectiveShot?.source?.pid ?? preferredCapturePID ?? 0)
+            effectiveShot = nil
+          }
+        } else {
+          activeSource =
+            effectiveShot?.source
+            ?? (autoWholeScreen
+              ? CaptureTarget.mainDisplayFallback(preferredPID: preferredCapturePID ?? 0) : nil)
+        }
         let result = try await engine.run(
           q, model: selectedModel, shot: effectiveShot, point: selected, trust: selectedTrust,
           thinking: selectedThinking, memory: currentMemory, history: recentHistory,
-          fallbackTarget: activeSource,
+          fallbackTarget: activeSource, initialFrame: freshInitialFrame,
           onEvent: { [weak self] packet in
             guard let self, self.engineTurn == token else { return }
             switch packet["op"] as? String {
             case "progress":
               if let text = packet["text"] as? String, !text.isEmpty {
-                self.hudText = text
-                self.stream = text
-                self.cursor.setStatus(text)
+                if self.hudText != text {
+                  self.hudText = text
+                  self.cursor.setStatus(text)
+                }
+                if self.stream != text {
+                  self.stream = text
+                }
               }
               if let step = packet["step"] as? Int {
-                self.stepCount = max(self.stepCount, step)
+                if step > self.stepCount { self.stepCount = step }
               } else if let step = packet["step"] as? Double {
-                self.stepCount = max(self.stepCount, Int(step))
+                let nextStep = Int(step)
+                if nextStep > self.stepCount { self.stepCount = nextStep }
               }
             case "pulse":
               if selectedTrust == "auto" && !self.hudActive { self.enterHUD?(nil) }
@@ -288,7 +310,7 @@ extension Session {
         if let source = activeSource, (result["applied"] as? Int ?? 0) > 0, kind == "local" {
           let refreshed: Snapshot?
           if source.isDisplay {
-            refreshed = try? await Snapshot.captureDisplay()
+            refreshed = try? await Snapshot.captureDisplay(displayID: source.displayID)
           } else if let filter = source.filter {
             refreshed = try? await Snapshot.take(filter)
           } else {
@@ -361,7 +383,6 @@ extension Session {
       guard let body = m["body"] as? Packet, isConnected else {
         throw Problem.malformed
       }
-      stream = "Planning the next step…"
       return try await Provider.desktop(body, key: key, model: model, session: transport)
     case "paste":
       guard let text = m["text"] as? String else { throw Problem.malformed }
@@ -369,10 +390,26 @@ extension Session {
       return true
     case "chrome_eval":
       guard let code = m["code"] as? String else { throw Problem.malformed }
-      return await ChromeFast.shared.evalJs(code) ?? NSNull()
+      let out = await ChromeFast.shared.evalJs(code)
+      if m["withBounds"] as? Bool == true {
+        var res: Packet = ["raw": out ?? NSNull()]
+        if let b = CaptureTarget.largestWindowBounds(forBundleID: "com.google.Chrome") {
+          res["bounds"] = ["x": b.minX, "y": b.minY, "w": b.width, "h": b.height]
+        }
+        return res
+      }
+      return out ?? NSNull()
     case "safari_eval":
       guard let code = m["code"] as? String else { throw Problem.malformed }
-      return await SafariFast.shared.evalJs(code) ?? NSNull()
+      let out = await SafariFast.shared.evalJs(code)
+      if m["withBounds"] as? Bool == true {
+        var res: Packet = ["raw": out ?? NSNull()]
+        if let b = CaptureTarget.largestWindowBounds(forBundleID: "com.apple.Safari") {
+          res["bounds"] = ["x": b.minX, "y": b.minY, "w": b.width, "h": b.height]
+        }
+        return res
+      }
+      return out ?? NSNull()
     case "mark":
       guard let mark = m["mark"] as? Packet else { throw Problem.malformed }
       guide.mark(mark, source: source)
@@ -388,7 +425,9 @@ extension Session {
           roiRect = CGRect(
             x: roi["x"] as? Double ?? 0, y: roi["y"] as? Double ?? 0, width: rw, height: rh)
         }
-        let fresh = try await Snapshot.captureDisplay(maxDim: maxDim, quality: quality, roi: roiRect)
+        let fresh = try await Snapshot.captureDisplay(
+          maxDim: maxDim, quality: quality, roi: roiRect,
+          displayID: source?.displayID, preferredPID: preferredCapturePID)
         try Task.checkCancellation()
         if let freshSrc = fresh.source { updateSource?(freshSrc) }
         if roiRect == nil { replacePreview(fresh) }
@@ -408,7 +447,9 @@ extension Session {
           roiRect = CGRect(
             x: roi["x"] as? Double ?? 0, y: roi["y"] as? Double ?? 0, width: rw, height: rh)
         }
-        let fresh = try await Snapshot.captureDisplay(maxDim: 1152, quality: 0.68)
+        let fresh = try await Snapshot.captureDisplay(
+          maxDim: 1152, quality: 0.68, displayID: source?.displayID,
+          preferredPID: preferredCapturePID)
         guard let target = fresh.source else { throw SightError.screenRecording }
         updateSource?(target)
         return try await MediaWatcher.watch(
@@ -489,7 +530,9 @@ extension Session {
       }
       let fresh: Snapshot
       if source.isDisplay {
-        fresh = try await Snapshot.captureDisplay(maxDim: maxDim, quality: quality, roi: roiRect)
+        fresh = try await Snapshot.captureDisplay(
+          maxDim: maxDim, quality: quality, roi: roiRect, displayID: source.displayID,
+          preferredPID: preferredCapturePID)
       } else if let filter = source.filter {
         fresh = try await Snapshot.take(filter)
       } else {

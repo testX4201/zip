@@ -362,7 +362,58 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
     precondition(NativePointer.virtualKeyCode(for: "return") == 36)
     precondition(NativePointer.virtualKeyCode(for: "escape") == 53)
     precondition(NativePointer.virtualKeyCode(for: "tab") == 48)
-    print("PASS  Click-through cursor verify guard, mainDisplayFallback, and NativePointer math")
+    // Fullscreen Chrome split-window selection & target obstruction regression check
+    let chromePID: pid_t = 4458
+    let chromeFullscreenWindows: [Packet] = [
+      [
+        kCGWindowNumber as String: NSNumber(value: 1918),
+        kCGWindowOwnerPID as String: NSNumber(value: chromePID),
+        kCGWindowLayer as String: NSNumber(value: 26),
+        kCGWindowAlpha as String: NSNumber(value: 1.0),
+        kCGWindowBounds as String: CGRect(x: 0, y: 0, width: 1470, height: 33)
+          .dictionaryRepresentation,
+      ],
+      [
+        kCGWindowNumber as String: NSNumber(value: 126),
+        kCGWindowOwnerPID as String: NSNumber(value: chromePID),
+        kCGWindowLayer as String: NSNumber(value: 0),
+        kCGWindowAlpha as String: NSNumber(value: 1.0),
+        kCGWindowBounds as String: CGRect(x: 0, y: 33, width: 1470, height: 41)
+          .dictionaryRepresentation,
+      ],
+      [
+        kCGWindowNumber as String: NSNumber(value: 212),
+        kCGWindowOwnerPID as String: NSNumber(value: chromePID),
+        kCGWindowLayer as String: NSNumber(value: 0),
+        kCGWindowAlpha as String: NSNumber(value: 1.0),
+        kCGWindowBounds as String: CGRect(x: 0, y: 33, width: 1470, height: 124)
+          .dictionaryRepresentation,
+      ],
+      [
+        kCGWindowNumber as String: NSNumber(value: 123),
+        kCGWindowOwnerPID as String: NSNumber(value: chromePID),
+        kCGWindowLayer as String: NSNumber(value: 0),
+        kCGWindowAlpha as String: NSNumber(value: 1.0),
+        kCGWindowBounds as String: CGRect(x: 0, y: 121, width: 1470, height: 835)
+          .dictionaryRepresentation,
+      ],
+    ]
+    let chosenChrome = CaptureTarget.selectBestWindow(
+      forPID: chromePID, from: chromeFullscreenWindows)
+    precondition(
+      chosenChrome?.id == 123 && chosenChrome?.bounds == CGRect(x: 0, y: 121, width: 1470, height: 835),
+      "Fullscreen Chrome window selection must pick largest content window (123), not blank overlay (212)")
+    precondition(
+      !CaptureTarget.isTargetWindowObstructed(
+        targetID: 123, targetPID: chromePID, point: CGPoint(x: 735, y: 538), ownPID: fakeOwnPID,
+        windowList: chromeFullscreenWindows, clickThroughIDs: ignoredIDs),
+      "Chrome fullscreen auxiliary toolbar/overlay windows must NOT trigger SightError.moved on content window")
+    precondition(
+      !CaptureTarget.isTargetWindowObstructed(
+        targetID: 123, targetPID: chromePID, point: nil, ownPID: fakeOwnPID,
+        windowList: chromeFullscreenWindows, clickThroughIDs: ignoredIDs),
+      "Scroll without explicit point must NOT be obstructed by same-app fullscreen toolbar windows")
+    print("PASS  Click-through cursor verify, fullscreen Chrome split-window guard, and NativePointer math")
     try await checkMenu(s)
     if CommandLine.arguments.contains("--render") {
       try await render(s, "home", dark: false)

@@ -4032,6 +4032,7 @@ test("nativePointer drives real physical cursor for desktop actions and visible 
     },
   };
 
+  const cursorEvents = [];
   const res = await runJob(
     {
       text: "Click submit and drag the Discord tab",
@@ -4117,7 +4118,7 @@ test("nativePointer drives real physical cursor for desktop actions and visible 
                 finish_reason: "stop",
                 message: {
                   role: "assistant",
-                  content: "Done with real cursor.",
+                  content: "Done with virtual cursor.",
                 },
               },
             ],
@@ -4128,21 +4129,285 @@ test("nativePointer drives real physical cursor for desktop actions and visible 
     },
     new AbortController().signal,
     new LocalCommands(),
+    (op, payload) => {
+      if (op === "cursor") cursorEvents.push(payload);
+    },
   );
 
-  assert.equal(res.text, "Done with real cursor.");
-  // Browser type physically clicked the input at (310, 220) first, then typed cleanly
+  assert.equal(res.text, "Done with virtual cursor.");
+  // Browser type & click use virtual ZipCursor glide/ripple + exact DOM action (never hijack physical pointer)
   assert.equal(domTypes, 1);
-  // Browser click used real physical cursor click at (410, 553) instead of DOM-only el.click()
-  assert.equal(domClicks, 0);
-  // Total pointer calls: browser type focus click, browser submit click, desktop click, desktop drag
-  assert.equal(pointerCalls.length, 4);
+  assert.equal(domClicks, 1);
+  assert.ok(
+    cursorEvents.some(
+      (e) => e.kind === "click" && e.screen_x === 410 && e.screen_y === 553,
+    ),
+    "browser(click) should animate virtual ZipCursor at exact target coordinates",
+  );
+  // Desktop actions route through trusted native Swift host pointer
+  assert.equal(pointerCalls.length, 2);
   assert.equal(pointerCalls[0].action, "click");
-  assert.equal(pointerCalls[0].screen_x, 310);
-  assert.equal(pointerCalls[0].screen_y, 220);
-  assert.equal(pointerCalls[1].action, "click");
-  assert.equal(pointerCalls[1].screen_x, 410);
-  assert.equal(pointerCalls[1].screen_y, 553);
-  assert.equal(pointerCalls[2].action, "click");
-  assert.equal(pointerCalls[3].action, "drag");
+  assert.equal(pointerCalls[1].action, "drag");
+});
+
+test("auto-mode local scroll up runs via host pointer without review or fullscreen target-changed abort", async () => {
+  const pointerCalls = [];
+  const reviewCalls = [];
+  const patchCalls = [];
+  const activateCalls = [];
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 77 }),
+    // Fullscreen Chrome AXWindow (0,0,1470,956) differs from content CGWindow (0,121,1470,835)
+    focus: () => ({
+      window: "chrome-fs",
+      frame: { x: 0, y: 0, width: 1470, height: 956 },
+      field: null,
+    }),
+    cursor: async () => ({ x: 50, y: 50 }),
+    open: async () => {},
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {
+        throw Error(
+          "auto nativePointer local scroll should not use legacy Node driver",
+        );
+      },
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {
+        throw Error("auto nativePointer local scroll should use host pointer");
+      },
+    },
+  };
+
+  const res = await runJob(
+    {
+      text: "scroll up",
+      trust: "auto",
+      nativePointer: true,
+      hostPid: 999,
+      target: {
+        pid: 77,
+        bundle: "com.google.Chrome",
+        name: "Google Chrome",
+        bounds: { x: 0, y: 121, width: 1470, height: 835 },
+      },
+    },
+    native,
+    async (op, arg) => {
+      if (op === "activate") {
+        activateCalls.push(arg);
+        return true;
+      }
+      if (op === "pointer") {
+        pointerCalls.push(arg);
+        return { ok: true, via: "cursor" };
+      }
+      if (op === "review") {
+        reviewCalls.push(arg);
+        return false;
+      }
+      if (op === "patch") {
+        patchCalls.push(arg);
+        throw Error(
+          "Animated content patch should not run for auto local scroll",
+        );
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(res.local, true);
+  assert.equal(res.applied, 1);
+  assert.equal(reviewCalls.length, 0);
+  assert.equal(patchCalls.length, 0);
+  assert.equal(activateCalls.length, 1);
+  assert.equal(pointerCalls.length, 1);
+  assert.equal(pointerCalls[0].action, "scroll");
+  assert.equal(pointerCalls[0].x, 500);
+  assert.equal(pointerCalls[0].y, 500);
+  assert.ok(pointerCalls[0].dy < 0);
+});
+
+test("computeBrowserScreenPoint eliminates +33px fullscreen Chrome notch offset and desktop click stagnation guard fires", async () => {
+  const { computeBrowserScreenPoint } = require("../agent.cjs");
+  assert.equal(typeof computeBrowserScreenPoint, "function");
+
+  // Case 1: Fullscreen Chrome with exact CGWindow content bounds (0, 121, 1470, 835)
+  const fsWithBounds = computeBrowserScreenPoint(
+    {
+      cx: 760,
+      cy: 89,
+      iw: 1470,
+      ih: 835,
+      ow: 1470,
+      oh: 956,
+      wx: 0,
+      wy: 33,
+      chrome_top: 121,
+      chrome_left: 0,
+    },
+    { x: 0, y: 121, w: 1470, h: 835 },
+    { x: 0, y: 0, width: 1470, height: 956 },
+  );
+  assert.deepEqual(fsWithBounds, { screen_x: 760, screen_y: 210 });
+
+  // Case 2: Fullscreen Chrome JS-only fallback (no CGWindow bounds; wy=33 + oh=956 > displayBottom=956)
+  const fsFallback = computeBrowserScreenPoint(
+    {
+      cx: 760,
+      cy: 89,
+      iw: 1470,
+      ih: 835,
+      ow: 1470,
+      oh: 956,
+      wx: 0,
+      wy: 33,
+      chrome_top: 121,
+      chrome_left: 0,
+    },
+    null,
+    { x: 0, y: 0, width: 1470, height: 956 },
+  );
+  assert.deepEqual(fsFallback, { screen_x: 760, screen_y: 210 });
+
+  // Case 3: Normal windowed Chrome
+  const windowed = computeBrowserScreenPoint(
+    {
+      cx: 400,
+      cy: 100,
+      iw: 1200,
+      ih: 762,
+      ow: 1200,
+      oh: 850,
+      wx: 100,
+      wy: 60,
+      chrome_top: 88,
+      chrome_left: 0,
+    },
+    { x: 100, y: 60, w: 1200, h: 850 },
+    { x: 0, y: 0, width: 1470, height: 956 },
+  );
+  assert.deepEqual(windowed, { screen_x: 500, screen_y: 248 });
+
+  // Stagnation guard: repeated identical desktop clicks must inject a [Loop guard] warning and cap retained screenshots to <= 3
+  let turn = 0;
+  let sawLoopGuard = false;
+  let maxImagesInRequest = 0;
+  const fakeImg = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42 }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 10, y: 10 }),
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+  await runJob(
+    {
+      text: "Click on community",
+      model: "live-sim",
+      target: displayTarget,
+      trust: "auto",
+      dualBrain: false,
+      nativePointer: true,
+      initialFrame: fakeImg,
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "frame") return fakeImg;
+      if (op === "pointer") return { ok: true, via: "cursor" };
+      if (op === "inference") {
+        turn++;
+        const imgs = (arg.body?.messages || []).reduce(
+          (n, m) =>
+            n +
+            (Array.isArray(m.content)
+              ? m.content.filter((p) => p?.type === "image_url").length
+              : 0),
+          0,
+        );
+        maxImagesInRequest = Math.max(maxImagesInRequest, imgs);
+        for (const m of arg.body?.messages || []) {
+          if (
+            m.role === "tool" &&
+            String(m.content || "").includes("[Loop guard]")
+          ) {
+            sawLoopGuard = true;
+          }
+        }
+        if (turn <= 5) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "tc_" + turn,
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [{ action: "click", x: 750, y: 210 }],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "Stopped after guard." },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(
+    sawLoopGuard,
+    true,
+    "Repeated identical desktop clicks must trigger [Loop guard]",
+  );
+  assert.ok(
+    maxImagesInRequest <= 3,
+    `Expected <= 3 retained screenshots per inference turn, got ${maxImagesInRequest}`,
+  );
 });

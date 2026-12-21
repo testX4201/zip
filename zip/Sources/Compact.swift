@@ -110,8 +110,8 @@ struct ActionHUD: View {
   @State private var pulse = false
   var body: some View {
     HStack(spacing: 8) {
-      Badge(size: 20).scaleEffect(pulse ? 1.09 : 0.91)
-        .animation(.easeInOut(duration: 0.58).repeatForever(autoreverses: true), value: pulse)
+      Badge(size: 20).scaleEffect(pulse ? 1.07 : 0.93)
+        .animation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true), value: pulse)
         .onAppear { pulse = true }
       Button {
         s.steer()
@@ -119,12 +119,16 @@ struct ActionHUD: View {
         HStack(spacing: 6) {
           Text(s.hudText.isEmpty ? "Working…" : s.hudText)
             .font(.system(size: 12.5, weight: .medium)).foregroundStyle(.primary).lineLimit(1)
+            .truncationMode(.tail)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .animation(.easeInOut(duration: 0.16), value: s.hudText)
           if s.stepCount > 0 {
             Text("\(s.stepCount)").font(.caption2.weight(.semibold)).monospacedDigit()
+              .contentTransition(.numericText())
               .foregroundStyle(.primary.opacity(0.85))
               .padding(.horizontal, 5).padding(.vertical, 2)
               .background(.primary.opacity(0.12), in: Capsule())
+              .animation(.easeInOut(duration: 0.14), value: s.stepCount)
           }
         }.contentShape(Rectangle())
       }.buttonStyle(.plain).help("Click to steer mid-task")
