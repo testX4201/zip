@@ -2961,3 +2961,131 @@ test("macOS system popup/permission dialog detection triggers auto-screenshot an
   assert.equal(popupImageSeen, true);
   assert.ok(frameCount >= 1);
 });
+
+test("browser locateEl & pre-action cursor glide emit move before click with exact zero-toolbar chrome_top", async () => {
+  const { makeChromeBridge } = require("../agent.cjs");
+  const bridge = makeChromeBridge(null, "Google Chrome", async (code) => {
+    assert.match(code, /pointerover/);
+    assert.match(code, /mouseover/);
+    assert.match(code, /chrome_top = rawTop >= 0 && rawTop <= 220/);
+    return JSON.stringify({
+      found: true,
+      cx: 410,
+      cy: 520,
+      chrome_top: 0,
+      chrome_left: 0,
+      wx: 0,
+      wy: 33,
+      label: "SUBMIT",
+    });
+  });
+  const loc = await bridge.locateEl({ selector: ".alc--submit" });
+  assert.equal(loc.found, true);
+  assert.equal(loc.screen_x, 410);
+  assert.equal(loc.screen_y, 553);
+  assert.equal(loc.label, "SUBMIT");
+
+  const order = [];
+  let turn = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42, name: "Google Chrome" }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 500, y: 500 }),
+    open: async () => {},
+    chrome: {
+      listTabs: async () => [
+        { active: true, title: "Demo", url: "https://example.test" },
+      ],
+      locateEl: async () => {
+        order.push("locate");
+        return { found: true, screen_x: 410, screen_y: 553, label: "SUBMIT" };
+      },
+      clickEl: async () => {
+        order.push("dom_click");
+        return { clicked: true, text: "SUBMIT", screen_x: 410, screen_y: 553 };
+      },
+    },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+  await runJob(
+    {
+      text: "Click submit on the page",
+      model: "live-sim",
+      target: displayTarget,
+      trust: "auto",
+      dualBrain: false,
+      hostPid: 999,
+    },
+    native,
+    async (op) => {
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: "",
+                    tool_calls: [
+                      {
+                        id: "c_clk",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "click",
+                            selector: "button.submit",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "Clicked SUBMIT." },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+    (op, arg) => {
+      if (op === "cursor")
+        order.push(`cursor:${arg.kind}:${arg.screen_x},${arg.screen_y}`);
+    },
+  );
+  assert.deepEqual(order, [
+    "locate",
+    "cursor:move:410,553",
+    "cursor:click:410,553",
+    "dom_click",
+  ]);
+});

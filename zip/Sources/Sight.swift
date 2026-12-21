@@ -510,8 +510,8 @@ extension Guide {
 }
 
 private final class ZipCursorView: NSView {
-  static let tip = CGPoint(x: 28, y: 56)
-  static let canvasSize = CGSize(width: 260, height: 84)
+  static let tip = CGPoint(x: 50, y: 72)
+  static let canvasSize = CGSize(width: 290, height: 114)
   private let arrowContainer = CALayer()
   private let penHalo = CAShapeLayer()
   private let pillLayer = CALayer()
@@ -524,7 +524,7 @@ private final class ZipCursorView: NSView {
     layer?.backgroundColor = NSColor.clear.cgColor
 
     let t = Self.tip
-    let haloSize: CGFloat = 14
+    let haloSize: CGFloat = 16
     penHalo.frame = CGRect(
       x: t.x - haloSize / 2, y: t.y - haloSize / 2, width: haloSize, height: haloSize)
     penHalo.path = CGPath(
@@ -533,42 +533,47 @@ private final class ZipCursorView: NSView {
     penHalo.strokeColor = NSColor.cyan.cgColor
     penHalo.lineWidth = 2.0
     penHalo.shadowColor = NSColor.cyan.cgColor
-    penHalo.shadowRadius = 7
-    penHalo.shadowOpacity = 0.85
+    penHalo.shadowRadius = 8
+    penHalo.shadowOpacity = 0.88
     penHalo.shadowOffset = .zero
     penHalo.opacity = 0
     layer?.addSublayer(penHalo)
 
     arrowContainer.frame = bounds
+    arrowContainer.anchorPoint = CGPoint(x: t.x / bounds.width, y: t.y / bounds.height)
+    arrowContainer.position = t
     let arrow = CAShapeLayer()
     let path = CGMutablePath()
     path.move(to: t)
-    path.addLine(to: CGPoint(x: t.x, y: t.y - 21))
-    path.addLine(to: CGPoint(x: t.x + 6.2, y: t.y - 15.2))
-    path.addLine(to: CGPoint(x: t.x + 16.5, y: t.y - 14.5))
+    path.addLine(to: CGPoint(x: t.x, y: t.y - 23.5))
+    path.addLine(to: CGPoint(x: t.x + 6.4, y: t.y - 17.0))
+    path.addLine(to: CGPoint(x: t.x + 11.2, y: t.y - 25.0))
+    path.addLine(to: CGPoint(x: t.x + 14.4, y: t.y - 23.2))
+    path.addLine(to: CGPoint(x: t.x + 9.8, y: t.y - 15.6))
+    path.addLine(to: CGPoint(x: t.x + 18.0, y: t.y - 15.2))
     path.closeSubpath()
     arrow.path = path
-    arrow.fillColor = NSColor(calibratedRed: 0.14, green: 0.52, blue: 1.0, alpha: 1.0).cgColor
+    arrow.fillColor = NSColor(calibratedRed: 0.10, green: 0.49, blue: 1.0, alpha: 1.0).cgColor
     arrow.strokeColor = NSColor.white.cgColor
-    arrow.lineWidth = 2.0
+    arrow.lineWidth = 2.2
     arrow.lineJoin = .round
     arrow.lineCap = .round
-    arrow.shadowColor = NSColor(calibratedRed: 0.08, green: 0.65, blue: 1.0, alpha: 1.0).cgColor
-    arrow.shadowRadius = 7
-    arrow.shadowOpacity = 0.72
-    arrow.shadowOffset = CGSize(width: 0, height: -1)
+    arrow.shadowColor = NSColor.black.withAlphaComponent(0.65).cgColor
+    arrow.shadowRadius = 5
+    arrow.shadowOpacity = 0.7
+    arrow.shadowOffset = CGSize(width: 0, height: -2)
     arrowContainer.addSublayer(arrow)
     layer?.addSublayer(arrowContainer)
 
     pillLayer.cornerRadius = 11
     pillLayer.backgroundColor =
-      NSColor(calibratedRed: 0.07, green: 0.42, blue: 0.96, alpha: 0.92).cgColor
+      NSColor(calibratedRed: 0.06, green: 0.39, blue: 0.96, alpha: 0.94).cgColor
     pillLayer.borderWidth = 1.0
-    pillLayer.borderColor = NSColor.white.withAlphaComponent(0.36).cgColor
+    pillLayer.borderColor = NSColor.white.withAlphaComponent(0.38).cgColor
     pillLayer.shadowColor = NSColor.black.cgColor
-    pillLayer.shadowRadius = 6
-    pillLayer.shadowOpacity = 0.34
-    pillLayer.shadowOffset = CGSize(width: 0, height: -1.5)
+    pillLayer.shadowRadius = 7
+    pillLayer.shadowOpacity = 0.38
+    pillLayer.shadowOffset = CGSize(width: 0, height: -2)
     layer?.addSublayer(pillLayer)
 
     pillText.font = .systemFont(ofSize: 11, weight: .semibold)
@@ -588,14 +593,14 @@ private final class ZipCursorView: NSView {
     if cleaned.isEmpty || cleaned.lowercased() == "working" || cleaned.lowercased() == "working…" {
       display = "Zip"
     } else {
-      display = "Zip · " + String(cleaned.prefix(24))
+      display = "Zip · " + String(cleaned.prefix(26))
     }
     pillText.stringValue = display
     let measured = (display as NSString).size(withAttributes: [
       .font: NSFont.systemFont(ofSize: 11, weight: .semibold)
     ])
-    let pillW = min(212, max(44, ceil(measured.width) + 28))
-    let pillFrame = CGRect(x: 42, y: 18, width: pillW, height: 22)
+    let pillW = min(218, max(44, ceil(measured.width) + 26))
+    let pillFrame = CGRect(x: 68, y: 28, width: pillW, height: 22)
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     pillLayer.frame = pillFrame
@@ -615,24 +620,25 @@ private final class ZipCursorView: NSView {
     let t = Self.tip
     for i in 0..<(strong ? 2 : 1) {
       let ring = CAShapeLayer()
-      let base: CGFloat = i == 0 ? 22 : 14
+      let base: CGFloat = i == 0 ? 28 : 16
       ring.frame = CGRect(x: t.x - base / 2, y: t.y - base / 2, width: base, height: base)
       ring.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: base, height: base), transform: nil)
-      ring.fillColor = NSColor.systemBlue.withAlphaComponent(i == 0 ? 0.16 : 0.28).cgColor
-      ring.strokeColor = (i == 0 ? NSColor.systemBlue : NSColor.cyan).cgColor
-      ring.lineWidth = i == 0 ? 2.4 : 1.8
+      ring.fillColor =
+        NSColor(calibratedRed: 0.14, green: 0.56, blue: 1.0, alpha: i == 0 ? 0.20 : 0.34).cgColor
+      ring.strokeColor = (i == 0 ? NSColor(calibratedRed: 0.22, green: 0.64, blue: 1.0, alpha: 1) : NSColor.white).cgColor
+      ring.lineWidth = i == 0 ? 2.6 : 1.8
       layer?.insertSublayer(ring, below: arrowContainer)
 
       let grow = CABasicAnimation(keyPath: "transform.scale")
-      grow.fromValue = 0.35
-      grow.toValue = strong ? (i == 0 ? 2.0 : 1.55) : 1.35
-      grow.duration = strong ? 0.38 : 0.26
+      grow.fromValue = 0.28
+      grow.toValue = strong ? (i == 0 ? 2.35 : 1.65) : 1.45
+      grow.duration = strong ? 0.44 : 0.30
       grow.timingFunction = CAMediaTimingFunction(name: .easeOut)
 
       let fade = CABasicAnimation(keyPath: "opacity")
-      fade.fromValue = 0.95
+      fade.fromValue = 0.98
       fade.toValue = 0.0
-      fade.duration = strong ? 0.38 : 0.26
+      fade.duration = strong ? 0.44 : 0.30
       fade.fillMode = .forwards
       fade.isRemovedOnCompletion = false
 
@@ -644,12 +650,9 @@ private final class ZipCursorView: NSView {
     }
     if strong {
       let tap = CAKeyframeAnimation(keyPath: "transform.scale")
-      tap.values = [1.0, 0.86, 1.0]
-      tap.keyTimes = [0, 0.42, 1.0]
-      tap.duration = 0.15
-      arrowContainer.anchorPoint = CGPoint(
-        x: t.x / bounds.width, y: t.y / bounds.height)
-      arrowContainer.position = t
+      tap.values = [1.0, 0.80, 1.04, 1.0]
+      tap.keyTimes = [0, 0.38, 0.76, 1.0]
+      tap.duration = 0.18
       arrowContainer.add(tap, forKey: "zip.cursor.tap")
     }
   }
@@ -659,7 +662,10 @@ private final class ZipCursorView: NSView {
   private var panel: NSPanel?
   private var cursorView: ZipCursorView?
   private var hideTimer: Task<Void, Never>?
+  private var glideTask: Task<Void, Never>?
   private var isVisible = false
+  private var sessionActive = false
+  private var currentGlobal: CGPoint?
 
   private func origin(forGlobal point: CGPoint) -> NSPoint {
     let mainH = NSScreen.screens.first?.frame.height ?? 900
@@ -690,14 +696,36 @@ private final class ZipCursorView: NSView {
     return (p, view)
   }
 
+  func beginSession(label: String? = nil) {
+    sessionActive = true
+    hideTimer?.cancel()
+    hideTimer = nil
+    wake(label: label)
+  }
+
+  func setStatus(_ label: String?) {
+    guard isVisible else { return }
+    cursorView?.updateLabel(label)
+    panel?.orderFrontRegardless()
+  }
+
+  func endSession() {
+    sessionActive = false
+    guard isVisible else { return }
+    scheduleAutoHide(seconds: 0.65)
+  }
+
   func wake(label: String? = nil) {
     guard Bundle.main.bundleIdentifier != "dev.zip.test" else { return }
+    hideTimer?.cancel()
+    hideTimer = nil
     let mouse = NSEvent.mouseLocation
     let mainH = NSScreen.screens.first?.frame.height ?? 900
-    let start = CGPoint(x: mouse.x + 18, y: (mainH - mouse.y) + 18)
+    let start = currentGlobal ?? CGPoint(x: mouse.x + 18, y: (mainH - mouse.y) + 18)
     let (p, v) = ensurePanel(at: start)
     v.updateLabel(label)
     if !isVisible {
+      currentGlobal = start
       p.setFrameOrigin(origin(forGlobal: start))
       p.alphaValue = 0
       p.orderFrontRegardless()
@@ -706,8 +734,10 @@ private final class ZipCursorView: NSView {
         ctx.duration = 0.14
         p.animator().alphaValue = 1
       }
+    } else {
+      p.orderFrontRegardless()
     }
-    scheduleAutoHide(seconds: 6.0)
+    if !sessionActive { scheduleAutoHide(seconds: 6.0) }
   }
 
   func move(
@@ -715,47 +745,89 @@ private final class ZipCursorView: NSView {
     continuous: Bool = false, penDown: Bool = false
   ) {
     guard Bundle.main.bundleIdentifier != "dev.zip.test" else { return }
-    let targetOrigin = origin(forGlobal: point)
+    hideTimer?.cancel()
+    hideTimer = nil
+    glideTask?.cancel()
+    glideTask = nil
+
     let firstShow = !isVisible
     let startPoint: CGPoint
-    if firstShow {
+    if let existing = currentGlobal, !firstShow {
+      startPoint = existing
+    } else {
       let mouse = NSEvent.mouseLocation
       let mainH = NSScreen.screens.first?.frame.height ?? 900
       startPoint = CGPoint(x: mouse.x, y: mainH - mouse.y)
-    } else {
-      startPoint = point
     }
+
     let (p, v) = ensurePanel(at: startPoint)
     v.updateLabel(label)
     v.setPenDown(penDown)
     if firstShow {
+      currentGlobal = startPoint
       p.setFrameOrigin(origin(forGlobal: startPoint))
-      p.alphaValue = continuous ? 1 : 0
+      p.alphaValue = 1
       p.orderFrontRegardless()
       isVisible = true
     } else {
+      p.alphaValue = 1
       p.orderFrontRegardless()
     }
-    if continuous {
-      p.alphaValue = 1
-      p.setFrameOrigin(targetOrigin)
-    } else {
-      let dur: TimeInterval = fast ? 0.035 : 0.17
-      let targetRect = NSRect(origin: targetOrigin, size: ZipCursorView.canvasSize)
-      NSAnimationContext.runAnimationGroup { ctx in
-        ctx.duration = dur
-        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        p.animator().alphaValue = 1
-        p.animator().setFrame(targetRect, display: true)
-      }
-      let lower = kind.lowercased()
+
+    let lower = kind.lowercased()
+    let fireImpact = {
       if lower.contains("click") || lower == "reflex" {
         v.ripple(strong: true)
       } else if lower == "type" || lower == "paste" || lower == "scroll" {
         v.ripple(strong: false)
       }
     }
-    scheduleAutoHide(seconds: (fast || continuous) ? 2.5 : 4.5)
+
+    let dx = point.x - startPoint.x
+    let dy = point.y - startPoint.y
+    let dist = hypot(dx, dy)
+
+    if continuous || dist < 3.0 {
+      currentGlobal = point
+      p.setFrameOrigin(origin(forGlobal: point))
+      if !continuous { fireImpact() }
+      if !sessionActive { scheduleAutoHide(seconds: (fast || continuous) ? 2.5 : 4.5) }
+      return
+    }
+
+    // True 60fps curved quadratic-Bezier glide (never drops/snaps frames like NSWindow.animator().setFrame)
+    let dur: Double = fast ? 0.045 : min(0.20, max(0.10, Double(dist) / 3600.0))
+    let steps = max(3, Int((dur * 60.0).rounded()))
+    let stepNs = UInt64((dur / Double(steps)) * 1_000_000_000)
+    // Gentle human arc perpendicular to travel vector
+    let arcMag = fast ? 0.0 : min(26.0, max(6.0, dist * 0.06))
+    let nx = dist > 0 ? (-dy / dist) : 0
+    let ny = dist > 0 ? (dx / dist) : 0
+    let ctrl = CGPoint(
+      x: (startPoint.x + point.x) * 0.5 + nx * arcMag,
+      y: (startPoint.y + point.y) * 0.5 + ny * arcMag)
+
+    glideTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      for i in 1...steps {
+        if Task.isCancelled { return }
+        let rawT = Double(i) / Double(steps)
+        let u = 1.0 - pow(1.0 - rawT, 3.0)  // smooth cubic ease-out
+        let inv = 1.0 - u
+        let gx = inv * inv * startPoint.x + 2 * inv * u * ctrl.x + u * u * point.x
+        let gy = inv * inv * startPoint.y + 2 * inv * u * ctrl.y + u * u * point.y
+        let pt = CGPoint(x: gx, y: gy)
+        self.currentGlobal = pt
+        p.setFrameOrigin(self.origin(forGlobal: pt))
+        p.orderFrontRegardless()
+        if i < steps { try? await Task.sleep(nanoseconds: stepNs) }
+      }
+      guard !Task.isCancelled else { return }
+      self.currentGlobal = point
+      p.setFrameOrigin(self.origin(forGlobal: point))
+      fireImpact()
+      if !self.sessionActive { self.scheduleAutoHide(seconds: fast ? 2.5 : 4.5) }
+    }
   }
 
   func move(
@@ -781,14 +853,17 @@ private final class ZipCursorView: NSView {
   }
 
   func hide() {
+    sessionActive = false
     hideTimer?.cancel()
     hideTimer = nil
+    glideTask?.cancel()
+    glideTask = nil
     cursorView?.setPenDown(false)
     guard let p = panel, isVisible else { return }
     isVisible = false
     NSAnimationContext.runAnimationGroup(
       { ctx in
-        ctx.duration = 0.18
+        ctx.duration = 0.20
         p.animator().alphaValue = 0
       },
       completionHandler: {

@@ -1208,6 +1208,34 @@ function makeChromeBridge(
         raw: "ERR_SAFARI_JS: Safari Apple Events unavailable — use vision + desktop(read_ui/click/type/keys).",
       };
     }
+    if (typeof fastEval === "function" && appName === "Google Chrome") {
+      try {
+        const fastOut = await fastEval(wrapped);
+        if (typeof fastOut === "string" && fastOut.length > 0) {
+          return {
+            bounds: null,
+            raw:
+              fastOut.length > maxChars
+                ? fastOut.slice(0, maxChars) + "…[truncated]"
+                : fastOut,
+          };
+        }
+      } catch {}
+    }
+    if (typeof fastSafariEval === "function" && appName === "Safari") {
+      try {
+        const fastOut = await fastSafariEval(wrapped);
+        if (typeof fastOut === "string" && fastOut.length > 0) {
+          return {
+            bounds: null,
+            raw:
+              fastOut.length > maxChars
+                ? fastOut.slice(0, maxChars) + "…[truncated]"
+                : fastOut,
+          };
+        }
+      } catch {}
+    }
     const script =
       appName === "Safari"
         ? `
@@ -1324,6 +1352,104 @@ function makeChromeBridge(
       ? out.slice(0, maxChars) + "…[truncated]"
       : out;
   }
+  async function locateEl({ selector, text, input = false } = {}) {
+    const js = `
+      const sel = ${JSON.stringify(selector || "")};
+      let txt = ${JSON.stringify((text || "").toLowerCase().trim())};
+      const wantInput = ${Boolean(input)};
+      const visibleBox = (n) => {
+        if (!n || !n.getBoundingClientRect) return null;
+        if (n.disabled || n.type === "hidden") return null;
+        let r = n.getBoundingClientRect();
+        if (r.width >= 4 && r.height >= 4) {
+          try {
+            const cs = getComputedStyle(n);
+            if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0) return null;
+          } catch {}
+          return { node: n, r };
+        }
+        return null;
+      };
+      const queryAllDeep = (s) => {
+        const res = [];
+        const walk = (root) => {
+          try { for (const n of root.querySelectorAll(s)) res.push(n); } catch {}
+          for (const el of root.querySelectorAll("*")) {
+            if (el.shadowRoot) walk(el.shadowRoot);
+          }
+        };
+        walk(document);
+        return res;
+      };
+      let el = null;
+      if (sel) {
+        const all = queryAllDeep(sel);
+        el = all.find(visibleBox) || all[0] || null;
+        if (!el && !txt && !wantInput && /^[a-z0-9 _\\-]+$/i.test(sel.trim())) txt = sel.trim().toLowerCase();
+      } else if (wantInput) {
+        el = (document.activeElement && document.activeElement !== document.body && visibleBox(document.activeElement))
+          ? document.activeElement
+          : queryAllDeep('.mq-editable-field,math-field,[role=dialog] input,[role=dialog] textarea,.modal.show input,.cm-content,[contenteditable=true],textarea,input').find(visibleBox) || null;
+      }
+      if (!el && txt) {
+        const primarySel = 'button,a,input[type=submit],input[type=button],[role=button],[role=menuitem],[role=treeitem],[role=option],[data-aim-target]';
+        const overlayRoots = queryAllDeep('[role=dialog],[role=alertdialog],.modal.show,[role=menu],.dropdown-menu.show').filter(visibleBox);
+        const overlayPrimary = overlayRoots.flatMap(r => [...r.querySelectorAll(primarySel)]);
+        const primary = queryAllDeep(primarySel);
+        const secondary = queryAllDeep('[tabindex],li,div,span');
+        const matchExact = (arr) => arr.find(n => {
+          if (!visibleBox(n)) return false;
+          const raw = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
+          if (raw === txt) return true;
+          return raw.split(/\\n+/).map(s => s.trim()).filter(Boolean).includes(txt);
+        });
+        const matchPartial = (arr) => arr.find(n => {
+          if (!visibleBox(n)) return false;
+          const t = (n.innerText || n.getAttribute('aria-label') || n.value || '').trim().toLowerCase();
+          return t.includes(txt) && t.length < 100;
+        });
+        el = matchExact(overlayPrimary) || matchPartial(overlayPrimary) || matchExact(primary) || matchPartial(primary) || matchExact(secondary) || matchPartial(secondary);
+      }
+      if (!el) return { found: false };
+      const hit = visibleBox(el) || { node: el, r: el.getBoundingClientRect() };
+      hit.node.scrollIntoView({ block: "center", inline: "center" });
+      const r = hit.node.getBoundingClientRect();
+      const cx = wantInput ? Math.round(r.left + Math.min(r.width / 2, 180)) : Math.round(r.left + r.width / 2);
+      const cy = wantInput ? Math.round(r.top + Math.min(r.height / 2, 48)) : Math.round(r.top + r.height / 2);
+      const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, pointerId: 1, pointerType: "mouse" };
+      hit.node.dispatchEvent(new PointerEvent("pointerover", opts));
+      hit.node.dispatchEvent(new PointerEvent("pointerenter", { ...opts, bubbles: false }));
+      hit.node.dispatchEvent(new MouseEvent("mouseover", opts));
+      hit.node.dispatchEvent(new MouseEvent("mouseenter", { ...opts, bubbles: false }));
+      hit.node.dispatchEvent(new PointerEvent("pointermove", opts));
+      hit.node.dispatchEvent(new MouseEvent("mousemove", opts));
+      const rawTop = Math.round((window.outerHeight || 0) - (window.innerHeight || 0));
+      const chrome_top = rawTop >= 0 && rawTop <= 220 ? rawTop : 88;
+      const rawLeft = Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2);
+      const chrome_left = rawLeft >= 0 && rawLeft <= 40 ? rawLeft : 0;
+      const wx = Number.isFinite(window.screenX) ? window.screenX : null;
+      const wy = Number.isFinite(window.screenY) ? window.screenY : null;
+      const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 32);
+      return { found: true, cx, cy, chrome_top, chrome_left, wx, wy, label };
+    `;
+    const { bounds, raw } = await evalJsWithBounds(js);
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { found: false };
+    }
+    if (!parsed?.found || parsed.cx == null || parsed.cy == null) {
+      return { found: false };
+    }
+    const bx = bounds ? bounds.x : parsed.wx;
+    const by = bounds ? bounds.y : parsed.wy;
+    if (bx != null && by != null) {
+      parsed.screen_x = Math.round(bx + (parsed.chrome_left || 0) + parsed.cx);
+      parsed.screen_y = Math.round(by + (parsed.chrome_top ?? 88) + parsed.cy);
+    }
+    return parsed;
+  }
   async function clickEl({
     selector,
     selectors,
@@ -1390,21 +1516,25 @@ function makeChromeBridge(
           else hit.node.dispatchEvent(new MouseEvent("click", upOpts));
         }
         if (typeof el.focus === "function") el.focus();
-        return { cx: Math.round(cx), cy: Math.round(cy), chrome_top: Math.max(60, Math.round((window.outerHeight || 0) - (window.innerHeight || 0))) };
+        const rawTop = Math.round((window.outerHeight || 0) - (window.innerHeight || 0));
+        const chrome_top = rawTop >= 0 && rawTop <= 220 ? rawTop : 88;
+        const rawLeft = Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2);
+        const chrome_left = rawLeft >= 0 && rawLeft <= 40 ? rawLeft : 0;
+        return { cx: Math.round(cx), cy: Math.round(cy), chrome_top, chrome_left, wx: Number.isFinite(window.screenX) ? window.screenX : null, wy: Number.isFinite(window.screenY) ? window.screenY : null };
       };
       if (batch.length) {
         let hitCount = 0;
         let lastPt = null;
         for (const s of batch) {
           let el = null;
-          try { el = document.querySelector(s) || queryDeep(s); } catch {}
+          try { el = queryDeep(s); } catch {}
           if (el) { lastPt = fireClick(el, nClicks); hitCount++; }
         }
         return { clicked: hitCount > 0, count: hitCount, requested: batch.length, ...(lastPt || {}) };
       }
       let el = null;
       if (sel) {
-        try { el = document.querySelector(sel) || queryDeep(sel); } catch {}
+        try { el = queryDeep(sel); } catch {}
         if (!el && !txt && /^[a-z0-9 _\\-]+$/i.test(sel.trim())) txt = sel.trim().toLowerCase();
       }
       if (!el && txt) {
@@ -1449,11 +1579,11 @@ function makeChromeBridge(
       delete parsed._preLines;
       delete parsed._preUrl;
     }
-    if (bounds && parsed?.cx != null && parsed?.cy != null) {
-      parsed.screen_x = Math.round(bounds.x + parsed.cx);
-      parsed.screen_y = Math.round(
-        bounds.y + (parsed.chrome_top || 88) + parsed.cy,
-      );
+    const bx = bounds ? bounds.x : parsed?.wx;
+    const by = bounds ? bounds.y : parsed?.wy;
+    if (bx != null && by != null && parsed?.cx != null && parsed?.cy != null) {
+      parsed.screen_x = Math.round(bx + (parsed.chrome_left || 0) + parsed.cx);
+      parsed.screen_y = Math.round(by + (parsed.chrome_top ?? 88) + parsed.cy);
     }
     const diffAdded = (txt) => {
       if (!txt || !preLineSet.size) return "";
@@ -1705,6 +1835,10 @@ function makeChromeBridge(
         if (el.form && typeof el.form.requestSubmit === "function") el.form.requestSubmit();
       }
       const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+      const rawTop = Math.round((window.outerHeight || 0) - (window.innerHeight || 0));
+      const chrome_top = rawTop >= 0 && rawTop <= 220 ? rawTop : 88;
+      const rawLeft = Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2);
+      const chrome_left = rawLeft >= 0 && rawLeft <= 40 ? rawLeft : 0;
       return {
         typed: true,
         tag: el.tagName.toLowerCase(),
@@ -1712,7 +1846,10 @@ function makeChromeBridge(
         length: val.length,
         cx: r.width > 1 ? Math.round(r.left + Math.min(r.width / 2, 180)) : null,
         cy: r.height > 1 ? Math.round(r.top + Math.min(r.height / 2, 48)) : null,
-        chrome_top: Math.max(60, Math.round((window.outerHeight || 0) - (window.innerHeight || 0))),
+        chrome_top,
+        chrome_left,
+        wx: Number.isFinite(window.screenX) ? window.screenX : null,
+        wy: Number.isFinite(window.screenY) ? window.screenY : null,
         preview: ("value" in el && el.tagName !== "DIV" ? String(el.value) : (el.innerText || "")).slice(0, 180)
       };
     `;
@@ -1723,11 +1860,11 @@ function makeChromeBridge(
     } catch {
       return { raw };
     }
-    if (bounds && parsed?.cx != null && parsed?.cy != null) {
-      parsed.screen_x = Math.round(bounds.x + parsed.cx);
-      parsed.screen_y = Math.round(
-        bounds.y + (parsed.chrome_top || 88) + parsed.cy,
-      );
+    const bx = bounds ? bounds.x : parsed?.wx;
+    const by = bounds ? bounds.y : parsed?.wy;
+    if (bx != null && by != null && parsed?.cx != null && parsed?.cy != null) {
+      parsed.screen_x = Math.round(bx + (parsed.chrome_left || 0) + parsed.cx);
+      parsed.screen_y = Math.round(by + (parsed.chrome_top ?? 88) + parsed.cy);
     }
     if (parsed?.typed && submit && !skipPreview) {
       await pause(220);
@@ -1861,10 +1998,18 @@ function makeChromeBridge(
       const modalBanner = modals.length
         ? modals.map(m => "[ACTIVE POPUP ON SCREEN: " + m.text.slice(0, 240) + (m.buttons.length ? " | Buttons: " + m.buttons.map(b => b.label + " (" + b.sel + ")").join(", ") : "") + "]").join("\\n") + "\\n\\n"
         : "";
+      const rawTop = Math.round((window.outerHeight || 0) - (window.innerHeight || 0));
+      const chrome_top = rawTop >= 0 && rawTop <= 220 ? rawTop : 88;
+      const rawLeft = Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2);
+      const chrome_left = rawLeft >= 0 && rawLeft <= 40 ? rawLeft : 0;
+      const win = Number.isFinite(window.screenX) && Number.isFinite(window.screenY)
+        ? { x: window.screenX, y: window.screenY, w: window.outerWidth || vw, h: window.outerHeight || vh, chrome_top, chrome_left }
+        : null;
       return {
         title: document.title,
         url: location.href,
         viewport: { w: vw, h: vh, scrollY: Math.round(window.scrollY) },
+        ...(win ? { _win: win } : {}),
         ...(modals.length ? { modals } : {}),
         ...(canvases ? { canvases, canvas_rects } : {}),
         ...(images ? { images } : {}),
@@ -1880,6 +2025,8 @@ function makeChromeBridge(
     } catch {
       return { raw };
     }
+    const winBounds = bounds || parsed?._win || null;
+    if (parsed && typeof parsed === "object") delete parsed._win;
     const vw = parsed?.viewport?.w || 1;
     const vh = parsed?.viewport?.h || 1;
     const tb =
@@ -1887,12 +2034,18 @@ function makeChromeBridge(
         ? targetBounds
         : null;
     const mapPt = (cx, cy, vx, vy) => {
-      if (bounds && tb) {
-        const topInset = Math.max(0, Math.round(bounds.h - vh));
+      if (winBounds && tb) {
+        const topInset =
+          winBounds.chrome_top != null
+            ? winBounds.chrome_top
+            : Math.max(0, Math.round(winBounds.h - vh));
+        const leftInset = winBounds.chrome_left || 0;
         return {
-          desktop_x: Math.round(((bounds.x + cx - tb.x) / tb.width) * 1000),
+          desktop_x: Math.round(
+            ((winBounds.x + leftInset + cx - tb.x) / tb.width) * 1000,
+          ),
           desktop_y: Math.round(
-            ((bounds.y + topInset + cy - tb.y) / tb.height) * 1000,
+            ((winBounds.y + topInset + cy - tb.y) / tb.height) * 1000,
           ),
         };
       }
@@ -1909,12 +2062,18 @@ function makeChromeBridge(
     }
     if (Array.isArray(parsed?.canvas_rects)) {
       for (const c of parsed.canvas_rects) {
-        if (bounds && tb) {
-          const topInset = Math.max(0, Math.round(bounds.h - vh));
+        if (winBounds && tb) {
+          const topInset =
+            winBounds.chrome_top != null
+              ? winBounds.chrome_top
+              : Math.max(0, Math.round(winBounds.h - vh));
+          const leftInset = winBounds.chrome_left || 0;
           c.desktop_roi = {
-            x: Math.round(((bounds.x + c.l - tb.x) / tb.width) * 1000),
+            x: Math.round(
+              ((winBounds.x + leftInset + c.l - tb.x) / tb.width) * 1000,
+            ),
             y: Math.round(
-              ((bounds.y + topInset + c.t - tb.y) / tb.height) * 1000,
+              ((winBounds.y + topInset + c.t - tb.y) / tb.height) * 1000,
             ),
             w: Math.round((c.w_px / tb.width) * 1000),
             h: Math.round((c.h_px / tb.height) * 1000),
@@ -1940,6 +2099,7 @@ function makeChromeBridge(
     closeTab,
     focusChrome,
     evalJs,
+    locateEl,
     clickEl,
     typeEl,
     sendKeys,
@@ -3028,12 +3188,22 @@ async function runAutonomous(
           s.x != null &&
           (a.includes("click") || a === "scroll" || a === "move")
         ) {
-          // Non-blocking Zip cursor move + ripple! Zero artificial sleep!
+          const stepLabel = describeStep(s, null);
+          if (a.includes("click") && job.model !== "fixture") {
+            // Glide ZipCursor visibly onto the click target first, then burst the click ripple right as input fires!
+            emit("pulse", {
+              x: s.x,
+              y: s.y,
+              kind: "move",
+              label: stepLabel,
+            });
+            await pause(120, undefined, { signal });
+          }
           emit("pulse", {
             x: s.x,
             y: s.y,
             kind: a,
-            label: describeStep(s, null),
+            label: stepLabel,
           });
         }
         const initialClicks = native.driver.clicks();
@@ -3398,8 +3568,42 @@ async function runAutonomous(
       return page;
     }
     if (act === "click") {
+      let emittedClickCursor = false;
+      const isRapidClick =
+        (Array.isArray(a.selectors) && a.selectors.length > 0) ||
+        (Number(a.clicks) || 1) > 1;
+      if (
+        job.model !== "fixture" &&
+        !isRapidClick &&
+        typeof chrome.locateEl === "function"
+      ) {
+        try {
+          const loc = await chrome.locateEl(a);
+          if (loc?.screen_x != null && loc?.screen_y != null) {
+            const lbl = loc.label || a.text || "Click";
+            emit("cursor", {
+              screen_x: loc.screen_x,
+              screen_y: loc.screen_y,
+              kind: "move",
+              label: lbl,
+            });
+            await pause(150, undefined, { signal });
+            emit("cursor", {
+              screen_x: loc.screen_x,
+              screen_y: loc.screen_y,
+              kind: "click",
+              label: lbl,
+            });
+            emittedClickCursor = true;
+          }
+        } catch {}
+      }
       const res = await chrome.clickEl(a);
-      if (res?.screen_x != null && res?.screen_y != null) {
+      if (
+        !emittedClickCursor &&
+        res?.screen_x != null &&
+        res?.screen_y != null
+      ) {
         emit("cursor", {
           screen_x: res.screen_x,
           screen_y: res.screen_y,
@@ -3427,8 +3631,37 @@ async function runAutonomous(
       return res;
     }
     if (act === "type") {
+      let emittedTypeCursor = false;
+      if (job.model !== "fixture" && typeof chrome.locateEl === "function") {
+        try {
+          const loc = await chrome.locateEl({
+            selector: a.selector,
+            input: true,
+          });
+          if (loc?.screen_x != null && loc?.screen_y != null) {
+            emit("cursor", {
+              screen_x: loc.screen_x,
+              screen_y: loc.screen_y,
+              kind: "move",
+              label: loc.label || "Focus input",
+            });
+            await pause(135, undefined, { signal });
+            emit("cursor", {
+              screen_x: loc.screen_x,
+              screen_y: loc.screen_y,
+              kind: "click",
+              label: "Typing…",
+            });
+            emittedTypeCursor = true;
+          }
+        } catch {}
+      }
       const res = await chrome.typeEl(a);
-      if (res?.screen_x != null && res?.screen_y != null) {
+      if (
+        !emittedTypeCursor &&
+        res?.screen_x != null &&
+        res?.screen_y != null
+      ) {
         emit("cursor", {
           screen_x: res.screen_x,
           screen_y: res.screen_y,

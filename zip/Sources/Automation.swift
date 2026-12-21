@@ -129,7 +129,7 @@ extension Session {
     speculativeStatus = ""
     stop()
     if kind == "agent" {
-      cursor.wake(label: "Working")
+      cursor.beginSession(label: "Working")
       inputGuard.start { [weak self] in
         guard let self, self.working else { return }
         self.stopEngine()
@@ -161,7 +161,7 @@ extension Session {
           hudText = ""
           stepCount = 0
           inputGuard.stop()
-          cursor.hide()
+          cursor.endSession()
           leaveHUD?()
           window?.level = .floating
           presentPanel?(true)
@@ -187,6 +187,7 @@ extension Session {
               if let text = packet["text"] as? String, !text.isEmpty {
                 self.hudText = text
                 self.stream = text
+                self.cursor.setStatus(text)
               }
               if let step = packet["step"] as? Int {
                 self.stepCount = max(self.stepCount, step)
