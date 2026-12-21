@@ -317,7 +317,7 @@ extension Snapshot {
 // the allowed tool schemas, never a destination, credential or HTTP header.
 extension Provider {
   private static let allowedTools: Set<String> = [
-    "desktop", "browser", "shell", "vision", "memory", "reflex", "caption",
+    "desktop", "browser", "shell", "vision", "memory", "reflex", "caption", "reason",
   ]
   static func desktop(_ body: Packet, key: String, model: Model, session: URLSession) async throws
     -> Packet
@@ -335,7 +335,7 @@ extension Provider {
       else { throw Problem.malformed }
     }
     let requestedEffort = body["reasoning_effort"] as? String
-    let requestedMaxTokens = min(8192, max(16, body["max_tokens"] as? Int ?? 900))
+    let requestedMaxTokens = min(12288, max(16, body["max_tokens"] as? Int ?? 900))
     let attempts: [String?] =
       requestedEffort != nil ? [requestedEffort, nil] : ["none", nil]
     for (idx, effort) in attempts.enumerated() {

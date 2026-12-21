@@ -2599,3 +2599,365 @@ test("browser sendKeys handles case-insensitive special keys cleanly", async () 
   assert.match(evals[0], /normSpecial/);
   assert.match(evals[0], /enter:\s*\["Enter",\s*13\]/);
 });
+
+test("reason tool runs at high effort with auto-captured screenshot in parallel with shell", async () => {
+  let turn = 0;
+  let reasonEffort = null;
+  let reasonHadImage = false;
+  let frameCalls = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42, name: "Google Chrome" }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 500, y: 500 }),
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  const res = await runJob(
+    {
+      text: "Solve the visual geometry diagram and verify numerically",
+      model: "fixture",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "frame") {
+        frameCalls++;
+        return "data:image/jpeg;base64,imgdata";
+      }
+      if (op === "inference") {
+        const sys = String(arg?.body?.messages?.[0]?.content || "");
+        if (sys.includes("Deep Reasoner")) {
+          reasonEffort = arg.body.reasoning_effort;
+          const u = arg.body.messages[1]?.content;
+          reasonHadImage =
+            Array.isArray(u) && u.some((p) => p?.type === "image_url");
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: {
+                    role: "assistant",
+                    content: "Exact answer: 1 + sqrt(2)",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (sys.includes("Macro-Reasoner")) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: {
+                    role: "assistant",
+                    content: "- Verify with reason + python",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: "",
+                    tool_calls: [
+                      {
+                        id: "c_reason",
+                        type: "function",
+                        function: {
+                          name: "reason",
+                          arguments: JSON.stringify({
+                            question: "Find k from the geometry diagram.",
+                            effort: "high",
+                            attach_screenshot: true,
+                          }),
+                        },
+                      },
+                      {
+                        id: "c_shell",
+                        type: "function",
+                        function: {
+                          name: "shell",
+                          arguments: JSON.stringify({
+                            command: "echo verified_2.414",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: "Verified: 1 + sqrt(2).",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(res.text, "Verified: 1 + sqrt(2).");
+  assert.equal(reasonEffort, "high");
+  assert.equal(reasonHadImage, true);
+  assert.ok(frameCalls >= 1);
+});
+
+test("PREVIEW_JS & clickEl/typeEl support universal modals, math LaTeX, visible-only targets, and added_text diffs", async () => {
+  const { PREVIEW_JS, makeChromeBridge } = require("../agent.cjs");
+  assert.doesNotThrow(() => new Function(PREVIEW_JS));
+  assert.match(PREVIEW_JS, /__zipModals/);
+  assert.match(PREVIEW_JS, /elementFromPoint/);
+  assert.match(PREVIEW_JS, /\[ACTIVE POPUP ON SCREEN:/);
+  assert.match(PREVIEW_JS, /katex/);
+  assert.match(PREVIEW_JS, /mq-editable-field/);
+
+  const calls = [];
+  const bridge = makeChromeBridge(null, "Google Chrome", async (code) => {
+    calls.push(code);
+    if (code.includes("__zipModals")) {
+      return JSON.stringify({
+        url: "https://example.test/quiz",
+        bodyLen: 200,
+        modals: [
+          {
+            text: "Please rationalize the denominator.",
+            buttons: [{ sel: "button.ok", label: "OK" }],
+          },
+        ],
+        text: "[ACTIVE POPUP ON SCREEN: Please rationalize the denominator. | Buttons: OK (button.ok)]\n\nProblem 1\nCorrect! Way to go!",
+      });
+    }
+    return JSON.stringify({
+      clicked: true,
+      clicks: 1,
+      tag: "button",
+      text: "Submit",
+      _preLines: ["Problem 1"],
+      _preUrl: "https://example.test/quiz",
+    });
+  });
+
+  const clickRes = await bridge.clickEl({
+    selector: "button.submit",
+    wait_ms: 10,
+  });
+  assert.equal(clickRes.clicked, true);
+  assert.ok(
+    Array.isArray(clickRes.after_modals) && clickRes.after_modals.length === 1,
+  );
+  assert.match(clickRes.added_text, /Correct! Way to go!/);
+  assert.match(calls[0], /visibleBox/);
+
+  let typedCode = "";
+  const typeBridge = makeChromeBridge(null, "Google Chrome", async (code) => {
+    typedCode = code;
+    return JSON.stringify({ typed: true, method: "mathquill", preview: "2" });
+  });
+  const typeRes = await typeBridge.typeEl({
+    selector: 'input[placeholder="Enter your answer"]',
+    text: "2",
+    skipPreview: true,
+  });
+  assert.equal(typeRes.typed, true);
+  assert.match(typedCode, /isVisibleInput/);
+  assert.match(typedCode, /MathQuill/);
+});
+
+test("macOS system popup/permission dialog detection triggers auto-screenshot and Accessibility controls injection", async () => {
+  const { isMacSystemPopup } = require("../agent.cjs");
+  assert.equal(isMacSystemPopup({ name: "CoreServicesUIAgent" }), true);
+  assert.equal(isMacSystemPopup({ name: "UserNotificationCenter" }), true);
+  assert.equal(isMacSystemPopup({ name: "SecurityAgent" }), true);
+  assert.equal(
+    isMacSystemPopup({ bundle: "com.apple.universalaccessAuthWarn" }),
+    true,
+  );
+  assert.equal(isMacSystemPopup({ name: "Google Chrome" }), false);
+
+  let turn = 0;
+  let popupPromptSeen = false;
+  let popupImageSeen = false;
+  let frameCount = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => [
+      { role: "AXButton", label: "Allow", x: 610, y: 580 },
+      { role: "AXButton", label: "Don't Allow", x: 480, y: 580 },
+    ],
+    front: () =>
+      turn === 0
+        ? { pid: 42, name: "Google Chrome" }
+        : {
+            pid: 777,
+            name: "UserNotificationCenter",
+            bundle: "com.apple.UserNotificationCenter",
+          },
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 500, y: 500 }),
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  const res = await runJob(
+    {
+      text: "Check browser status",
+      model: "fixture",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "frame") {
+        frameCount++;
+        return "data:image/jpeg;base64,syspopupimg";
+      }
+      if (op === "inference") {
+        const sys = String(arg?.body?.messages?.[0]?.content || "");
+        if (sys.includes("Macro-Reasoner")) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: { role: "assistant", content: "- Check" },
+                },
+              ],
+            },
+          };
+        }
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: "",
+                    tool_calls: [
+                      {
+                        id: "c_mem",
+                        type: "function",
+                        function: {
+                          name: "memory",
+                          arguments: JSON.stringify({
+                            action: "set",
+                            key: "step",
+                            value: "1",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        for (const m of arg.body.messages) {
+          if (Array.isArray(m.content)) {
+            for (const part of m.content) {
+              if (
+                part.type === "text" &&
+                part.text.includes(
+                  "macOS system popup/dialog detected on screen: UserNotificationCenter",
+                ) &&
+                part.text.includes("Allow")
+              ) {
+                popupPromptSeen = true;
+              }
+              if (
+                part.type === "image_url" &&
+                part.image_url?.url === "data:image/jpeg;base64,syspopupimg"
+              ) {
+                popupImageSeen = true;
+              }
+            }
+          }
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content:
+                    "A macOS permission dialog appeared; please approve Allow or Don't Allow.",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.match(res.text, /macOS permission dialog/i);
+  assert.equal(popupPromptSeen, true);
+  assert.equal(popupImageSeen, true);
+  assert.ok(frameCount >= 1);
+});
