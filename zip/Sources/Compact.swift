@@ -19,30 +19,25 @@ struct ZipSurface: View {
     self.resize = resize
   }
   var body: some View {
-    Group {
-      if let request = s.approval {
-        ReviewPanel(approval: request, decide: s.approve).id(request.id).fixedSize()
-      } else if s.hudActive && s.working {
-        ActionHUD(s: s)
-      } else if s.prefs {
-        Connect(
-          model: s.model, testEngine: s.verifyConnection ? s.engine : nil, onUse: s.connect,
-          back: { s.prefs = false })
-      } else if s.expanded {
-        WorkspaceView(s).frame(width: 756, height: 536)
-      } else {
-        QuickPrompt(s: s, live: s.live)
+    GlassEffectContainer {
+      Group {
+        if let request = s.approval {
+          ReviewPanel(approval: request, decide: s.approve).id(request.id).fixedSize()
+        } else if s.hudActive && s.working {
+          ActionHUD(s: s)
+        } else if s.prefs {
+          Connect(
+            model: s.model, testEngine: s.verifyConnection ? s.engine : nil, onUse: s.connect,
+            back: { s.prefs = false })
+        } else if s.expanded {
+          WorkspaceView(s).frame(width: 756, height: 536)
+        } else {
+          QuickPrompt(s: s, live: s.live)
+        }
       }
+      .fixedSize()
+      .glassEffect(.regular, in: .rect(cornerRadius: 24))
     }
-    .fixedSize()
-    .background(Color(red: 0.036, green: 0.060, blue: 0.108).opacity(0.47))
-    .glassEffect(.regular, in: .rect(cornerRadius: 25))
-    .clipShape(.rect(cornerRadius: 25))
-    .overlay(
-      RoundedRectangle(cornerRadius: 25).strokeBorder(.white.opacity(0.16), lineWidth: 0.7)
-        .allowsHitTesting(false)
-    )
-    .preferredColorScheme(.dark)
     .onGeometryChange(for: CGSize.self) {
       $0.size
     } action: { size in
@@ -68,8 +63,8 @@ private struct MiniIcon: View {
   var body: some View {
     Button(action: action) {
       Image(systemName: symbol).font(.system(size: 14, weight: .medium))
-        .foregroundStyle(.white.opacity(hovered ? 1 : 0.76)).frame(width: 27, height: 27)
-        .background(.white.opacity(hovered ? 0.12 : 0), in: Circle())
+        .foregroundStyle(.primary.opacity(hovered ? 0.96 : 0.68)).frame(width: 27, height: 27)
+        .background(.primary.opacity(hovered ? 0.10 : 0), in: Circle())
         .contentShape(Circle())
     }.buttonStyle(.plain).onHover { hovered = $0 }.help(help).accessibilityLabel(help)
   }
@@ -88,7 +83,10 @@ private struct ReplyText: View {
         } action: {
           measured = $0
         }
-    }.frame(height: min(184, max(19, ceil(measured) + 1))).scrollBounceBehavior(.basedOnSize)
+    }
+    .scrollIndicators(.hidden)
+    .frame(height: min(184, max(19, ceil(measured) + 1)))
+    .scrollBounceBehavior(.basedOnSize)
   }
 }
 
@@ -120,13 +118,13 @@ struct ActionHUD: View {
       } label: {
         HStack(spacing: 6) {
           Text(s.hudText.isEmpty ? "Working…" : s.hudText)
-            .font(.system(size: 12.5, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+            .font(.system(size: 12.5, weight: .medium)).foregroundStyle(.primary).lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
           if s.stepCount > 0 {
             Text("\(s.stepCount)").font(.caption2.weight(.semibold)).monospacedDigit()
-              .foregroundStyle(.white.opacity(0.9))
+              .foregroundStyle(.primary.opacity(0.85))
               .padding(.horizontal, 5).padding(.vertical, 2)
-              .background(.white.opacity(0.14), in: Capsule())
+              .background(.primary.opacity(0.12), in: Capsule())
           }
         }.contentShape(Rectangle())
       }.buttonStyle(.plain).help("Click to steer mid-task")
@@ -223,6 +221,7 @@ struct QuickPrompt: View {
       Divider()
       Toggle("On-screen captions", isOn: $s.captionsEnabled)
       Toggle("Act ahead while typing", isOn: $s.speculativeEnabled)
+      Toggle("Live answers while typing", isOn: $s.liveTypingEnabled)
       Toggle("Auto-see active window", isOn: $s.autoVision)
       Toggle("Speak replies", isOn: $s.speakReplies)
       Toggle("Keep open", isOn: $s.pinned)
@@ -248,7 +247,7 @@ struct QuickPrompt: View {
       Button("Quit Zip") { NSApp.terminate(nil) }
     } label: {
       Image(systemName: "ellipsis").font(.system(size: 13.5, weight: .bold))
-        .foregroundStyle(.white.opacity(0.76)).frame(width: 24, height: 24)
+        .foregroundStyle(.primary.opacity(0.72)).frame(width: 24, height: 24)
         .contentShape(Circle())
     }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("More")
       .help("More · Model, Thinking, Autonomy, Workspace")
@@ -257,7 +256,7 @@ struct QuickPrompt: View {
     HStack(spacing: 8) {
       Badge(size: 24)
       TextField(
-        "", text: $s.input, prompt: Text(hint).foregroundColor(.white.opacity(0.62)),
+        "", text: $s.input, prompt: Text(hint).foregroundStyle(.secondary),
         axis: .vertical
       )
       .accessibilityLabel("Ask Zip").textFieldStyle(.plain).font(.system(size: 14.5))
@@ -351,7 +350,7 @@ struct QuickPrompt: View {
         }
         MiniIcon("xmark", "Detach and clear") { s.setPhoto(nil) }
       }.font(.system(size: 12)).disabled(busy).padding(8).background(
-        .white.opacity(0.07), in: .rect(cornerRadius: 13))
+        .primary.opacity(0.06), in: .rect(cornerRadius: 13))
     }
   }
   @ViewBuilder private var details: some View {
@@ -412,11 +411,6 @@ struct QuickPrompt: View {
       details
     }.padding(.horizontal, 10).padding(.vertical, 8)
       .frame(width: 330).fixedSize(horizontal: false, vertical: true)
-      .background(
-        LinearGradient(
-          colors: [Color.blue.opacity(0.105), .clear], startPoint: .topLeading,
-          endPoint: .bottomTrailing)
-      )
       .task {
         try? await Task.sleep(for: .milliseconds(45))
         if !Task.isCancelled { focused = true }

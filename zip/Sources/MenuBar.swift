@@ -82,7 +82,6 @@ import SwiftUI
     panel.becomesKeyOnlyIfNeeded = false
     panel.level = .floating
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-    panel.appearance = NSAppearance(named: .darkAqua)
     panel.title = "Zip"
     panel.delegate = self
     panel.escape = { [weak self] in self?.escape() }
@@ -223,6 +222,7 @@ import SwiftUI
   func show(activate: Bool = true, keepAnchor: Bool = false) {
     pendingDismiss?.cancel()
     focusGuard?.cancel()
+    session.captions.dismiss()
     if !keepAnchor { anchor = buttonRect() }
     anchoring?.cancel()
     if anchor == nil {

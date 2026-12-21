@@ -6,6 +6,7 @@ import CoreText
 import ImageIO
 import ScreenCaptureKit
 import Speech
+import SwiftUI
 import Vision
 
 struct LabelBox: Identifiable, Equatable, Sendable {
@@ -21,7 +22,7 @@ struct LabelBox: Identifiable, Equatable, Sendable {
   }
 }
 enum SightError: Error, LocalizedError {
-  case window, file, noText, noTarget, moved, denied, unsafe, unavailable, activation
+  case window, file, noText, noTarget, moved, denied, unsafe, unavailable, activation, screenRecording
   var errorDescription: String? {
     switch self {
     case .window: return "Choose one visible window again. Zip can’t read that window."
@@ -40,6 +41,9 @@ enum SightError: Error, LocalizedError {
         "On-device dictation is unavailable for this language. Try macOS Dictation or type instead."
     case .activation:
       return "Enable microphone and Speech Recognition access for Zip in System Settings."
+    case .screenRecording:
+      return
+        "Screen Recording permission needs refreshing for this build of Zip. Open System Settings → Privacy & Security → Screen & System Audio Recording, remove Zip (−), re-add Zip.app (+), and reopen Zip."
     }
   }
 }
@@ -129,6 +133,9 @@ struct Snapshot: Identifiable {
       name: app.applicationName, jpeg: try jpegData(image), source: aligned ? target : nil)
   }
   @MainActor static func captureFrontWindow(pid: pid_t) async -> Snapshot? {
+    if let deniedAt = screenCaptureDeniedAt, ProcessInfo.processInfo.systemUptime - deniedAt < 60 {
+      return nil
+    }
     guard CGPreflightScreenCaptureAccess(), pid != ProcessInfo.processInfo.processIdentifier,
       let content = try? await SCShareableContent.excludingDesktopWindows(
         true, onScreenWindowsOnly: true),
@@ -155,15 +162,41 @@ struct Snapshot: Identifiable {
   }
   @MainActor private static var cachedDisplay:
     (id: CGDirectDisplayID, filter: SCContentFilter, at: Double)?
+  @MainActor private static var promptedScreenPermission = false
+  @MainActor private static var screenCaptureDeniedAt: Double?
+  @MainActor static func resetScreenCaptureBackoff() {
+    screenCaptureDeniedAt = nil
+  }
+  @MainActor static func ensureScreenRecordingAccess() throws {
+    if Bundle.main.bundleIdentifier == "dev.zip.test" { return }
+    if let deniedAt = screenCaptureDeniedAt, ProcessInfo.processInfo.systemUptime - deniedAt < 60 {
+      throw SightError.screenRecording
+    }
+    if CGPreflightScreenCaptureAccess() { return }
+    if !promptedScreenPermission {
+      promptedScreenPermission = true
+      _ = CGRequestScreenCaptureAccess()
+    }
+    screenCaptureDeniedAt = ProcessInfo.processInfo.systemUptime
+    throw SightError.screenRecording
+  }
   @MainActor static func displayFilter(for wanted: CGDirectDisplayID?) async throws -> (
     CGDirectDisplayID, SCContentFilter
   ) {
+    try ensureScreenRecordingAccess()
     let now = ProcessInfo.processInfo.systemUptime
     if let cached = cachedDisplay, now - cached.at < 15, wanted == nil || cached.id == wanted {
       return (cached.id, cached.filter)
     }
-    let content = try await SCShareableContent.excludingDesktopWindows(
-      false, onScreenWindowsOnly: true)
+    let content: SCShareableContent
+    do {
+      content = try await SCShareableContent.excludingDesktopWindows(
+        false, onScreenWindowsOnly: true)
+      screenCaptureDeniedAt = nil
+    } catch {
+      screenCaptureDeniedAt = now
+      throw SightError.screenRecording
+    }
     guard
       let display = content.displays.first(where: { $0.displayID == wanted })
         ?? content.displays.first
@@ -1682,6 +1715,37 @@ enum MediaWatcher {
   }
 }
 
+private struct CaptionBubbleView: View {
+  let text: String
+  let timingMs: Int?
+  let maxWidth: CGFloat
+  var body: some View {
+    HStack(spacing: 9) {
+      Capsule()
+        .fill(Color.accentColor)
+        .frame(width: 3, height: 18)
+      VStack(alignment: .leading, spacing: 2) {
+        MarkdownInline(text)
+          .font(.system(size: 13.5, weight: .medium))
+          .foregroundStyle(.primary)
+          .lineLimit(3)
+          .multilineTextAlignment(.leading)
+          .fixedSize(horizontal: false, vertical: true)
+        if let ms = timingMs {
+          Text("· \(ms) ms")
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+      }
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 9)
+    .frame(maxWidth: maxWidth, alignment: .leading)
+    .fixedSize()
+    .glassEffect(.regular, in: .rect(cornerRadius: 18))
+  }
+}
+
 @MainActor final class CaptionOverlay {
   private var panel: NSPanel?
   private var fadeTask: Task<Void, Never>?
@@ -1696,7 +1760,7 @@ enum MediaWatcher {
   }
 
   func show(
-    _ text: String, timingMs: Int? = nil, persistent: Bool = false, below topAnchorY: CGFloat? = nil
+    _ text: String, timingMs: Int? = nil, persistent: Bool = false, avoid: CGRect? = nil
   ) {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, let screen = NSScreen.main ?? NSScreen.screens.first else {
@@ -1707,17 +1771,16 @@ enum MediaWatcher {
     fadeTask?.cancel()
 
     let area = screen.visibleFrame
-    let maxW: CGFloat = min(460, area.width - 40)
-    let display = String(trimmed.prefix(340))
-    let suffix = timingMs.map { "  · \($0) ms" } ?? ""
-    let full = display + suffix
+    let maxW: CGFloat = min(460, area.width - 48)
+    let display = String(trimmed.prefix(280))
 
     let p =
       panel
       ?? {
         let win = NSPanel(
           contentRect: CGRect(x: 0, y: 0, width: 320, height: 42),
-          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+          styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+          backing: .buffered, defer: false)
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = true
@@ -1725,55 +1788,35 @@ enum MediaWatcher {
         win.ignoresMouseEvents = true
         win.level = .floating
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        win.appearance = NSAppearance(named: .darkAqua)
         panel = win
         return win
       }()
 
-    let label = NSTextField(wrappingLabelWithString: full)
-    label.font = .systemFont(ofSize: 13.5, weight: .medium)
-    label.textColor = .white
-    label.maximumNumberOfLines = 4
-    label.lineBreakMode = .byTruncatingTail
-    label.preferredMaxLayoutWidth = maxW - 32
-    let fitted = label.fittingSize
-    let w = min(maxW, max(190, ceil(fitted.width) + 32))
-    let h = min(110, max(36, ceil(fitted.height) + 18))
+    let host = NSHostingView(
+      rootView: CaptionBubbleView(text: display, timingMs: timingMs, maxWidth: maxW))
+    let fitted = host.fittingSize
+    let w = min(maxW, max(160, ceil(fitted.width)))
+    let h = min(110, max(36, ceil(fitted.height)))
+    host.frame = CGRect(x: 0, y: 0, width: w, height: h)
+    p.contentView = host
 
-    let container = NSVisualEffectView(frame: CGRect(x: 0, y: 0, width: w, height: h))
-    container.material = .hudWindow
-    container.blendingMode = .behindWindow
-    container.state = .active
-    container.wantsLayer = true
-    container.layer?.cornerRadius = 17
-    container.layer?.masksToBounds = true
-    container.layer?.borderWidth = 0.75
-    container.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
-    container.layer?.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.07, blue: 0.13, alpha: 0.62).cgColor
-
-    let accent = NSView(frame: CGRect(x: 10, y: 10, width: 3, height: h - 20))
-    accent.wantsLayer = true
-    accent.layer?.cornerRadius = 1.5
-    accent.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.9).cgColor
-    container.addSubview(accent)
-
-    label.frame = CGRect(x: 20, y: 9, width: w - 30, height: h - 18)
-    container.addSubview(label)
-    p.contentView = container
-
-    let yTop = topAnchorY ?? (area.maxY - 56)
-    let frame = CGRect(
+    // Place cleanly at bottom-center (subtitle slot), away from the menu bar and Zip's top-right panel.
+    var frame = CGRect(
       x: round(area.midX - w / 2),
-      y: round(max(area.minY + 18, yTop - h)),
+      y: round(area.minY + 34),
       width: w,
       height: h)
+    if let avoid, !avoid.isEmpty, frame.insetBy(dx: -12, dy: -12).intersects(avoid) {
+      let leftX = max(area.minX + 18, avoid.minX - w - 18)
+      frame.origin.x = round(leftX)
+    }
     p.setFrame(frame, display: true)
     p.alphaValue = 1
     p.orderFrontRegardless()
 
     if !persistent {
       fadeTask = Task { @MainActor [weak self] in
-        try? await Task.sleep(for: .seconds(9))
+        try? await Task.sleep(for: .seconds(6))
         guard let self, !Task.isCancelled, let p = self.panel else { return }
         NSAnimationContext.runAnimationGroup(
           { ctx in

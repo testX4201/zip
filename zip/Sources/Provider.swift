@@ -221,4 +221,46 @@ struct Provider {
     }
     throw Problem.empty
   }
+  static func classify(
+    key: String, prompt: String, hasPhoto: Bool, session: URLSession = remote
+  ) async -> Bool {
+    guard !key.isEmpty else { return false }
+    let system =
+      "Route the user's macOS assistant request. Reply ONLY with 'AGENT' or 'CHAT'. "
+      + "Reply AGENT if answering accurately requires ANY of: live web search, current events/news/models/benchmarks/weather, "
+      + "viewing the screen/menu bar/open browser tabs/PDFs, controlling browser/apps/files/Reminders/Calendar/Slides/Docs, "
+      + "running shell/code/system diagnostics, generating or editing content in an app, or anything where a plain offline LLM might refuse or guess stale facts. "
+      + "Reply CHAT ONLY for self-contained general writing, brainstorming, translation, or timeless conceptual explanations that need zero live tools."
+    let userText = hasPhoto ? "[Image attached]\n\(prompt)" : prompt
+    var req = URLRequest(url: endpoint)
+    req.httpMethod = "POST"
+    req.timeoutInterval = 1.6
+    req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    let body: [String: Any] = [
+      "model": Model.fast1214.rawValue,
+      "max_tokens": 6,
+      "temperature": 0,
+      "stream": false,
+      "reasoning_effort": "none",
+      "messages": [
+        ["role": "system", "content": system],
+        ["role": "user", "content": String(userText.prefix(600))],
+      ],
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: body) else { return false }
+    req.httpBody = data
+    do {
+      let (respData, response) = try await session.data(for: req)
+      guard (response as? HTTPURLResponse)?.statusCode == 200,
+        let obj = try JSONSerialization.jsonObject(with: respData) as? [String: Any],
+        let choices = obj["choices"] as? [[String: Any]],
+        let msg = choices.first?["message"] as? [String: Any],
+        let text = msg["content"] as? String
+      else { return false }
+      return text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("AGENT")
+    } catch {
+      return false
+    }
+  }
 }

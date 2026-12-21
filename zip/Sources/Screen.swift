@@ -76,7 +76,6 @@ struct Attachment: View {
       if s.point != nil, shot.source != nil {
         HStack {
           Button("Show on Mac", systemImage: "scope") { s.highlight() }.buttonStyle(.glass)
-            .foregroundStyle(.white)
           Button("Click…", systemImage: "hand.tap") { s.press() }.buttonStyle(.glassProminent)
         }.disabled(s.working)
       } else {
@@ -84,8 +83,8 @@ struct Attachment: View {
           .foregroundStyle(.secondary)
       }
     }.padding(14).frame(maxWidth: .infinity, maxHeight: .infinity)
-      .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 21))
-      .overlay(RoundedRectangle(cornerRadius: 21).strokeBorder(.white.opacity(0.10)))
+      .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 21))
+      .overlay(RoundedRectangle(cornerRadius: 21).strokeBorder(.primary.opacity(0.10)))
   }
 }
 struct Dialogue: View {
@@ -126,12 +125,12 @@ struct Dialogue: View {
             s.mode = .point
             s.input = "14 Jan"
             s.liveEdit()
-          }.buttonStyle(.glass).foregroundStyle(.white)
+          }.buttonStyle(.glass)
           if s.isConnected {
             Button("Draft a reminder", systemImage: "envelope") {
               s.mode = .draft
               s.input = "Remind the client with the earliest unpaid invoice."
-            }.buttonStyle(.glass).foregroundStyle(.white)
+            }.buttonStyle(.glass)
           }
         }
       }

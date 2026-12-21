@@ -317,7 +317,7 @@ extension Snapshot {
 // the allowed tool schemas, never a destination, credential or HTTP header.
 extension Provider {
   private static let allowedTools: Set<String> = [
-    "desktop", "browser", "shell", "vision", "memory", "reflex", "caption", "reason",
+    "desktop", "browser", "shell", "vision", "memory", "reflex", "caption", "reason", "web_search",
   ]
   static func desktop(_ body: Packet, key: String, model: Model, session: URLSession) async throws
     -> Packet

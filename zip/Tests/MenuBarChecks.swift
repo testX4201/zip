@@ -168,6 +168,7 @@ extension Checks {
     panel.makeKeyAndOrderFront(nil)
     try await wait(50)
     s.connect("synthetic_secret_98765432", .flash, "Test")
+    s.liveTypingEnabled = true
     s.input = "write a sentence"
     try await wait(580)
     try await capture("live")
@@ -175,6 +176,7 @@ extension Checks {
     s.run()
     try await wait()
     precondition(s.turns.count == 1 && s.input == "")
+    s.liveTypingEnabled = false
     s.turns = [
       Turn(
         mode: .ask, question: "Which invoice is due first?",

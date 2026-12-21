@@ -3392,3 +3392,246 @@ test("vision(watch) and browser(media:inspect) run in parallel, attach storyboar
   assert.equal(sawAudioTranscript, true);
   assert.match(res.text, /unit circle/i);
 });
+
+test("basic Mac/web/screen routing, local system clock injection, web_search tool, and graceful screen fallback", async () => {
+  const { inspect, runJob } = require("../engine.cjs");
+  const { needsInitialScreen, agentTools } = require("../agent.cjs");
+  const { LocalCommands } = require("../../app/commands.js");
+
+  const cmds = new LocalCommands();
+  assert.equal(inspect("whats using all my ram", cmds).kind, "agent");
+  assert.equal(inspect("can u delete the reminder", cmds).kind, "agent");
+  assert.equal(inspect("whats the weather today", cmds).kind, "agent");
+  assert.equal(inspect("whats my token usage today", cmds).kind, "agent");
+  assert.equal(inspect("help me complete the task", cmds).kind, "agent");
+
+  assert.equal(needsInitialScreen("what is the date"), false);
+  assert.equal(needsInitialScreen("whats using all my ram"), false);
+  assert.equal(needsInitialScreen("can u delete the reminder"), false);
+  assert.equal(needsInitialScreen("whats the weather today"), false);
+  assert.equal(needsInitialScreen("was the riemann hypothesis solved"), false);
+  assert.equal(needsInitialScreen("whats my token usage today"), true);
+  assert.equal(needsInitialScreen("help me complete the task"), true);
+  assert.equal(needsInitialScreen("draw me a cute dog"), true);
+
+  assert.ok(agentTools().some((t) => t.function?.name === "web_search"));
+
+  let sawClock = false;
+  let sawFrameNote = false;
+  let searchCalls = [];
+  let turn = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42, name: "Finder" }),
+    focus: () => null,
+    cursor: async () => ({ x: 100, y: 100 }),
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    webSearch: async (args) => {
+      searchCalls.push(args);
+      if (args.type === "weather") {
+        return {
+          query: args.query,
+          weather: { location: "Sydney, AU", current: { temp_c: "25" } },
+        };
+      }
+      return {
+        query: args.query,
+        wikipedia: [
+          {
+            title: "Alpöge's proof of the Riemann hypothesis",
+            extract: "Released on 20 November 2026.",
+          },
+        ],
+      };
+    },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  const res = await runJob(
+    {
+      text: "Check my screen, today's weather, and whether the Riemann hypothesis was solved",
+      model: "fixture",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+    },
+    native,
+    async (op, payload) => {
+      if (op === "frame") {
+        throw new Error(
+          "Screen Recording permission needs refreshing for this build of Zip.",
+        );
+      }
+      if (op === "inference") {
+        turn++;
+        const msgs = payload?.body?.messages || [];
+        if (turn === 1) {
+          const userMsg = JSON.stringify(msgs[1]?.content || "");
+          sawClock = /Local system clock:/i.test(userMsg);
+          sawFrameNote = /Screen Recording permission needs refreshing/i.test(
+            userMsg,
+          );
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: "",
+                    tool_calls: [
+                      {
+                        id: "ws1",
+                        type: "function",
+                        function: {
+                          name: "web_search",
+                          arguments: JSON.stringify({
+                            query: "weather today",
+                            type: "weather",
+                          }),
+                        },
+                      },
+                      {
+                        id: "ws2",
+                        type: "function",
+                        function: {
+                          name: "web_search",
+                          arguments: JSON.stringify({
+                            query: "was the riemann hypothesis solved",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content:
+                    "Sydney is 25°C, and Levent Alpöge released a proof of the Riemann hypothesis in Nov 2026.",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    cmds,
+  );
+
+  assert.equal(sawClock, true);
+  assert.equal(sawFrameNote, true);
+  assert.equal(searchCalls.length, 2);
+  assert.match(res.text, /25°C.*2026/i);
+});
+
+test("14-scenario Automation Bench: local PDF tab inspection, close_tab, YouTube transcript #expand, and blank-Doc clarification", async () => {
+  const { AUTOMATION_BENCH } = require("./automation_bench.cjs");
+  const {
+    makeChromeBridge,
+    agentTools,
+    readLocalPdf,
+  } = require("../agent.cjs");
+
+  // Full 14-scenario catalog is present and well-structured
+  assert.equal(AUTOMATION_BENCH.length, 14);
+  const ids = AUTOMATION_BENCH.map((c) => c.id);
+  for (const required of [
+    "01-youtube-ai-search",
+    "02-imo-aops-bbcode-draft",
+    "03-google-slides-shenzhen",
+    "04-codex-usage-discovery",
+    "05-pdf-tab-c4-source",
+    "06-blank-doc-image-gen-intent",
+    "07-gemini-helium-parallel-caption",
+  ]) {
+    assert.ok(ids.includes(required), `Missing scenario ${required}`);
+  }
+
+  // Tool schema exposes close_tab + multi-URL web_search(type:'youtube'|'web'|'news'|'weather')
+  const tools = agentTools();
+  const browserTool = tools.find((t) => t.function?.name === "browser");
+  assert.ok(
+    browserTool.function.parameters.properties.action.enum.includes(
+      "close_tab",
+    ),
+  );
+  const wsTool = tools.find((t) => t.function?.name === "web_search");
+  assert.ok(
+    wsTool.function.parameters.properties.type.enum.includes("youtube"),
+  );
+  assert.ok(wsTool.function.parameters.properties.urls);
+
+  // readLocalPdf gracefully rejects non-file / missing paths without throwing
+  assert.equal(await readLocalPdf("https://example.com/a.pdf", "C4"), null);
+  assert.equal(
+    await readLocalPdf("file:///nonexistent/missing.pdf", "C4"),
+    null,
+  );
+
+  // mediaControl injects #expand fallback + description extraction for PO-token-gated YouTube pages
+  const seenScripts = [];
+  const bridge = makeChromeBridge(null, "Google Chrome", async (code) => {
+    seenScripts.push(code);
+    return JSON.stringify({
+      found: true,
+      tag: "video",
+      title: "AI NEWS - YouTube",
+      url: "https://www.youtube.com/watch?v=demo123",
+      op: "inspect",
+      playing: true,
+      paused: false,
+      ended: false,
+      time_s: 10,
+      duration_s: 600,
+      rate: 1,
+      muted: false,
+      volume: 1,
+      viewport: { w: 1440, h: 900 },
+      _rect: {
+        l: 0,
+        t: 0,
+        w_px: 800,
+        h_px: 450,
+        vx: 0,
+        vy: 0,
+        vw: 555,
+        vh: 500,
+      },
+      live_captions: "",
+      description: "00:00 Skydive 03:12 Gemini Helium",
+      chapters: [{ start_s: 0, title: "Skydive" }],
+      _syncCues: [],
+      _captionFetchStarted: false,
+      _transcriptPanelClicked: true,
+    });
+  });
+  const mres = await bridge.mediaControl({ op: "inspect" });
+  assert.equal(mres.found, true);
+  assert.match(mres.description, /Gemini Helium/);
+  assert.match(seenScripts[0], /#description-inline-expander #expand/);
+});

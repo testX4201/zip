@@ -85,7 +85,24 @@ extension Session {
         failure = ""
         route = isCommand ? (reply["description"] as? String ?? "Desktop command") : ""
         if !isCommand {
-          if submit { runOrdinary() } else { answerLive() }
+          if submit {
+            if trust == .auto && isConnected && intent == .ask && !live.active {
+              startEngine(q, kind: "agent")
+            } else if trust == .smart && isConnected && intent == .ask && !live.active {
+              let needsAgent = await Provider.classify(
+                key: key, prompt: q, hasPhoto: photo != nil, session: transport)
+              guard !Task.isCancelled else { return }
+              if needsAgent {
+                startEngine(q, kind: "agent")
+              } else {
+                runOrdinary()
+              }
+            } else {
+              runOrdinary()
+            }
+          } else {
+            answerLive()
+          }
           return
         }
         live.clear()
@@ -138,7 +155,7 @@ extension Session {
     }
     stepCount = 0
     hudText = kind == "agent" ? "Looking…" : "Preparing…"
-    hudActive = kind == "agent" && selectedTrust == "auto"
+    hudActive = false
     let token = UUID()
     engineTurn = token
     current = q
@@ -147,9 +164,8 @@ extension Session {
     failure = ""
     info = ""
     point = nil
-    stream = kind == "agent" ? "Working autonomously…" : "Preparing local command…"
+    stream = kind == "agent" ? "Working…" : "Preparing local command…"
     let startedAt = ProcessInfo.processInfo.systemUptime
-    if hudActive { enterHUD?(nil) }
     task = Task { @MainActor in
       defer {
         if engineTurn == token {
@@ -195,6 +211,7 @@ extension Session {
                 self.stepCount = max(self.stepCount, Int(step))
               }
             case "pulse":
+              if selectedTrust == "auto" && !self.hudActive { self.enterHUD?(nil) }
               if let x = (packet["x"] as? NSNumber)?.doubleValue,
                 let y = (packet["y"] as? NSNumber)?.doubleValue
               {
@@ -207,6 +224,7 @@ extension Session {
                   penDown: packet["pen_down"] as? Bool ?? false)
               }
             case "cursor":
+              if selectedTrust == "auto" && !self.hudActive { self.enterHUD?(nil) }
               if let sx = (packet["screen_x"] as? NSNumber)?.doubleValue,
                 let sy = (packet["screen_y"] as? NSNumber)?.doubleValue
               {
@@ -219,10 +237,13 @@ extension Session {
                   penDown: packet["pen_down"] as? Bool ?? false)
               }
             case "caption":
-              if self.captionsEnabled, let text = packet["text"] as? String, !text.isEmpty {
+              if self.captionsEnabled,
+                let text = packet["text"] as? String, !text.isEmpty
+              {
                 let isFinal = packet["final"] as? Bool ?? false
                 let elapsed = isFinal ? Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000) : nil
-                self.captions.show(text, timingMs: elapsed, persistent: !isFinal)
+                let avoid = self.window?.isVisible == true ? self.window?.frame : nil
+                self.captions.show(text, timingMs: elapsed, persistent: !isFinal, avoid: avoid)
               }
             case "memory":
               if let mem = packet["memory"] as? [String: Any] {
@@ -250,7 +271,7 @@ extension Session {
             mode: .ask, question: q, answer: answer, timing: elapsedMs,
             local: result["local"] as? Bool ?? false))
         if turns.count > 20 { turns.removeFirst() }
-        if captionsEnabled, !answer.isEmpty {
+        if captionsEnabled, !answer.isEmpty, window?.isVisible != true {
           captions.show(answer, timingMs: elapsedMs, persistent: false)
         }
         if speakReplies, !answer.isEmpty { speaker.speak(answer) }
@@ -348,9 +369,51 @@ extension Session {
       guard let mark = m["mark"] as? Packet else { throw Problem.malformed }
       guide.mark(mark, source: source)
       return true
+    case "frame":
+      if source == nil {
+        let maxDim = CGFloat(m["max_dim"] as? Int ?? 1152)
+        let quality = CGFloat(m["quality"] as? Double ?? 0.68)
+        var roiRect: CGRect?
+        if let roi = m["roi"] as? Packet, let rw = roi["w"] as? Double, let rh = roi["h"] as? Double,
+          rw > 1, rh > 1
+        {
+          roiRect = CGRect(
+            x: roi["x"] as? Double ?? 0, y: roi["y"] as? Double ?? 0, width: rw, height: rh)
+        }
+        let fresh = try await Snapshot.captureDisplay(maxDim: maxDim, quality: quality, roi: roiRect)
+        try Task.checkCancellation()
+        if roiRect == nil { replacePreview(fresh) }
+        return "data:image/jpeg;base64," + fresh.jpeg.base64EncodedString()
+      }
+    case "watch":
+      if source == nil {
+        let dur = (m["duration_s"] as? NSNumber)?.doubleValue ?? 5.0
+        let frames = (m["frames"] as? NSNumber)?.intValue ?? 6
+        let listen = m["listen"] as? Bool ?? true
+        let maxDim = CGFloat((m["max_dim"] as? NSNumber)?.doubleValue ?? 1440)
+        let quality = CGFloat((m["quality"] as? NSNumber)?.doubleValue ?? 0.72)
+        var roiRect: CGRect?
+        if let roi = m["roi"] as? Packet, let rw = roi["w"] as? Double, let rh = roi["h"] as? Double,
+          rw > 1, rh > 1
+        {
+          roiRect = CGRect(
+            x: roi["x"] as? Double ?? 0, y: roi["y"] as? Double ?? 0, width: rw, height: rh)
+        }
+        let fresh = try await Snapshot.captureDisplay(maxDim: 1152, quality: 0.68)
+        guard let target = fresh.source else { throw SightError.screenRecording }
+        return try await MediaWatcher.watch(
+          duration: dur, frames: frames, listen: listen, roi: roiRect, maxDim: maxDim,
+          quality: quality, target: target
+        ) { [weak self] msg in
+          self?.cursor.setStatus(msg)
+          self?.hudText = msg
+        }
+      }
     default: break
     }
-    guard let source else { throw SightError.window }
+    guard let source else {
+      throw CGPreflightScreenCaptureAccess() ? SightError.window : SightError.screenRecording
+    }
     try source.check()
     switch op {
     case "activate":

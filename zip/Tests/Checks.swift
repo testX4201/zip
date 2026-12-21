@@ -186,11 +186,17 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
     conf.protocolClasses = [FixtureServer.self]
     s.transport = URLSession(configuration: conf)
     s.connect(sandboxKey, .flash, "Synthetic")
+    precondition(!s.liveTypingEnabled)
+    precondition(Session.looksLikeRefusal("I don't have access to your Mac's Reminders app."))
+    precondition(Session.looksLikeRefusal("It looks like your message got cut off — what can I help with?"))
+    precondition(!Session.looksLikeRefusal("Today is Monday, December 21, 2026."))
+    s.liveTypingEnabled = true
     s.input = "draft an invoice reminder"
     s.liveEdit()
     try await Task.sleep(for: .milliseconds(1100))
     precondition(s.intent == .draft && s.live.preview == "Hello Leto." && s.live.sent == 1)
     s.run()
+    s.liveTypingEnabled = false
     precondition(s.editing == "Hello Leto." && s.turns.count == 1)
     precondition(Compose.route(.ask, "point to the invoice", attached: true) == .point)
     s.input = "why is this late?"
