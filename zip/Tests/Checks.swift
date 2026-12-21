@@ -413,7 +413,65 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
         targetID: 123, targetPID: chromePID, point: nil, ownPID: fakeOwnPID,
         windowList: chromeFullscreenWindows, clickThroughIDs: ignoredIDs),
       "Scroll without explicit point must NOT be obstructed by same-app fullscreen toolbar windows")
-    print("PASS  Click-through cursor verify, fullscreen Chrome split-window guard, and NativePointer math")
+    // 120Hz ReflexEngine BGRA color trigger & bullseye centroid checks
+    var greenBuf = [UInt8](repeating: 0, count: 64 * 64 * 4)
+    for i in 0..<(64 * 64) {
+      greenBuf[i * 4] = 106  // B
+      greenBuf[i * 4 + 1] = 219  // G
+      greenBuf[i * 4 + 2] = 75  // R
+      greenBuf[i * 4 + 3] = 255  // A
+    }
+    let avgGreen = greenBuf.withUnsafeBufferPointer {
+      ReflexEngine.sampleAverageRGB(bgra: $0.baseAddress!, width: 64, height: 64, bytesPerRow: 64 * 4)
+    }
+    precondition(
+      avgGreen != nil && ReflexEngine.isGreenTrigger(r: avgGreen!.r, g: avgGreen!.g, b: avgGreen!.b),
+      "ReflexEngine must detect Human Benchmark green (#4bdb6a) in BGRA buffer")
+    var aimBuf = [UInt8](repeating: 0, count: 160 * 120 * 4)
+    for y in 0..<120 {
+      for x in 0..<160 {
+        let o = (y * 160 + x) * 4
+        let isTarget = (x - 110) * (x - 110) + (y - 75) * (y - 75) <= 10 * 10
+        aimBuf[o] = isTarget ? 255 : 209  // B (#2b87d1 blue arena vs white target)
+        aimBuf[o + 1] = isTarget ? 255 : 135  // G
+        aimBuf[o + 2] = isTarget ? 255 : 43  // R
+        aimBuf[o + 3] = 255
+      }
+    }
+    let aimPt = aimBuf.withUnsafeBufferPointer {
+      ReflexEngine.findBrightTargetCentroid(
+        bgra: $0.baseAddress!, width: 160, height: 120, bytesPerRow: 160 * 4)
+    }
+    precondition(
+      aimPt != nil && abs(aimPt!.x - 110.0 / 160.0) < 0.04 && abs(aimPt!.y - 75.0 / 120.0) < 0.04,
+      "ReflexEngine must locate white bullseye centroid on blue arena in BGRA buffer")
+    // Motion-aware PixelSettle tile diff & persistent-video mask checks
+    let settlePrev = [UInt8](repeating: 40, count: 160 * 90)
+    var settleCur = settlePrev
+    for y in 0..<10 {
+      for x in 0..<10 { settleCur[y * 160 + x] = 200 }  // tile 0 changed
+    }
+    let changed = PixelSettle.changedTiles(prev: settlePrev, cur: settleCur, width: 160, height: 90)
+    precondition(changed == Set([0]), "PixelSettle must detect changed tile 0")
+    let masked = PixelSettle.maskPersistentMotion(tiles: changed, counts: [0: 5], samples: 10)
+    precondition(masked.isEmpty, "PixelSettle must mask persistent motion tiles (e.g. playing video)")
+    // Freefall session-chord safety guard (Lock / Log Out / Force Quit refused; Cmd+A / Cmd+V allowed)
+    precondition(
+      NativePointer.isRefusedSessionChord(keyCode: 12, flags: [.maskCommand, .maskControl]),
+      "Ctrl+Cmd+Q must be refused")
+    precondition(
+      NativePointer.isRefusedSessionChord(keyCode: 12, flags: [.maskCommand, .maskShift]),
+      "Cmd+Shift+Q must be refused")
+    precondition(
+      NativePointer.isRefusedSessionChord(keyCode: 53, flags: [.maskCommand, .maskAlternate]),
+      "Cmd+Option+Escape must be refused")
+    precondition(
+      !NativePointer.isRefusedSessionChord(keyCode: 0, flags: [.maskCommand]),
+      "Cmd+A must be allowed")
+    precondition(
+      !NativePointer.isRefusedSessionChord(keyCode: 9, flags: [.maskCommand]),
+      "Cmd+V must be allowed")
+    print("PASS  Click-through cursor verify, fullscreen Chrome split-window guard, 120Hz ReflexEngine BGRA, PixelSettle & Freefall session-chord guard")
     try await checkMenu(s)
     if CommandLine.arguments.contains("--render") {
       try await render(s, "home", dark: false)

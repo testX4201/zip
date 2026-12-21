@@ -121,7 +121,7 @@ struct ActionHUD: View {
             .font(.system(size: 12.5, weight: .medium)).foregroundStyle(.primary).lineLimit(1)
             .truncationMode(.tail)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .animation(.easeInOut(duration: 0.16), value: s.hudText)
+            .transaction { $0.animation = nil }
           if s.stepCount > 0 {
             Text("\(s.stepCount)").font(.caption2.weight(.semibold)).monospacedDigit()
               .contentTransition(.numericText())

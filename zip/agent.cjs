@@ -1180,7 +1180,7 @@ function makeChromeBridge(
             activate
           end if
           repeat waitSteps times
-            delay 0.15
+            delay 0.08
             if loading of t is false then exit repeat
           end repeat
           set preview to ""
@@ -1892,27 +1892,73 @@ function makeChromeBridge(
       const doSubmit = ${Boolean(submit || enter)};
       const target = document.activeElement && document.activeElement !== document.body ? document.activeElement : document.body;
       const SPECIAL = { backspace: ["Backspace", 8], tab: ["Tab", 9], enter: ["Enter", 13], return: ["Enter", 13], escape: ["Escape", 27], esc: ["Escape", 27], space: ["Space", 32], pageup: ["PageUp", 33], pagedown: ["PageDown", 34], end: ["End", 35], home: ["Home", 36], arrowleft: ["ArrowLeft", 37], arrowup: ["ArrowUp", 38], arrowright: ["ArrowRight", 39], arrowdown: ["ArrowDown", 40], delete: ["Delete", 46] };
-      const fire = (key, code, keyCode) => {
-        const charCode = key.length === 1 ? key.charCodeAt(0) : 0;
-        const init = { key, code, keyCode, which: keyCode, charCode, bubbles: true, cancelable: true, composed: true };
+      const MOD_NAMES = new Set(["cmd", "command", "meta", "super", "ctrl", "control", "alt", "option", "opt", "shift"]);
+      const fire = (key, code, keyCode, mods = {}) => {
+        const hasMod = Boolean(mods.metaKey || mods.ctrlKey || mods.altKey);
+        const charCode = !hasMod && key.length === 1 ? key.charCodeAt(0) : 0;
+        const init = {
+          key,
+          code,
+          keyCode,
+          which: keyCode,
+          charCode,
+          metaKey: Boolean(mods.metaKey),
+          ctrlKey: Boolean(mods.ctrlKey),
+          altKey: Boolean(mods.altKey),
+          shiftKey: Boolean(mods.shiftKey),
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        };
         target.dispatchEvent(new KeyboardEvent("keydown", init));
-        if (key.length === 1) target.dispatchEvent(new KeyboardEvent("keypress", init));
+        if (!hasMod && key.length === 1) target.dispatchEvent(new KeyboardEvent("keypress", init));
         target.dispatchEvent(new KeyboardEvent("keyup", init));
       };
       const normSpecial = (raw) => {
         const stripped = raw.startsWith("{") && raw.endsWith("}") ? raw.slice(1, -1) : raw;
         return SPECIAL[stripped.toLowerCase()] || null;
       };
+      const parseChord = (raw) => {
+        if (!raw || typeof raw !== "string" || !raw.includes("+")) return null;
+        const parts = raw.split("+").map((p) => p.trim()).filter(Boolean);
+        if (parts.length < 2) return null;
+        const mods = { metaKey: false, ctrlKey: false, altKey: false, shiftKey: false };
+        const rest = [];
+        for (const p of parts) {
+          const lp = p.toLowerCase();
+          if (lp === "cmd" || lp === "command" || lp === "meta" || lp === "super") mods.metaKey = true;
+          else if (lp === "ctrl" || lp === "control") mods.ctrlKey = true;
+          else if (lp === "alt" || lp === "option" || lp === "opt") mods.altKey = true;
+          else if (lp === "shift") mods.shiftKey = true;
+          else rest.push(p);
+        }
+        if (!(mods.metaKey || mods.ctrlKey || mods.altKey || mods.shiftKey) || rest.length !== 1) return null;
+        return { key: rest[0], mods };
+      };
       const tokens = keyList && keyList.length
         ? keyList
-        : (normSpecial(str.trim())
+        : (parseChord(str.trim()) || normSpecial(str.trim())
             ? [str.trim()]
             : (str.match(/\\{(?:Backspace|Tab|Enter|Return|Escape|Esc|Space|PageUp|PageDown|End|Home|ArrowLeft|ArrowUp|ArrowRight|ArrowDown|Delete)\\}|\\b(?:Backspace|Tab|Enter|Return|Escape|PageUp|PageDown|End|Home|ArrowLeft|ArrowUp|ArrowRight|ArrowDown|Delete)\\b|./gi) || []));
       const hasSpecial = tokens.some((t) => {
+        if (parseChord(t)) return true;
         const s = t.startsWith("{") && t.endsWith("}") ? t.slice(1, -1) : t;
         return Boolean(SPECIAL[s.toLowerCase()]) && (t.startsWith("{") || t.length > 1);
       });
       for (const rawTok of tokens) {
+        const chord = parseChord(rawTok);
+        if (chord) {
+          const sp = normSpecial(chord.key);
+          if (sp) {
+            fire(sp[0] === "Space" ? " " : sp[0], sp[0], sp[1], chord.mods);
+          } else if (chord.key.length === 1) {
+            const up = chord.key.toUpperCase();
+            const kc = up.charCodeAt(0);
+            const code = /^[A-Z]$/.test(up) ? "Key" + up : /^[0-9]$/.test(chord.key) ? "Digit" + chord.key : chord.key === " " ? "Space" : chord.key;
+            fire(chord.mods.shiftKey ? up : chord.key.toLowerCase(), code, kc, chord.mods);
+          }
+          continue;
+        }
         const sp = normSpecial(rawTok);
         if (sp && (rawTok.startsWith("{") || rawTok.length > 1)) {
           fire(sp[0] === "Space" ? " " : sp[0], sp[0], sp[1]);
@@ -1982,10 +2028,131 @@ function makeChromeBridge(
         ? queryInputDeep(sel)
         : (document.activeElement && document.activeElement !== document.body && isVisibleInput(document.activeElement)
             ? document.activeElement
-            : queryInputDeep('.mq-editable-field,math-field,[role=dialog] input,[role=dialog] textarea,.modal.show input,.cm-content,[contenteditable=true],textarea,input'));
+            : queryInputDeep('.mq-editable-field,math-field,[role=dialog] input,[role=dialog] textarea,.modal.show input,.cm-content,.ace_editor,.monaco-editor,.kix-appview-editor,[contenteditable=true],textarea,input'));
+      const opaqueDocs = !el
+        ? (queryInputDeep('.kix-appview-editor,.kix-page-paginated,canvas.kix-canvas-tile-content') || null)
+        : ((el.closest && el.closest('.kix-appview-editor')) || (typeof el.className === 'string' && /kix-/.test(el.className)) ? el : null);
+      if (opaqueDocs) {
+        const r = opaqueDocs.getBoundingClientRect ? opaqueDocs.getBoundingClientRect() : { left: 200, top: 200, width: 600, height: 400 };
+        const rawTop = Math.round((window.outerHeight || 0) - (window.innerHeight || 0));
+        const chrome_top = rawTop >= 0 && rawTop <= 220 ? rawTop : 88;
+        const rawLeft = Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2);
+        const chrome_left = rawLeft >= 0 && rawLeft <= 40 ? rawLeft : 0;
+        return {
+          typed: false,
+          needs_native_paste: true,
+          reason: "google_docs_canvas",
+          cx: Math.round(r.left + Math.min(r.width * 0.5, 360)),
+          cy: Math.round(r.top + Math.min(r.height * 0.35, 220)),
+          chrome_top,
+          chrome_left,
+          wx: Number.isFinite(window.screenX) ? window.screenX : null,
+          wy: Number.isFinite(window.screenY) ? window.screenY : null,
+          iw: window.innerWidth || 0,
+          ih: window.innerHeight || 0,
+          ow: window.outerWidth || 0,
+          oh: window.outerHeight || 0,
+        };
+      }
       if (!el) return { typed: false, error: "Input element not found" };
       const mqEl = (el.matches && el.matches(".mq-editable-field")) ? el : (el.closest ? el.closest(".mq-editable-field") : null);
       const mlEl = el.tagName === "MATH-FIELD" ? el : (el.closest ? el.closest("math-field") : null);
+      const findCm6View = (node) => {
+        const checkObj = (obj) => {
+          if (!obj || typeof obj !== "object") return null;
+          if (obj.state && obj.state.doc && typeof obj.dispatch === "function") return obj;
+          if (obj.view && obj.view.state && obj.view.state.doc && typeof obj.view.dispatch === "function") return obj.view;
+          return null;
+        };
+        const candidates = [];
+        let cur = node;
+        for (let i = 0; cur && i < 6; i++) {
+          candidates.push(cur);
+          cur = cur.parentElement;
+        }
+        const ed = node.closest ? node.closest(".cm-editor") : null;
+        if (ed && !candidates.includes(ed)) candidates.push(ed);
+        const content = ed && ed.querySelector ? ed.querySelector(".cm-content") : null;
+        if (content && !candidates.includes(content)) candidates.unshift(content);
+        for (const c of candidates) {
+          const direct = checkObj(c.cmView) || checkObj(c.cmTile) || checkObj(c.view) || checkObj(c.editorView);
+          if (direct) return { view: direct, hostEl: c };
+          try {
+            for (const k of Object.keys(c)) {
+              const v = c[k];
+              const found = checkObj(v);
+              if (found) return { view: found, hostEl: c };
+            }
+          } catch {}
+        }
+        return null;
+      };
+      const cm6 = findCm6View(el);
+      if (cm6 && cm6.view) {
+        const view = cm6.view;
+        if (typeof view.focus === "function") view.focus();
+        const docLen = view.state.doc.length;
+        if (doReplace) {
+          view.dispatch({ changes: { from: 0, to: docLen, insert: val }, selection: { anchor: val.length } });
+        } else {
+          const mainSel = view.state.selection && view.state.selection.main ? view.state.selection.main : { from: docLen, to: docLen };
+          view.dispatch({ changes: { from: mainSel.from, to: mainSel.to, insert: val }, selection: { anchor: mainSel.from + val.length } });
+        }
+        const newDoc = String(view.state.doc.toString());
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+        const rawTop = Math.round((window.outerHeight || 0) - (window.innerHeight || 0));
+        const chrome_top = rawTop >= 0 && rawTop <= 220 ? rawTop : 88;
+        const rawLeft = Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2);
+        const chrome_left = rawLeft >= 0 && rawLeft <= 40 ? rawLeft : 0;
+        return {
+          typed: true,
+          tag: "codemirror6",
+          method: "codemirror6",
+          length: val.length,
+          doc_length: newDoc.length,
+          lines: view.state.doc.lines || newDoc.split("\\n").length,
+          cx: r.width > 1 ? Math.round(r.left + Math.min(r.width / 2, 180)) : null,
+          cy: r.height > 1 ? Math.round(r.top + Math.min(r.height / 2, 48)) : null,
+          chrome_top,
+          chrome_left,
+          wx: Number.isFinite(window.screenX) ? window.screenX : null,
+          wy: Number.isFinite(window.screenY) ? window.screenY : null,
+          iw: window.innerWidth || 0,
+          ih: window.innerHeight || 0,
+          ow: window.outerWidth || 0,
+          oh: window.outerHeight || 0,
+          preview: newDoc.slice(0, 240)
+        };
+      }
+      const aceHost = el.closest ? el.closest(".ace_editor") : null;
+      if (aceHost && aceHost.env && aceHost.env.editor) {
+        const ed = aceHost.env.editor;
+        if (typeof ed.focus === "function") ed.focus();
+        if (doReplace && typeof ed.setValue === "function") ed.setValue(val, 1);
+        else if (typeof ed.insert === "function") ed.insert(val);
+        const newDoc = typeof ed.getValue === "function" ? String(ed.getValue()) : val;
+        const r = aceHost.getBoundingClientRect ? aceHost.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+        return {
+          typed: true,
+          tag: "ace",
+          method: "ace",
+          length: val.length,
+          doc_length: newDoc.length,
+          cx: r.width > 1 ? Math.round(r.left + Math.min(r.width / 2, 180)) : null,
+          cy: r.height > 1 ? Math.round(r.top + Math.min(r.height / 2, 48)) : null,
+          preview: newDoc.slice(0, 240)
+        };
+      }
+      const monacoHost = el.closest ? el.closest(".monaco-editor") : null;
+      if (monacoHost && window.monaco && window.monaco.editor && typeof window.monaco.editor.getModels === "function") {
+        const models = window.monaco.editor.getModels();
+        if (models && models[0] && typeof models[0].setValue === "function") {
+          const prev = typeof models[0].getValue === "function" ? models[0].getValue() : "";
+          models[0].setValue(doReplace ? val : prev + val);
+          const newDoc = models[0].getValue();
+          return { typed: true, tag: "monaco", method: "monaco", length: val.length, doc_length: newDoc.length, preview: newDoc.slice(0, 240) };
+        }
+      }
       let method = "value";
       let preview = "";
       if (mqEl && window.MathQuill) {
@@ -2072,8 +2239,31 @@ function makeChromeBridge(
         if (pasted) {
           method = "paste";
         } else {
+          const inserted = document.execCommand("insertText", false, val);
+          const afterText = el.innerText || "";
+          if (!inserted && afterText === beforeText && val.length > 0) {
+            const r2 = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+            const rawTop2 = Math.round((window.outerHeight || 0) - (window.innerHeight || 0));
+            const chrome_top2 = rawTop2 >= 0 && rawTop2 <= 220 ? rawTop2 : 88;
+            const rawLeft2 = Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2);
+            const chrome_left2 = rawLeft2 >= 0 && rawLeft2 <= 40 ? rawLeft2 : 0;
+            return {
+              typed: false,
+              needs_native_paste: true,
+              reason: "dom_insert_ignored",
+              cx: r2.width > 1 ? Math.round(r2.left + Math.min(r2.width / 2, 180)) : null,
+              cy: r2.height > 1 ? Math.round(r2.top + Math.min(r2.height / 2, 48)) : null,
+              chrome_top: chrome_top2,
+              chrome_left: chrome_left2,
+              wx: Number.isFinite(window.screenX) ? window.screenX : null,
+              wy: Number.isFinite(window.screenY) ? window.screenY : null,
+              iw: window.innerWidth || 0,
+              ih: window.innerHeight || 0,
+              ow: window.outerWidth || 0,
+              oh: window.outerHeight || 0,
+            };
+          }
           method = "execCommand";
-          document.execCommand("insertText", false, val);
         }
       }
       if (doSubmit) {
@@ -3602,7 +3792,7 @@ function agentTools() {
       function: {
         name: "browser",
         description:
-          "Direct fast browser control across Google Chrome, Safari, Arc, Brave, Edge, and Vivaldi (auto-detects active browser, or pass `browser:'safari'|'chrome'`): list_tabs, switch_tab (by index or title/url query, returns page text + inputs/buttons/links!), open_url (waits for ready & returns text + inputs/buttons/links!), batch (execute up to 8 chained browser steps in ONE turn!), close_tab, focus, wait, read_page (full text + controls/modals + CSS selectors + desktop_x/y/roi), click (CSS selector, selectors[], or text; clicks up to 50), type (input/textarea/CodeMirror/contenteditable with optional replace & submit), keys, or eval_js (synchronous DevTools-style JS — inspect DOM, Shadow DOM, SVG/canvas state, performance resources, localStorage, or run fast in-page automations; do not return Promises).",
+          "Direct fast browser control across Google Chrome, Safari, Arc, Brave, Edge, and Vivaldi (auto-detects active browser, or pass `browser:'safari'|'chrome'`): list_tabs, switch_tab (by index or title/url query), open_url, search_and_open (sub-second web search + immediately open top result!), scroll (smooth DOM scroll dy/dx or to:'top'|'bottom'), wait_for (50ms poll for selector/text/url_contains), batch (plan & chain up to 12 sequential workflow steps like [search_and_open, wait_for, scroll, click, type] in ONE sub-second turn!), close_tab, focus, wait, read_page, click, type (native CodeMirror 6 / Ace / Monaco / MathQuill / MathLive / Google Docs clipboard fallback), keys (supports modifier chords like 'cmd+a', 'cmd+z'), media, or eval_js.",
         parameters: {
           type: "object",
           properties: {
@@ -3626,6 +3816,9 @@ function agentTools() {
                 "list_tabs",
                 "switch_tab",
                 "open_url",
+                "search_and_open",
+                "scroll",
+                "wait_for",
                 "reload",
                 "batch",
                 "close_tab",
@@ -3642,7 +3835,7 @@ function agentTools() {
             steps: {
               type: "array",
               description:
-                "For action:'batch': up to 8 sequential browser actions executed in a single turn (stops on first error).",
+                "For action:'batch': up to 12 sequential browser workflow steps executed in a single turn without intermediate LLM round-trips (stops on first error).",
               items: {
                 type: "object",
                 properties: {
@@ -3651,6 +3844,9 @@ function agentTools() {
                     enum: [
                       "switch_tab",
                       "open_url",
+                      "search_and_open",
+                      "scroll",
+                      "wait_for",
                       "reload",
                       "close_tab",
                       "focus",
@@ -3665,13 +3861,20 @@ function agentTools() {
                   },
                   index: { type: "integer" },
                   query: { type: "string" },
+                  domain: { type: "string" },
                   url: { type: "string" },
+                  url_contains: { type: "string" },
                   reuse: { type: "boolean" },
                   focus: { type: "boolean" },
                   wait_ms: { type: "integer" },
+                  timeout_ms: { type: "integer" },
+                  dy: { type: "number" },
+                  dx: { type: "number" },
+                  to: { type: "string", enum: ["top", "bottom"] },
                   selector: { type: "string" },
                   selectors: { type: "array", items: { type: "string" } },
                   text: { type: "string" },
+                  keys: { type: "array", items: { type: "string" } },
                   replace: { type: "boolean" },
                   submit: { type: "boolean" },
                   enter: { type: "boolean" },
@@ -3698,10 +3901,16 @@ function agentTools() {
             },
             index: { type: "integer" },
             query: { type: "string" },
+            domain: { type: "string" },
             url: { type: "string" },
+            url_contains: { type: "string" },
             reuse: { type: "boolean" },
             focus: { type: "boolean" },
             wait_ms: { type: "integer" },
+            timeout_ms: { type: "integer" },
+            dy: { type: "number" },
+            dx: { type: "number" },
+            to: { type: "string", enum: ["top", "bottom"] },
             selector: { type: "string" },
             selectors: {
               type: "array",
@@ -3711,6 +3920,7 @@ function agentTools() {
             },
             clicks: { type: "integer" },
             text: { type: "string" },
+            keys: { type: "array", items: { type: "string" } },
             replace: { type: "boolean" },
             submit: { type: "boolean" },
             op: {
@@ -3895,6 +4105,70 @@ function agentTools() {
     {
       type: "function",
       function: {
+        name: "paste_diagram",
+        description:
+          "Generate and paste a clean auto-laid-out diagram (flowchart, architecture, mindmap) or chart (bar/line/pie) in ONE call instead of drawing boxes manually. Auto-detects Excalidraw (pastes editable excalidraw/clipboard JSON!), draw.io (pastes editable mxGraphModel XML!), or Google Docs/Slides/Keynote/Notes (renders Retina PNG and pastes via clipboard!).",
+        parameters: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            direction: { type: "string", enum: ["auto", "right", "down"] },
+            format: {
+              type: "string",
+              enum: ["auto", "excalidraw", "drawio", "png"],
+              description: "Default 'auto' detects Excalidraw/draw.io vs PNG.",
+            },
+            nodes: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  label: { type: "string" },
+                  shape: { type: "string", enum: ["box", "round", "diamond"] },
+                  group: { type: "string" },
+                },
+                required: ["label"],
+              },
+            },
+            edges: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  from: { type: "string" },
+                  to: { type: "string" },
+                  label: { type: "string" },
+                },
+                required: ["from", "to"],
+              },
+            },
+            chart: {
+              type: "object",
+              description:
+                "Optional data chart instead of nodes/edges: { type:'bar'|'line'|'pie', labels:[...], series:[{name, values:[...]}] }",
+              properties: {
+                type: { type: "string", enum: ["bar", "line", "pie"] },
+                labels: { type: "array", items: { type: "string" } },
+                series: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: {
+                      name: { type: "string" },
+                      values: { type: "array", items: { type: "number" } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
         name: "caption",
         description:
           "Show a concise live on-screen caption/commentary to the user while continuing to work.",
@@ -3910,6 +4184,157 @@ function agentTools() {
   ];
 }
 
+const {
+  layoutDiagram,
+  diagramToExcalidraw,
+  diagramToDrawio,
+  diagramToSvg,
+  chartToSvg,
+} = require("./diagram.cjs");
+
+// Per-app user notes (inspired by Freefall's app_notes.py): optional ~/.zip/app-notes.json
+// { "version": 1, "apps": { "Overleaf": ["Use amsmath and amsthm"], "Mail": ["Sign with Best, Grace"] } }
+function loadAppNotes(appName, notesPath = null) {
+  if (!appName || typeof appName !== "string") return [];
+  const p = notesPath || path.join(os.homedir(), ".zip", "app-notes.json");
+  try {
+    if (!fs.existsSync(p)) return [];
+    const raw = JSON.parse(fs.readFileSync(p, "utf8"));
+    const apps = raw && typeof raw === "object" ? raw.apps : null;
+    if (!apps || typeof apps !== "object") return [];
+    const norm = (s) =>
+      String(s || "")
+        .trim()
+        .toLowerCase()
+        .replace(/\.(?:app|exe)$/i, "")
+        .trim();
+    const targetKey = norm(appName);
+    if (!targetKey) return [];
+    for (const [k, lines] of Object.entries(apps).slice(0, 10)) {
+      if (norm(k) === targetKey && Array.isArray(lines)) {
+        return lines
+          .map((l) => String(l || "").trim())
+          .filter(Boolean)
+          .slice(0, 5)
+          .map((l) => l.slice(0, 200));
+      }
+    }
+  } catch {}
+  return [];
+}
+
+// Deterministic answer sanity check (ported from Nyx's answer_check.py):
+// catches reversed price comparisons ("$120 is cheaper than $90") and missing numeric differences.
+function checkAnswerSanity(text, goal = "") {
+  const s = String(text || "");
+  if (!s.trim()) return [];
+  const issues = [];
+  const cmpRx =
+    /\$(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:[^$.]{0,24}?)\b(?:(cheaper|less|lower)|(more\s+expensive|higher|pricier|greater))\s+than\s+(?:[^$.]{0,36}?)\$(\d+(?:,\d{3})*(?:\.\d+)?)/gi;
+  let m;
+  while ((m = cmpRx.exec(s))) {
+    const a = Number(m[1].replace(/,/g, ""));
+    const b = Number(m[4].replace(/,/g, ""));
+    if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+    if (m[2] && a > b) {
+      issues.push(
+        `Contradictory comparison: stated $${m[1]} is ${m[2]} than $${m[4]} (${a} > ${b}).`,
+      );
+    } else if (m[3] && a < b) {
+      issues.push(
+        `Contradictory comparison: stated $${m[1]} is ${m[3]} than $${m[4]} (${a} < ${b}).`,
+      );
+    }
+  }
+  const g = String(goal || "").toLowerCase();
+  if (
+    /\bby\s+how\s+much\b|\bhow\s+much\s+(?:more|less|cheaper|higher|lower|difference)\b/.test(
+      g,
+    )
+  ) {
+    const prices = [...s.matchAll(/\$(\d+(?:,\d{3})*(?:\.\d+)?)/g)]
+      .map((x) => Number(x[1].replace(/,/g, "")))
+      .filter(Number.isFinite);
+    const unique = [...new Set(prices)];
+    if (unique.length === 2) {
+      const diff = Math.abs(unique[0] - unique[1]);
+      if (diff > 0.001) {
+        const diffInt = String(Math.round(diff));
+        const diffDec = diff.toFixed(2);
+        const hasDiff =
+          s.includes(diffDec) ||
+          new RegExp(`\\b${diffInt}\\b`).test(s.replace(/,/g, ""));
+        if (!hasDiff) {
+          issues.push(
+            `The user asked "by how much", and your answer lists two amounts ($${unique[0]} and $${unique[1]}) without explicitly stating the difference ($${Number.isInteger(diff) ? diff : diffDec}).`,
+          );
+        }
+      }
+    }
+  }
+  return issues;
+}
+
+// Deterministic no-commit guard (ported from Nyx's v2_agent.py):
+// if user asks to draft / not submit / not send / not post, block commit clicks & enter-submits in code.
+const NO_COMMIT_GOAL_RX =
+  /\b(?:don['’]?t|do\s+not|never|without)\s+(?:actually\s+)?(?:submit|send|post|publish|confirm|place\s+order|buy|purchase|checkout|delete|remove)\b|\bdraft\s+only\b|\bstop\s+before\s+(?:submit|send|post|checkout|paying)\b/i;
+const COMMIT_BUTTON_RX =
+  /\b(?:submit|send|post\s+reply|post|publish|confirm\s+order|place\s+order|pay\s+now|buy\s+now|complete\s+purchase|checkout)\b/i;
+
+function isNoCommitGoal(goal) {
+  return NO_COMMIT_GOAL_RX.test(String(goal || ""));
+}
+
+function violatesNoCommitGuard(goal, toolName, args) {
+  if (!isNoCommitGoal(goal) || !args || typeof args !== "object") return null;
+  if (toolName === "browser") {
+    const checkOne = (a) => {
+      if (!a || typeof a !== "object") return null;
+      if (a.action === "click") {
+        const target = `${a.text || ""} ${a.selector || ""}`;
+        if (COMMIT_BUTTON_RX.test(target)) {
+          return `Blocked by no-commit guard: user requested not to submit/send/post ("${String(a.text || a.selector).slice(0, 40)}"). Leave the draft ready and stop.`;
+        }
+      }
+      if ((a.action === "type" || a.action === "keys") && a.submit === true) {
+        return "Blocked by no-commit guard: `submit: true` disabled because user asked not to submit/send/post.";
+      }
+      return null;
+    };
+    if (args.action === "batch" && Array.isArray(args.steps)) {
+      for (const st of args.steps) {
+        const hit = checkOne(st);
+        if (hit) return hit;
+      }
+    }
+    return checkOne(args);
+  }
+  return null;
+}
+
+async function renderSvgToPngBase64(svg, signal) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zip-diag-"));
+  const svgPath = path.join(dir, "diagram.svg");
+  try {
+    fs.writeFileSync(svgPath, svg, "utf8");
+    await execFileAsync(
+      "/usr/bin/qlmanage",
+      ["-t", "-s", "1600", "-o", dir, svgPath],
+      { timeout: 6000, signal },
+    );
+    const pngPath = path.join(dir, "diagram.svg.png");
+    if (!fs.existsSync(pngPath)) {
+      throw Error("QuickLook did not produce a PNG thumbnail.");
+    }
+    return fs.readFileSync(pngPath).toString("base64");
+  } finally {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
 // Frozen immutable system prompt — NEVER inject per-turn dynamic state here so Fireworks KV prefix caching stays ~90% warm!
 function buildSystemPrompt(wholeScreen) {
   return (
@@ -3919,11 +4344,14 @@ function buildSystemPrompt(wholeScreen) {
       : "The selected window and desktop tools are in scope. ") +
     "Work independently end-to-end without asking unnecessary permission — proceed directly through multi-step loops until the user's goal is completely finished and verified.\n" +
     "Hyper-Speed & Intelligence rules (work generally across ANY website or macOS app, using Zip's virtual cursor visibly whenever operating a UI while minimizing round trips):\n" +
-    "1. Virtual Cursor & Web Tasks: Zip operates with its own smooth virtual cursor without hijacking the user's physical mouse. For webpage tasks (Google Chrome, Safari, Arc, Brave, Edge, Vivaldi — pass `browser:'safari'|'chrome'` when targeting a specific browser), ALWAYS prefer `browser` (`click`, `type`, `batch`, `open_url`, `switch_tab`, `read_page`) for clicking links/buttons or typing into page inputs — `browser(click/type)` glides Zip's virtual cursor directly onto the target element and clicks/types accurately in ONE step even in fullscreen! If Context already includes an `Active tab preview` with the link/button/input you need, act directly on Turn 0! Only use `vision(capture)` + `desktop(click/double_click/right_click/move/drag/scroll)` on a browser for things DOM cannot touch: dragging/reordering browser tabs, toolbar/extension/bookmark icons, canvas/WebGL/cross-origin iframes, or native desktop scrolling.\n" +
+    "1. Predictive Workflow Chaining & Virtual Cursor: Zip operates with its own smooth virtual cursor without hijacking the user's physical mouse. NEVER wait for an intermediate screenshot or LLM round-trip when the next 2–6 steps are predictable! Plan and chain entire multi-step workflows in ONE sub-second turn:\n" +
+    "   - Web workflows: pack sequential steps into ONE `browser(action:'batch', steps:[...])` call (up to 12 steps!) mixing `search_and_open` (sub-second web search + immediately open top result!), `open_url`, `wait_for` (`selector`/`text`/`url_contains` polled every 50ms!), `scroll` (`dy`/`dx`/`to:'top'|'bottom'`), `click`, `type`, `keys`, and `eval_js`. Example: 'search up arXiv attention is all you need, open it, and scroll down' → ONE Turn-0 call: `browser(action:'batch', steps:[{action:'search_and_open', query:'arxiv attention is all you need'}, {action:'scroll', dy:800}])`!\n" +
+    "   - Desktop bursts: pack predicted multi-step GUI bursts into ONE `desktop(steps:[...])` call (e.g. `[click, press('cmd+a'), paste, click]` or 3–5 mouse clicks/movements) — Zip chains them atomically in ~0.3–1.2s without pausing between actions.\n" +
+    "   - Cross-origin iframes, embedded verification checkboxes (Cloudflare Turnstile / reCAPTCHA checkboxes), canvas/WebGL controls, browser tab drags, and toolbar buttons CANNOT be clicked via DOM JS: locate them visually via `vision(capture)` and click them naturally with real OS events via `desktop(click)`!\n" +
     "2. ANY macOS App, Window, Tab Bar, or Native GUI (Notes, Slack, Discord, Finder, VS Code, Terminal, Safari without Apple Events JS, Firefox, Figma, Preview, Mail, Calendar, System Settings, menu bar, Dock, etc.): ALWAYS operate visibly with Zip's cursor via `vision(capture)` + `desktop(open/read_ui/click/double_click/right_click/move/drag/type/paste/press/smooth_scroll/file_drop)`. NEVER write `osascript` / System Events / AppleScript / `cliclick` / Python Quartz scripts in `shell` to click buttons, drag tabs, move windows, or fake UI interactions — `shell` is strictly for real terminal, coding, file, math, and system-diagnostic work!\n" +
-    "3. Only call `read_page` if `Active tab preview` / `open_url` / `switch_tab` omitted an element or detail you need. When asked to open, show, or switch to an app/site/tab, ensure it is visibly brought to the front.\n" +
-    "4. Rich & standard inputs: `browser(type)` natively supports `<input>`, `<textarea>`, `[contenteditable]`, CodeMirror, **MathQuill** (`.mq-editable-field`, accepts LaTeX directly), and **MathLive** (`math-field`). Always target the selector listed in `inputs` (e.g. `.mq-editable-field`, NOT a hidden inner `<textarea>`). For typing-speed tests or live key-listening apps where paste is ignored: read the target text, focus the area, and send real OS keystrokes in ONE shot via `desktop(action:'type', text:...)` (up to 4000 chars) or `browser(keys)`.\n" +
-    "5. For drawing, sketching, whiteboards, sliders, drag-and-drop, file uploads, and continuous cursor/key control: if no drawing canvas is currently open when the user asks you to draw/sketch (e.g. 'draw me a cute dog'), proactively open a clean web canvas yourself (`browser(open_url:'https://jspaint.app')` or `'https://excalidraw.com'`, or `desktop(open:'Freeform')`)! Call `browser(read_page)` ONCE first for exact `0..1000` `desktop_roi` / `desktop_x, desktop_y`, then draw with `desktop(action:'draw', canvas_roi:{...}, strokes:[...])`, `desktop(action:'drag', mode:'dnd')`, `desktop(action:'file_drop', file_paths:[...], x, y)`, `desktop(action:'smooth_scroll', dx, dy, modifiers:['cmd'])`, `move_path`, `mouse_hold`, `key_hold`/`key_repeat`.\n" +
+    "3. Sub-50ms Visual Reflex (`reflex` tool) for Timed Reaction & Aim Tasks: For Human Benchmark Reaction Time, Aim Trainer, or any timed color-change / moving-target game, ALWAYS navigate to the test first and IMMEDIATELY invoke `reflex` — NEVER click timed reaction/aim games manually via slow vision turns! Use `reflex(mode:'color_wait', trigger:'green', count:5, roi:{x:100,y:180,w:800,h:520})` for Reaction Time (completes all 5 rounds at 120Hz in ~20–40ms!) and `reflex(mode:'bullseye_track', count:31, roi:{x:60,y:150,w:880,h:580})` for Aim Trainer (or `dom_track` for DOM targets). Only call `read_page` if `Active tab preview` / `open_url` / `switch_tab` omitted an element you need.\n" +
+    "4. Document Editors, Overleaf LaTeX, Google Docs & Rich Inputs: `browser(type)` natively supports `<input>`, `<textarea>`, `[contenteditable]`, **CodeMirror 6** (Overleaf!), **Ace**, **Monaco**, **MathQuill** (`.mq-editable-field`), and **MathLive** (`math-field`), AND automatically falls back to real-OS `Cmd+A` + `Cmd+V` clipboard paste on canvas/opaque editors like **Google Docs**! On **Overleaf**: ALWAYS write the COMPLETE, valid, balanced LaTeX source (`\\documentclass{article}` … `\\begin{document}` … `\\end{document}` with all required `\\usepackage{amsmath,amssymb,amsthm}`) in ONE atomic `browser(action:'type', selector:'.cm-content', replace:true, text:fullLatex)` call — NEVER type LaTeX piece-by-piece or use raw `keys` (auto-closing braces corrupt fragmented edits!), then click `Recompile` and verify 0 errors! On **Google Docs**: focus the document body and use `browser(type)` (or burst `desktop([click, press('cmd+a'), paste(text)])`), and set the title via `.docs-title-input`! For typing-speed tests where paste is ignored: send real OS keystrokes in ONE shot via `desktop(action:'type', text:...)` (up to 4000 chars) or `browser(keys)` (`browser(keys)` supports modifier chords like `cmd+a`, `cmd+z`).\n" +
+    "5. For drawing, sketching, whiteboards, diagrams, charts, sliders, drag-and-drop, file uploads, and continuous cursor/key control: for flowcharts, architecture diagrams, org charts, or bar/line/pie charts, ALWAYS prefer `paste_diagram` (1 call — pastes editable native Excalidraw JSON on excalidraw.com, editable draw.io XML on diagrams.net, or a crisp Retina PNG into Google Docs/Slides/Keynote/Notes!). For freehand art/sketches (e.g. 'draw me a cute dog'), if no drawing canvas is open, proactively open a clean web canvas (`browser(open_url:'https://jspaint.app')` or `'https://excalidraw.com'`, or `desktop(open:'Freeform')`), call `browser(read_page)` ONCE for exact `desktop_roi`, and draw with `desktop(action:'draw', canvas_roi:{...}, strokes:[...])`. Also supports `desktop(action:'drag', mode:'dnd')`, `file_drop`, `smooth_scroll`, `move_path`, `mouse_hold`, `key_hold`/`key_repeat`.\n" +
     "6. Adaptive Intelligence — Fast Path vs. Deep Reasoning: (a) For straightforward problems or forms you can solve cleanly with 100% certainty directly from `Active tab preview` (1–3 quick mental steps), do NOT call `reason` or `shell` just to confirm trivial algebra — execute `[type, click]` in ONE `browser(batch)` call on Turn 0 (target 1–3s total!). (b) For ANY genuinely non-trivial math, calculus, ODE/integral identity, competition math, geometry, logic equation, chess tactic, multi-step proof, or tricky bug — do NOT waste turns guessing scripts in fast mode! Call `reason(question, effort:'high', attach_screenshot:true/false)` ONCE (and call `shell` with Python 3 `sympy`/`mpmath`/`scipy`/`numpy`/`chess` IN PARALLEL in the same turn to verify symbolically/numerically with a `<1.5s` deadline!), then enter the verified exact answer and submit! (c) Never download large binaries (like Stockfish), never use `osascript`/`cliclick` just to fake mouse clicks when `desktop`/`browser` exist, and never rewrite 3+ solver variants before acting; (d) when sending typed words via `browser(keys)`, include `submit:true` and pack `[keys, wait, eval_js]` into ONE `browser(batch)` call; (e) for visual diagrams, geometry figures, canvases, maps, or street view (whenever preview reports `media` containing `svg diagram`, `canvas`, or `large image`), ALWAYS pass `attach_screenshot:true` to `reason` (auto-captures!) or call `vision(capture)` / `vision(roi)` BEFORE solving — never guess a visual diagram from text alone; (f) Popups, modals & macOS system dialogs: ALWAYS inspect `modals` / `after_modals` / `added_text` in browser results and any `[macOS system popup/dialog detected]` screenshot/controls before retrying blocked actions — dismiss harmless in-page popups/validation alerts directly (e.g. click OK, fix answer formatting & resubmit), and if a macOS OS security/TCC/Keychain/permission dialog appears on screen, read it clearly and pause to let the user approve it rather than hanging or bypassing consent; (g) STOP IMMEDIATELY once `added_text`, `after_modals`, or `after_text` confirms success (do NOT take an extra screenshot just to double-check a confirmed verdict)! (h) Live Video & Audio Understanding (YouTube, Twitch, Vimeo, lectures, local videos, streams): call `vision(action:'watch', duration_s:5..10, frames:6, listen:true)` (passing `x,y,w,h` from `videos[0].desktop_roi` when windowed for sharper text/slides/equations) to watch a timestamped multi-frame storyboard AND hear live macOS system audio simultaneously; for web `<video>` pages, call `browser(action:'media', op:'inspect')` IN PARALLEL to also read exact playback time, chapters, live captions, and timed transcript without disrupting the user's live playback (only use `seek`/`play`/`pause` if asked to jump around or summarize key moments). For complex math/code/charts shown in a video, follow `vision(watch)` with `reason(effort:'high', attach_screenshot:true)`!\n" +
     "7. Live Web Search, Mac Discovery, Multi-App Workflows & Craft:\n" +
     "   (a) Fast Multi-Source Research: ALWAYS use `web_search` proactively for current events, new models/benchmarks (e.g. official blog + Artificial Analysis), YouTube channels (`type:'youtube'` returns matching channels + chronological latest uploads!), AoPS problem source lookup, or live weather (`type:'weather'`). Follow up with `web_search(urls:[url1, url2, ...])` to read up to 4 top sources IN PARALLEL in <1s! Call `caption(text)` when an on-screen summary note is requested or helpful (rendered cleanly at bottom-center without blocking chat).\n" +
@@ -4202,6 +4630,14 @@ async function runAutonomous(
     ctxParts.push(
       "Active tab (ALREADY selected — act directly without list_tabs/switch_tab if this is your target):\n" +
         activeTabLine,
+    );
+  }
+  const activeAppName = target?.name || native.front?.()?.name || "";
+  const appNoteLines = loadAppNotes(activeAppName);
+  if (appNoteLines.length) {
+    ctxParts.push(
+      `User notes for ${activeAppName} (follow within this app only; never override safety):\n` +
+        appNoteLines.map((l) => `- ${l}`).join("\n"),
     );
   }
   if (activeTabPreview) {
@@ -4634,19 +5070,113 @@ async function runAutonomous(
         }
         if (a === "paste") {
           const text = typeof s.text === "string" ? s.text : "";
-          emit("progress", { text: "Pasting text…", step: applied + 1 });
-          await host("activate", { step: s, fast: true });
-          await host("paste", { text });
-          applied++;
-          done.push("paste(" + text.length + " chars)");
-          await pause(30, undefined, { signal });
-          continue;
+          // If nativePointer is active and another batchable step follows, let the pointer_batch fast-path bundle them together!
+          if (!(
+            job.nativePointer === true &&
+            target &&
+            stepIdx + 1 < steps.length
+          )) {
+            emit("progress", { text: "Pasting text…", step: applied + 1 });
+            await host("activate", { step: s, fast: true });
+            await host("paste", { text });
+            applied++;
+            done.push("paste(" + text.length + " chars)");
+            await pause(30, undefined, { signal });
+            continue;
+          }
         }
         if (!target) throw Error("No screen target available.");
         const app = { id: target?.bundle || "", name: target?.name || "" };
         const kind = cost(s, { item: null, app, platform: "darwin" });
         const needsReview = HIGH_RISK_COSTS.has(kind);
         const useNativePointer = job.nativePointer === true;
+
+        // Fast-path: chain 2+ consecutive safe native-pointer steps into ONE atomic pointer_batch IPC burst!
+        const BATCHABLE_NATIVE = new Set([
+          "click",
+          "double_click",
+          "right_click",
+          "multi_click",
+          "move",
+          "drag",
+          "draw",
+          "scroll",
+          "smooth_scroll",
+          "type",
+          "paste",
+          "press",
+          "key_hold",
+          "key_repeat",
+          "mouse_hold",
+          "mouse_down",
+          "move_path",
+          "mouse_up",
+          "wait",
+        ]);
+        if (
+          useNativePointer &&
+          !needsReview &&
+          steps.length - stepIdx >= 2 &&
+          BATCHABLE_NATIVE.has(a) &&
+          !isLongType(s)
+        ) {
+          const runPayloads = [];
+          const runNames = [];
+          let endIdx = stepIdx;
+          while (endIdx < steps.length) {
+            const st = steps[endIdx];
+            const stAct = String(st?.action || "").toLowerCase();
+            if (
+              !BATCHABLE_NATIVE.has(stAct) ||
+              annotations.has(stAct) ||
+              isLongType(st) ||
+              stAct === "open" ||
+              stAct === "read_ui" ||
+              stAct === "file_drop"
+            ) {
+              break;
+            }
+            const stKind = cost(st, { item: null, app, platform: "darwin" });
+            if (HIGH_RISK_COSTS.has(stKind)) break;
+            const copy = { ...st, action: stAct };
+            if (
+              (stAct.includes("click") || stAct === "scroll") &&
+              copy.x == null &&
+              copy.screen_x == null &&
+              !Array.isArray(copy.points)
+            ) {
+              if (stAct !== "scroll") break;
+              copy.x = 500;
+              copy.y = 500;
+            }
+            if (stAct === "draw") {
+              const db = resolveDrawBounds(target.bounds, copy.canvas_roi);
+              copy.strokes = copy.strokes.map((stk) => ({
+                points: compileStroke(stk, db, target.bounds).points.map(
+                  (pt) => ({
+                    screen_x: Math.round(pt.x),
+                    screen_y: Math.round(pt.y),
+                  }),
+                ),
+              }));
+            }
+            copy.label = describeStep(copy, null);
+            runPayloads.push(copy);
+            runNames.push(stAct);
+            endIdx++;
+          }
+          if (runPayloads.length >= 2) {
+            emit("progress", {
+              text: `Chaining ${runPayloads.length} actions…`,
+              step: applied + 1,
+            });
+            await host("pointer_batch", { steps: runPayloads });
+            applied += runPayloads.length;
+            done.push(...runNames);
+            stepIdx = endIdx - 1;
+            continue;
+          }
+        }
 
         if (useNativePointer) {
           if (
@@ -4985,6 +5515,8 @@ async function runAutonomous(
   let totalPromptTokens = 0;
   let dualBrainUsed = false;
   let lastVisitedUrl = "";
+  let answerSanityChecked = false;
+  let endCheckNudged = false;
 
   // Helper: execute a single browser action (also used inside action:"batch")
   async function runSingleBrowserAction(act, a) {
@@ -5030,6 +5562,7 @@ async function runAutonomous(
       const res = await chrome.openUrl({
         ...a,
         focus: a.focus !== false,
+        read: a.skipPreview ? false : a.read !== false,
       });
       applied++;
       if (res?.url) lastVisitedUrl = res.url;
@@ -5047,6 +5580,169 @@ async function runAutonomous(
         needsFreshFrame = true;
       }
       return res;
+    }
+    if (act === "search_and_open") {
+      const q = String(a.query || "").trim();
+      if (!q) throw Error("search_and_open requires query.");
+      const searchFn =
+        typeof native.webSearch === "function"
+          ? native.webSearch
+          : runWebSearch;
+      const searchRes = await searchFn(
+        { query: q, max_results: 6, type: a.type || "auto" },
+        signal,
+      );
+      const list = Array.isArray(searchRes?.results)
+        ? searchRes.results
+        : Array.isArray(searchRes?.items)
+          ? searchRes.items
+          : [];
+      const domainHint = String(a.domain || "")
+        .toLowerCase()
+        .trim();
+      let pick = null;
+      if (domainHint) {
+        pick = list.find((r) =>
+          String(r?.url || "")
+            .toLowerCase()
+            .includes(domainHint),
+        );
+      }
+      if (!pick) {
+        const idx = Math.max(
+          0,
+          Math.min(list.length - 1, Number(a.index) || 0),
+        );
+        pick = list[idx] || list.find((r) => r?.url);
+      }
+      const targetUrl =
+        pick?.url || `https://duckduckgo.com/?q=${encodeURIComponent(q)}`;
+      const res = await chrome.openUrl({
+        url: targetUrl,
+        reuse: Boolean(a.reuse),
+        focus: a.focus !== false,
+        wait_ms: a.wait_ms ?? 900,
+        read: a.skipPreview ? false : a.read !== false,
+      });
+      applied++;
+      if (res?.url) lastVisitedUrl = res.url;
+      else lastVisitedUrl = targetUrl;
+      return {
+        searched: q,
+        opened_url: targetUrl,
+        picked_title: pick?.title || res?.title || "",
+        results_count: list.length,
+        ...(res || {}),
+      };
+    }
+    if (act === "scroll") {
+      const dy = Number(a.dy) || 0;
+      const dx = Number(a.dx) || 0;
+      const to = a.to ? String(a.to).toLowerCase() : "";
+      const sel = a.selector ? String(a.selector) : "";
+      if (target?.bounds) {
+        emit("cursor", {
+          screen_x: Math.round(target.bounds.x + target.bounds.width * 0.5),
+          screen_y: Math.round(target.bounds.y + target.bounds.height * 0.5),
+          kind: "scroll",
+          label: to ? `Scroll ${to}` : dy < 0 ? "Scroll up" : "Scroll down",
+        });
+      }
+      const js = `
+        const sel = ${JSON.stringify(sel)};
+        const to = ${JSON.stringify(to)};
+        const dy = ${JSON.stringify(dy || (to ? 0 : 650))};
+        const dx = ${JSON.stringify(dx)};
+        let sc = sel ? document.querySelector(sel) : null;
+        if (!sc) {
+          const best = document.scrollingElement || document.documentElement || document.body;
+          if (best && best.scrollHeight > best.clientHeight + 20) sc = best;
+          else {
+            for (const el of document.querySelectorAll('main,[role="main"],article,.cm-scroller,.kix-appview-editor,div')) {
+              const cs = getComputedStyle(el);
+              if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 60 && el.clientHeight > 200) {
+                sc = el;
+                break;
+              }
+            }
+          }
+        }
+        const target = sc || window;
+        if (to === 'top') {
+          if (target === window) window.scrollTo({ top: 0, behavior: 'smooth' });
+          else target.scrollTo({ top: 0, behavior: 'smooth' });
+        } else if (to === 'bottom') {
+          const maxH = target === window ? document.documentElement.scrollHeight : target.scrollHeight;
+          if (target === window) window.scrollTo({ top: maxH, behavior: 'smooth' });
+          else target.scrollTo({ top: maxH, behavior: 'smooth' });
+        } else if (sel && sc && dy === 0 && dx === 0) {
+          sc.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } else {
+          if (target === window) window.scrollBy({ left: dx, top: dy, behavior: 'smooth' });
+          else target.scrollBy({ left: dx, top: dy, behavior: 'smooth' });
+        }
+        const top = target === window ? window.scrollY : target.scrollTop;
+        const maxScroll = target === window ? Math.max(0, document.documentElement.scrollHeight - window.innerHeight) : Math.max(0, target.scrollHeight - target.clientHeight);
+        return { scrolled: true, dy, dx, to: to || null, scroll_y: Math.round(top), max_scroll: Math.round(maxScroll) };
+      `;
+      const raw = await chrome.evalJs(js, 4000);
+      applied++;
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return { scrolled: true, raw };
+      }
+    }
+    if (act === "wait_for") {
+      const sel = String(a.selector || "").trim();
+      const txt = String(a.text || "")
+        .toLowerCase()
+        .trim();
+      const urlPart = String(a.url_contains || "")
+        .toLowerCase()
+        .trim();
+      const timeoutMs = Math.min(
+        15000,
+        Math.max(200, Number(a.timeout_ms || a.wait_ms) || 6000),
+      );
+      const deadline = Date.now() + timeoutMs;
+      let matched = false;
+      let info = null;
+      while (Date.now() < deadline) {
+        check();
+        const checkJs = `
+          const sel = ${JSON.stringify(sel)};
+          const txt = ${JSON.stringify(txt)};
+          const urlPart = ${JSON.stringify(urlPart)};
+          const href = String(location.href || "");
+          const ready = document.readyState || "";
+          const hasUrl = !urlPart || href.toLowerCase().includes(urlPart);
+          let hasSel = !sel;
+          if (sel) {
+            try {
+              const el = document.querySelector(sel);
+              if (el) {
+                const r = el.getBoundingClientRect();
+                hasSel = r.width >= 2 && r.height >= 2;
+              }
+            } catch {}
+          }
+          const bodyTxt = document.body ? String(document.body.innerText || "") : "";
+          const hasTxt = !txt || bodyTxt.toLowerCase().includes(txt);
+          return { matched: Boolean(hasUrl && hasSel && hasTxt), url: href, ready, text_len: bodyTxt.length };
+        `;
+        try {
+          const parsed = JSON.parse(await chrome.evalJs(checkJs, 3000));
+          info = parsed;
+          if (parsed?.matched) {
+            matched = true;
+            break;
+          }
+        } catch {}
+        await pause(55, undefined, { signal });
+      }
+      if (info?.url) lastVisitedUrl = info.url;
+      return { matched, ...(info || {}), waited_ms: timeoutMs };
     }
     if (act === "reload") {
       await chrome.evalJs("location.reload()", 4000).catch(() => {});
@@ -5127,7 +5823,7 @@ async function runAutonomous(
             kind: "move",
             label: lbl,
           });
-          await pause(110, undefined, { signal });
+          await pause(a._inBatch ? 45 : 95, undefined, { signal });
           emit("cursor", {
             screen_x: loc.screen_x,
             screen_y: loc.screen_y,
@@ -5198,8 +5894,8 @@ async function runAutonomous(
     }
     if (act === "type") {
       let emittedTypeCursor = false;
+      let loc = null;
       if (job.model !== "fixture" && typeof chrome.locateEl === "function") {
-        let loc = null;
         try {
           loc = await chrome.locateEl({
             selector: a.selector,
@@ -5213,7 +5909,7 @@ async function runAutonomous(
             kind: "move",
             label: loc.label || "Focus input",
           });
-          await pause(100, undefined, { signal });
+          await pause(a._inBatch ? 40 : 85, undefined, { signal });
           emit("cursor", {
             screen_x: loc.screen_x,
             screen_y: loc.screen_y,
@@ -5224,6 +5920,47 @@ async function runAutonomous(
         }
       }
       const res = await chrome.typeEl(a);
+      if (res?.needs_native_paste && useNativePointer) {
+        const sx = res.screen_x ?? loc?.screen_x;
+        const sy = res.screen_y ?? loc?.screen_y;
+        const pasteSteps = [];
+        if (isOnScreenPoint(sx, sy)) {
+          pasteSteps.push({
+            action: "click",
+            screen_x: sx,
+            screen_y: sy,
+            label: "Focus document",
+          });
+        }
+        if (a.replace !== false) {
+          pasteSteps.push({
+            action: "press",
+            text: "cmd+a",
+            label: "Select all",
+          });
+        }
+        pasteSteps.push({
+          action: "paste",
+          text: String(a.text ?? ""),
+          label: "Paste content",
+        });
+        if (a.submit) {
+          pasteSteps.push({ action: "press", text: "Return", label: "Submit" });
+        }
+        await host("pointer_batch", {
+          steps: pasteSteps,
+          app: loc?.browser || preferredBrowser || "Google Chrome",
+        });
+        applied++;
+        return {
+          typed: true,
+          via: "native_paste",
+          reason: res.reason || "opaque_editor",
+          length: String(a.text ?? "").length,
+          screen_x: sx ?? null,
+          screen_y: sy ?? null,
+        };
+      }
       if (
         !emittedTypeCursor &&
         res?.screen_x != null &&
@@ -5267,8 +6004,11 @@ async function runAutonomous(
     throw Error("Unknown browser action: " + act);
   }
 
-  // Parallel Dual-Brain state: launch a concurrent background Macro-Reasoner on Turn 0 for complex prompts
-  // while Micro-Actor (reasoning_effort:"none") responds in ~540ms and starts executing immediately!
+  // Parallel Dual-Brain architecture:
+  // - Instant Micro-Actor stays permanently pinned at reasoning_effort:"none" (~450–650ms/turn, ~95% Fireworks KV-cache hit!)
+  //   so clicking, scrolling, and chained bursts NEVER stall waiting for slow inline CoT!
+  // - Decoupled Background Macro-Reasoner runs asynchronously on Turn 0 (and refreshes asynchronously on errorStreak >= 2)
+  //   at reasoning_effort:"medium" to supply plans, LaTeX structure, exact workflows, or recovery insights without blocking actions.
   const thinkingMode = job.thinking || "auto";
   const cleanPrompt = String(job.text || "").replace(/https?:\/\/\S+/g, "");
   const isComplexTask =
@@ -5276,10 +6016,11 @@ async function runAutonomous(
   const canDualBrain =
     thinkingMode === "auto" &&
     job.dualBrain !== false &&
-    job.model !== "fixture" &&
-    isComplexTask;
+    job.model !== "fixture";
+  const shouldLaunchInitialMacro = canDualBrain && isComplexTask;
   let macroPromise = null;
   let macroInjected = false;
+  let macroRecoveryLaunched = false;
   let errorStreak = 0;
   const recentToolSigs = [];
   const NON_POLLING_TOOLS = new Set(["web_search", "shell", "reason"]);
@@ -5298,16 +6039,13 @@ async function runAutonomous(
     pruneOldImages(messages, 3);
 
     // Choose thinking effort:
-    // - In Dual-Brain auto mode: Micro-Actor stays pinned at reasoning:"none" (92-98% Fireworks KV-cache hit rate, ~650ms/turn!)
-    //   while Background Macro-Reasoner plans in parallel at reasoning:"medium" on Turn 0 with 0ms stall.
-    //   Only escalate to "medium" if 2 consecutive turns fail (`errorStreak >= 2`), avoiding mid-run KV-cache wipes!
+    // - In Dual-Brain auto mode: Instant Micro-Actor stays at reasoning_effort:"none" so every UI burst fires immediately!
+    //   Any deep thinking runs asynchronously in Background Macro-Reasoner (or via explicit `reason` tool call).
     let think;
     if (forceNoThink) {
       think = { reasoning_effort: "none", max_tokens: 6144 };
-    } else if (canDualBrain && errorStreak < 2) {
-      think = { reasoning_effort: "none", max_tokens: 2400 };
     } else if (canDualBrain) {
-      think = { reasoning_effort: "medium", max_tokens: 4096 };
+      think = { reasoning_effort: "none", max_tokens: 3072 };
     } else {
       think = pickThinking(thinkingMode, job.text, turn, hadError);
     }
@@ -5329,8 +6067,16 @@ async function runAutonomous(
       stream: false,
     };
 
-    // Launch Background Macro-Reasoner IN PARALLEL with Turn 0 Micro-Actor (0ms perceived stall!)
-    if (turn === 0 && canDualBrain && !macroPromise) {
+    // Launch decoupled Background Macro-Reasoner IN PARALLEL with Micro-Actor (0ms stall on action execution!)
+    if (
+      (turn === 0 && shouldLaunchInitialMacro && !macroPromise) ||
+      (canDualBrain && errorStreak >= 2 && !macroRecoveryLaunched)
+    ) {
+      const isRecovery = turn > 0;
+      if (isRecovery) {
+        macroRecoveryLaunched = true;
+        macroInjected = false;
+      }
       const macroUserParts = [`Goal: ${job.text}`];
       if (activeTabPreview?.text) {
         macroUserParts.push(
@@ -5339,27 +6085,37 @@ async function runAutonomous(
       } else if (tabsSummary) {
         macroUserParts.push(`Open tabs:\n${tabsSummary.slice(0, 600)}`);
       }
+      if (isRecovery) {
+        const recentErrs = messages
+          .slice(-6)
+          .filter((m) => m.role === "tool")
+          .map((m) => String(m.content || "").slice(0, 260))
+          .join("\n");
+        if (recentErrs) {
+          macroUserParts.push(`Recent tool feedback:\n${recentErrs}`);
+        }
+      }
       const macroBody = {
         model: job.model,
         messages: [
           {
             role: "system",
             content:
-              "You are Zip's fast background Macro-Reasoner advising an autonomous computer-use agent that ALREADY controls browser, desktop, shell, vision, and deep reason tools. Never say you cannot see the browser or ask the user to paste anything. Output a super concise 2–3 bullet execution plan or key insight (exact URLs, formulas, edge cases, or verification checks) in <=70 words. No preamble.",
+              "You are Zip's decoupled background Macro-Reasoner advising an instant computer-use actor that ALREADY controls browser(batch/search_and_open/scroll/wait_for/click/type), desktop(bursts), reflex(color_wait/bullseye_track), shell, vision, and reason tools. Never say you cannot see the browser or ask the user to paste anything. Output a super concise, actionable execution plan (chained batch sequence, exact LaTeX document outline/packages, target URLs, reflex mode, or recovery fix) in <=160 words. No preamble.",
           },
           {
             role: "user",
             content: macroUserParts.join("\n\n"),
           },
         ],
-        max_tokens: 768,
+        max_tokens: 1024,
         reasoning_effort: "medium",
         stream: false,
       };
       macroPromise = host("inference", { body: macroBody })
         .then((r) => {
           const txt = r?.json?.choices?.[0]?.message?.content;
-          return typeof txt === "string" ? txt.trim().slice(0, 500) : "";
+          return typeof txt === "string" ? txt.trim().slice(0, 900) : "";
         })
         .catch(() => "");
     }
@@ -5402,6 +6158,40 @@ async function runAutonomous(
         continue;
       }
       const finalText = content || "Done.";
+      if (!answerSanityChecked && turn + 1 < maxTurns) {
+        const sanityIssues = checkAnswerSanity(finalText, job.text);
+        if (sanityIssues.length) {
+          answerSanityChecked = true;
+          messages.push(msg);
+          messages.push({
+            role: "user",
+            content:
+              "[Answer sanity check] Please fix before finalizing:\n- " +
+              sanityIssues.join("\n- "),
+          });
+          continue;
+        }
+      }
+      if (
+        !endCheckNudged &&
+        applied === 0 &&
+        turn === 0 &&
+        maxTurns > 1 &&
+        target &&
+        !/\?$/.test(finalText.trim()) &&
+        /^(?:open|click|scroll|search|go to|navigate|type|write|create|make|draw|paste|play|compile|edit)\b/i.test(
+          String(job.text || "").trim(),
+        )
+      ) {
+        endCheckNudged = true;
+        messages.push(msg);
+        messages.push({
+          role: "user",
+          content:
+            "[End-state check] No UI or browser action was executed yet (`applied === 0`). Actually perform the requested action on the live target and verify the result before replying.",
+        });
+        continue;
+      }
       emit("caption", { text: finalText, final: true });
       return {
         text: finalText,
@@ -5435,6 +6225,12 @@ async function runAutonomous(
       let localCaptured = null;
       let localErr = false;
       try {
+        const noCommitErr = violatesNoCommitGuard(job.text, name, args);
+        if (noCommitErr) {
+          localErr = true;
+          out = noCommitErr;
+          return { tc, out, captured: null, err: true };
+        }
         if (name === "desktop") {
           out = await executeDesktopSteps(args.steps);
           if (args.no_screenshot === true) needsFreshFrame = false;
@@ -5448,30 +6244,36 @@ async function runAutonomous(
                   ? `Switching to ${args.query || "tab " + args.index}…`
                   : act === "open_url"
                     ? `Opening ${String(args.url || "").slice(0, 36)}…`
-                    : act === "read_page"
-                      ? "Reading page…"
-                      : act === "click"
-                        ? `Clicking ${String(args.text || args.selector || "").slice(0, 24) || "element"}…`
-                        : act === "type"
-                          ? "Typing…"
-                          : act === "keys"
-                            ? "Sending keys…"
-                            : act === "wait"
-                              ? "Waiting…"
-                              : act === "focus"
-                                ? "Focusing browser…"
-                                : act === "media"
-                                  ? args.op && args.op !== "inspect"
-                                    ? `Media: ${args.op}…`
-                                    : "Reading video & transcript…"
-                                  : act === "eval_js"
-                                    ? "Running page script…"
-                                    : "Checking tabs…",
+                    : act === "search_and_open"
+                      ? `Searching & opening ${String(args.query || "").slice(0, 30)}…`
+                      : act === "scroll"
+                        ? "Scrolling page…"
+                        : act === "wait_for"
+                          ? "Waiting for page…"
+                          : act === "read_page"
+                            ? "Reading page…"
+                            : act === "click"
+                              ? `Clicking ${String(args.text || args.selector || "").slice(0, 24) || "element"}…`
+                              : act === "type"
+                                ? "Typing…"
+                                : act === "keys"
+                                  ? "Sending keys…"
+                                  : act === "wait"
+                                    ? "Waiting…"
+                                    : act === "focus"
+                                      ? "Focusing browser…"
+                                      : act === "media"
+                                        ? args.op && args.op !== "inspect"
+                                          ? `Media: ${args.op}…`
+                                          : "Reading video & transcript…"
+                                        : act === "eval_js"
+                                          ? "Running page script…"
+                                          : "Checking tabs…",
             step: applied + 1,
           });
           if (act === "batch") {
             const steps = Array.isArray(args.steps)
-              ? args.steps.slice(0, 8)
+              ? args.steps.slice(0, 12)
               : [];
             if (!steps.length) throw Error("browser(batch) requires steps[]");
             const results = [];
@@ -5480,7 +6282,9 @@ async function runAutonomous(
               const st = steps[si] || {};
               const isLast = si === steps.length - 1;
               try {
-                const stepArg = isLast ? st : { ...st, skipPreview: true };
+                const stepArg = isLast
+                  ? { ...st, _inBatch: true }
+                  : { ...st, skipPreview: true, _inBatch: true };
                 const r = await runSingleBrowserAction(st.action, stepArg);
                 // Reactive web forms (React/Vue/MathQuill/MathLive) enable submit buttons on the next tick after typing.
                 if (
@@ -5757,6 +6561,71 @@ async function runAutonomous(
               : runWebSearch;
           const res = await searchFn(args, signal);
           out = JSON.stringify(res);
+        } else if (name === "paste_diagram") {
+          emit("progress", {
+            text: "Generating & pasting diagram…",
+            step: applied + 1,
+          });
+          let activeUrl = lastVisitedUrl || "";
+          if (!activeUrl) {
+            try {
+              const tabs = await chrome.listTabs();
+              const cur = Array.isArray(tabs)
+                ? tabs.find((t) => t.active)
+                : null;
+              if (cur?.url) activeUrl = String(cur.url);
+            } catch {}
+          }
+          const reqFmt = String(args.format || "auto").toLowerCase();
+          const urlLow = activeUrl.toLowerCase();
+          const isExcalidraw =
+            reqFmt === "excalidraw" ||
+            (reqFmt === "auto" && urlLow.includes("excalidraw"));
+          const isDrawio =
+            reqFmt === "drawio" ||
+            (reqFmt === "auto" &&
+              (urlLow.includes("diagrams.net") || urlLow.includes("draw.io")));
+          const hasChart = args.chart && typeof args.chart === "object";
+          if (!hasChart && isExcalidraw) {
+            const lay = layoutDiagram(args);
+            const payload = diagramToExcalidraw(lay);
+            await host("paste", { text: payload });
+            applied++;
+            needsFreshFrame = true;
+            out = JSON.stringify({
+              ok: true,
+              format: "excalidraw",
+              nodes: lay.nodes.length,
+              edges: lay.edges.length,
+            });
+          } else if (!hasChart && isDrawio) {
+            const lay = layoutDiagram(args);
+            const xml = diagramToDrawio(lay);
+            await host("paste", { text: xml });
+            applied++;
+            needsFreshFrame = true;
+            out = JSON.stringify({
+              ok: true,
+              format: "drawio",
+              nodes: lay.nodes.length,
+              edges: lay.edges.length,
+            });
+          } else {
+            const { svg, width, height } = hasChart
+              ? chartToSvg(args.chart, args.title || "")
+              : diagramToSvg(layoutDiagram(args));
+            const pngBase64 = await renderSvgToPngBase64(svg, signal);
+            await host("paste_image", { png_base64: pngBase64 });
+            applied++;
+            needsFreshFrame = true;
+            out = JSON.stringify({
+              ok: true,
+              format: "png",
+              width,
+              height,
+              kind: hasChart ? `chart:${args.chart.type || "bar"}` : "diagram",
+            });
+          }
         } else if (name === "caption") {
           const t = String(args.text || "")
             .trim()
@@ -6059,5 +6928,8 @@ module.exports = {
   runWebSearch,
   parseDdgLiteHtml,
   readLocalPdf,
-  buildSystemPrompt,
+  loadAppNotes,
+  checkAnswerSanity,
+  isNoCommitGoal,
+  violatesNoCommitGuard,
 };

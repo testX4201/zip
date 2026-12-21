@@ -4049,6 +4049,14 @@ test("nativePointer drives real physical cursor for desktop actions and visible 
         pointerCalls.push(arg);
         return { ok: true, via: "cursor" };
       }
+      if (op === "pointer_batch") {
+        for (const s of arg.steps || []) pointerCalls.push(s);
+        return {
+          ok: true,
+          via: "cursor_batch",
+          count: (arg.steps || []).length,
+        };
+      }
       if (op === "inference") {
         turn++;
         if (turn === 1) {
@@ -4410,4 +4418,762 @@ test("computeBrowserScreenPoint eliminates +33px fullscreen Chrome notch offset 
     maxImagesInRequest <= 3,
     `Expected <= 3 retained screenshots per inference turn, got ${maxImagesInRequest}`,
   );
+});
+
+test("CodeMirror 6 atomic LaTeX replacement in typeEl and modifier-chord safety in sendKeys", async () => {
+  const vm = require("node:vm");
+  const { makeChromeBridge } = require("../agent.cjs");
+  let docText =
+    "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\n\\end{document}";
+  let dispatched = [];
+  const cmViewObj = {
+    view: {
+      focus() {},
+      state: {
+        get doc() {
+          return {
+            length: docText.length,
+            lines: docText.split("\n").length,
+            toString: () => docText,
+          };
+        },
+        selection: { main: { from: 26, to: 26 } },
+      },
+      dispatch(spec) {
+        dispatched.push(spec);
+        if (spec?.changes) {
+          const { from = 0, to = docText.length, insert = "" } = spec.changes;
+          docText = docText.slice(0, from) + insert + docText.slice(to);
+        }
+      },
+    },
+  };
+  const keyEvents = [];
+  const cmEl = {
+    tagName: "DIV",
+    className: "cm-content",
+    cmView: cmViewObj,
+    get innerText() {
+      return docText;
+    },
+    focus() {},
+    closest: (s) => (s === ".cm-editor" ? { cmView: cmViewObj } : null),
+    matches: (s) => s.includes(".cm-content"),
+    getBoundingClientRect: () => ({
+      left: 200,
+      top: 150,
+      width: 600,
+      height: 500,
+    }),
+    dispatchEvent(ev) {
+      keyEvents.push(ev);
+      return true;
+    },
+  };
+  const runInFakeDom = (code) => {
+    const sandbox = {
+      window: {
+        innerWidth: 1470,
+        innerHeight: 835,
+        outerWidth: 1470,
+        outerHeight: 956,
+        screenX: 0,
+        screenY: 0,
+      },
+      document: {
+        activeElement: cmEl,
+        body: cmEl,
+        querySelectorAll: (s) => (s.includes(".cm-content") ? [cmEl] : []),
+        execCommand: () => false,
+      },
+      getComputedStyle: () => ({
+        display: "block",
+        visibility: "visible",
+        opacity: "1",
+      }),
+      KeyboardEvent: function (type, init) {
+        return { type, ...init };
+      },
+      Event: function (type, init) {
+        return { type, ...init };
+      },
+      JSON,
+      Math,
+      Number,
+      String,
+      Array,
+      Object,
+      RegExp,
+      Boolean,
+    };
+    return String(vm.runInNewContext(code, sandbox));
+  };
+  const bridge = makeChromeBridge(
+    async (wrapped) => runInFakeDom(wrapped),
+    "Google Chrome",
+  );
+  const fullLatex =
+    "\\documentclass{article}\n\\usepackage{amsmath}\n\\begin{document}\n\\begin{align}\nx^2 + y^2 &= z^2\n\\end{align}\n\\end{document}";
+  const typed = await bridge.typeEl({
+    selector: ".cm-content",
+    text: fullLatex,
+    replace: true,
+    skipPreview: true,
+  });
+  assert.equal(typed.typed, true);
+  assert.equal(typed.method, "codemirror6");
+  assert.equal(docText, fullLatex);
+  assert.equal(dispatched.length, 1);
+
+  keyEvents.length = 0;
+  await bridge.sendKeys({ keys: ["cmd+a", "cmd+z"], skipPreview: true });
+  const keydowns = keyEvents.filter((e) => e.type === "keydown");
+  assert.ok(
+    keydowns.some((e) => e.key.toLowerCase() === "a" && e.metaKey === true),
+    "cmd+a must dispatch with metaKey:true",
+  );
+  assert.ok(
+    keydowns.some((e) => e.key.toLowerCase() === "z" && e.metaKey === true),
+    "cmd+z must dispatch with metaKey:true",
+  );
+  assert.equal(
+    keyEvents.filter((e) => e.type === "keypress" && !e.metaKey && !e.ctrlKey)
+      .length,
+    0,
+    "Modifier chords must NEVER emit plain unmodified keypress events",
+  );
+});
+
+test("Decoupled Background Reasoner keeps Actor instant, chains desktop steps via pointer_batch, handles Google Docs native paste, and prompt covers reflex + bursts", async () => {
+  const { buildSystemPrompt } = require("../agent.cjs");
+  const sysPrompt = buildSystemPrompt(true);
+  assert.match(sysPrompt, /reflex/i, "System prompt must document reflex tool");
+  assert.match(
+    sysPrompt,
+    /color_wait/i,
+    "System prompt must document color_wait for reaction benchmarks",
+  );
+  assert.match(
+    sysPrompt,
+    /burst|chain/i,
+    "System prompt must instruct chaining multi-step bursts",
+  );
+  assert.match(
+    sysPrompt,
+    /Overleaf|CodeMirror/i,
+    "System prompt must cover Overleaf/CodeMirror editing",
+  );
+
+  const displayTarget = {
+    pid: 42,
+    display: true,
+    bundle: "com.google.Chrome",
+    name: "Google Chrome",
+    bounds: { x: 0, y: 0, width: 1470, height: 956 },
+  };
+  const fakeImg = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+  const actorEfforts = [];
+  const bgEfforts = [];
+  const batchCalls = [];
+  let actorTurn = 0;
+
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42 }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 10, y: 10 }),
+    open: async () => {},
+    chrome: {
+      listTabs: async () => [
+        {
+          window: 1,
+          index: 1,
+          active: true,
+          title: "Untitled document - Google Docs",
+          url: "https://docs.google.com/document/d/abc/edit",
+        },
+      ],
+      evalJs: async () =>
+        JSON.stringify({
+          url: "https://docs.google.com/document/d/abc/edit",
+          text: "Untitled document",
+        }),
+      locateEl: async () => ({
+        found: true,
+        in_viewport: true,
+        screen_x: 520,
+        screen_y: 410,
+        label: "Document",
+      }),
+      typeEl: async () => ({
+        typed: false,
+        needs_native_paste: true,
+        screen_x: 520,
+        screen_y: 410,
+      }),
+    },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  const res = await runJob(
+    {
+      text: "Write a LaTeX proof on Overleaf and format the document",
+      model: "live-sim",
+      target: displayTarget,
+      trust: "auto",
+      thinking: "auto",
+      dualBrain: true,
+      nativePointer: true,
+      initialFrame: fakeImg,
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "frame") return fakeImg;
+      if (op === "pointer_batch") {
+        batchCalls.push(arg);
+        return { ok: true, count: (arg.steps || []).length };
+      }
+      if (op === "pointer") {
+        throw Error("Multi-step bursts should route through pointer_batch");
+      }
+      if (op === "inference") {
+        const isBg = !arg.body.tools;
+        if (isBg) {
+          bgEfforts.push(arg.body.reasoning_effort);
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: {
+                    role: "assistant",
+                    content:
+                      "Plan: chain burst [click, paste, click Recompile].",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        actorTurn++;
+        actorEfforts.push(arg.body.reasoning_effort);
+        if (actorTurn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "tc_docs_type",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "type",
+                            text: "Projective Geometry Notes",
+                            replace: true,
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (actorTurn === 2) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "tc_burst",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [
+                              { action: "click", x: 300, y: 200 },
+                              { action: "press", text: "cmd+a" },
+                              { action: "paste", text: "\\section{Proof}" },
+                              { action: "click", x: 620, y: 185 },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: "Chained burst complete.",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(res.text, "Chained burst complete.");
+  assert.ok(bgEfforts.length >= 1, "Background Reasoner must run concurrently");
+  assert.ok(
+    actorEfforts.every((e) => e === "none"),
+    `Instant Actor must stay at reasoning_effort:"none", got ${JSON.stringify(actorEfforts)}`,
+  );
+  assert.equal(
+    batchCalls.length,
+    2,
+    "Expected 1 native-paste fallback batch + 1 chained desktop burst",
+  );
+  assert.equal(
+    batchCalls[0].steps.some((s) => s.action === "paste"),
+    true,
+  );
+  assert.equal(batchCalls[1].steps.length, 4);
+});
+
+test("browser(batch) chains search_and_open -> wait_for -> scroll in ONE sub-second turn", async () => {
+  const displayTarget = {
+    pid: 42,
+    display: true,
+    bundle: "com.google.Chrome",
+    name: "Google Chrome",
+    bounds: { x: 0, y: 0, width: 1470, height: 956 },
+  };
+  const opened = [];
+  const evalCalls = [];
+  let turn = 0;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42 }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 10, y: 10 }),
+    open: async () => {},
+    webSearch: async ({ query }) => ({
+      query,
+      results: [
+        {
+          title: "Attention Is All You Need",
+          url: "https://arxiv.org/abs/1706.03762",
+        },
+      ],
+    }),
+    chrome: {
+      listTabs: async () => [],
+      openUrl: async ({ url }) => {
+        opened.push(url);
+        return {
+          opened: true,
+          url,
+          title: "Attention Is All You Need",
+          text: "Abstract...",
+        };
+      },
+      evalJs: async (code) => {
+        evalCalls.push(code);
+        if (code.includes("scrollBy")) {
+          return JSON.stringify({
+            scrolled: true,
+            dy: 900,
+            dx: 0,
+            scroll_y: 900,
+            max_scroll: 4000,
+          });
+        }
+        return JSON.stringify({
+          matched: true,
+          url: "https://arxiv.org/abs/1706.03762",
+          ready: "complete",
+          text_len: 1200,
+        });
+      },
+    },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+  const res = await runJob(
+    {
+      text: "Search up Attention Is All You Need on arXiv, open it, and scroll down",
+      model: "live-sim",
+      target: displayTarget,
+      trust: "auto",
+      dualBrain: false,
+      nativePointer: true,
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "frame") return "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "tc_wf",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            action: "batch",
+                            steps: [
+                              {
+                                action: "search_and_open",
+                                query: "Attention Is All You Need arxiv",
+                              },
+                              { action: "wait_for", url_contains: "arxiv.org" },
+                              { action: "scroll", dy: 900 },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: "Opened arXiv paper and scrolled down.",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(res.text, "Opened arXiv paper and scrolled down.");
+  assert.deepEqual(opened, ["https://arxiv.org/abs/1706.03762"]);
+  assert.equal(
+    evalCalls.length,
+    2,
+    "Expected wait_for + scroll inside the single batch",
+  );
+});
+
+test("Nyx + Freefall upgrades: zero-LLM instant commands, diagram paste (Excalidraw/draw.io/SVG/chart), answer sanity, no-commit guard, and per-app notes", async () => {
+  const { parseInstantCommand, isKnownBrowserApp } = require("../engine.cjs");
+  const {
+    layoutDiagram,
+    diagramToExcalidraw,
+    diagramToDrawio,
+    diagramToSvg,
+    chartToSvg,
+  } = require("../diagram.cjs");
+  const {
+    checkAnswerSanity,
+    violatesNoCommitGuard,
+    loadAppNotes,
+  } = require("../agent.cjs");
+
+  // 1. Instant commands (Nyx + Freefall)
+  assert.equal(isKnownBrowserApp("Google Chrome"), true);
+  assert.equal(isKnownBrowserApp("Xcode"), false);
+  const newTab = parseInstantCommand("open a new tab", {
+    frontApp: "Google Chrome",
+  });
+  assert.equal(newTab?.steps?.[0]?.text, "cmd+t");
+  assert.equal(
+    parseInstantCommand("reload page", { frontApp: "Xcode" }),
+    null,
+    "Browser-only cmd+r must NOT run as instant shortcut in Xcode",
+  );
+  assert.equal(
+    parseInstantCommand("close tab", { frontApp: "Google Chrome" }),
+    null,
+    "Destructive close tab must NEVER be instant",
+  );
+  assert.equal(
+    parseInstantCommand("delete this file"),
+    null,
+    "Destructive delete must NEVER be instant",
+  );
+  const pageScroll = parseInstantCommand("scroll down a page", {
+    windowHeight: 1000,
+  });
+  assert.equal(pageScroll?.steps?.[0]?.dy, 850);
+  const again = parseInstantCommand("a little more", {
+    lastScroll: { at: 1000, dx: 0, dy: 800 },
+    now: 5000,
+  });
+  assert.equal(again?.steps?.[0]?.dy, 400);
+  const findPage = parseInstantCommand("find latex on this page", {
+    frontApp: "Google Chrome",
+  });
+  assert.equal(findPage?.steps?.length, 3);
+  assert.equal(findPage?.steps?.[1]?.text, "latex");
+
+  // 2. Diagram layout + Excalidraw JSON + draw.io XML + SVG/Chart emitters (Nyx)
+  const lay = layoutDiagram({
+    title: "Pipeline",
+    nodes: [
+      { id: "a", label: "Input", shape: "round" },
+      { id: "b", label: "Process", shape: "box", group: "core" },
+      { id: "c", label: "Valid?", shape: "diamond" },
+    ],
+    edges: [
+      { from: "a", to: "b", label: "parse" },
+      { from: "b", to: "c" },
+    ],
+  });
+  assert.equal(lay.nodes.length, 3);
+  assert.equal(lay.edges.length, 2);
+  const ex = JSON.parse(diagramToExcalidraw(lay));
+  assert.equal(ex.type, "excalidraw/clipboard");
+  assert.ok(ex.elements.length >= 9);
+  const drawio = diagramToDrawio(lay);
+  assert.match(drawio, /<mxGraphModel>.*Pipeline.*<\/mxGraphModel>/);
+  const svgOut = diagramToSvg(lay);
+  assert.match(svgOut.svg, /^<svg .*<\/svg>$/);
+  const chartOut = chartToSvg(
+    {
+      type: "bar",
+      labels: ["Q1", "Q2"],
+      series: [{ name: "Rev", values: [120, 240] }],
+    },
+    "Revenue",
+  );
+  assert.match(chartOut.svg, /Revenue/);
+
+  // 3. Deterministic answer sanity check (Nyx)
+  assert.ok(
+    checkAnswerSanity("Item A at $120 is cheaper than Item B at $90.").length >=
+      1,
+  );
+  assert.ok(
+    checkAnswerSanity(
+      "Option A is $120 and Option B is $95.",
+      "Which is cheaper and by how much?",
+    ).length >= 1,
+  );
+  assert.equal(
+    checkAnswerSanity(
+      "Option B ($95) is cheaper than Option A ($120) by $25.",
+      "Which is cheaper and by how much?",
+    ).length,
+    0,
+  );
+
+  // 4. Deterministic no-commit guard (Nyx)
+  assert.ok(
+    violatesNoCommitGuard("Draft an email to Alice, don't send it", "browser", {
+      action: "click",
+      text: "Send",
+    }),
+  );
+  assert.ok(
+    violatesNoCommitGuard("Fill out the form, do not submit", "browser", {
+      action: "type",
+      text: "hello",
+      submit: true,
+    }),
+  );
+  assert.equal(
+    violatesNoCommitGuard("Fill out the form and submit", "browser", {
+      action: "click",
+      text: "Submit",
+    }),
+    null,
+  );
+
+  // 5. Per-app notes loader (Freefall)
+  const os = require("node:os");
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const tmpNotes = path.join(os.tmpdir(), `zip-app-notes-${Date.now()}.json`);
+  try {
+    fs.writeFileSync(
+      tmpNotes,
+      JSON.stringify({
+        version: 1,
+        apps: { Mail: ["Sign emails with Best, Grace"] },
+      }),
+    );
+    assert.deepEqual(loadAppNotes("Mail.app", tmpNotes), [
+      "Sign emails with Best, Grace",
+    ]);
+    assert.deepEqual(loadAppNotes("Safari", tmpNotes), []);
+  } finally {
+    try {
+      fs.unlinkSync(tmpNotes);
+    } catch {}
+  }
+
+  // 6. End-to-end paste_diagram Excalidraw routing inside runJob
+  const pasted = [];
+  let turn = 0;
+  const displayTarget = {
+    pid: 42,
+    display: true,
+    bundle: "com.google.Chrome",
+    name: "Google Chrome",
+    bounds: { x: 0, y: 0, width: 1470, height: 956 },
+  };
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42, name: "Google Chrome" }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 10, y: 10 }),
+    open: async () => {},
+    chrome: {
+      listTabs: async () => [
+        {
+          window: 1,
+          index: 1,
+          active: true,
+          title: "Excalidraw",
+          url: "https://excalidraw.com/",
+        },
+      ],
+      evalJs: async () => JSON.stringify({ url: "https://excalidraw.com/" }),
+    },
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+  const res = await runJob(
+    {
+      text: "Draw an editable flowchart on Excalidraw from Start to End",
+      model: "live-sim",
+      target: displayTarget,
+      trust: "auto",
+      dualBrain: false,
+      nativePointer: true,
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "frame") return "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+      if (op === "paste") {
+        pasted.push(arg.text);
+        return true;
+      }
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "tc_diag",
+                        type: "function",
+                        function: {
+                          name: "paste_diagram",
+                          arguments: JSON.stringify({
+                            nodes: [{ label: "Start" }, { label: "End" }],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: "Pasted editable flowchart onto Excalidraw.",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(res.text, "Pasted editable flowchart onto Excalidraw.");
+  assert.equal(pasted.length, 1);
+  assert.equal(JSON.parse(pasted[0]).type, "excalidraw/clipboard");
 });

@@ -11,6 +11,217 @@ const { setTimeout: pause } = require("node:timers/promises");
 const { runAutonomous, makeChromeBridge } = require("./agent.cjs");
 const local = new LocalCommands();
 const annotations = new Set(["box", "line", "label"]);
+
+// Zero-LLM macOS Instant Commands combining Nyx's instant.py + Freefall's instant.py.
+// Safe, fixed-grammar reversible commands execute in ~5-30ms without calling any LLM.
+// Destructive verbs (close, quit, delete, send, submit, clear, remove) are NEVER instant.
+const INSTANT_BROWSER_NAMES = new Set([
+  "google chrome",
+  "google chrome canary",
+  "chromium",
+  "safari",
+  "safari technology preview",
+  "firefox",
+  "arc",
+  "brave browser",
+  "brave",
+  "microsoft edge",
+  "opera",
+  "vivaldi",
+  "orion",
+  "zen",
+  "zen browser",
+  "dia",
+  "comet",
+]);
+function isKnownBrowserApp(appName) {
+  if (!appName || typeof appName !== "string") return false;
+  const low = appName.trim().toLowerCase();
+  if (INSTANT_BROWSER_NAMES.has(low)) return true;
+  return /^(?:google\s+chrome|chromium|safari|firefox|brave|microsoft\s+edge|opera|arc)\b/.test(
+    low,
+  );
+}
+const INSTANT_REPEAT_WINDOW_MS = 15000;
+const INSTANT_NUM = { a: 1, one: 1, 1: 1, two: 2, three: 3, four: 4, five: 5 };
+const INSTANT_FORBIDDEN =
+  /\b(?:close|quit|exit|delete|remove|trash|send|submit|post|publish|pay|buy|purchase|clear|erase|format|kill|shutdown|restart|reboot)\b/i;
+
+function parseInstantCommand(rawText, opts = {}) {
+  if (typeof rawText !== "string") return null;
+  let s = commandText(rawText)
+    .trim()
+    .replace(/^(?:please\s+|can you\s+|could you\s+)+/i, "")
+    .replace(/\s+please[.!]*$/i, "")
+    .replace(/[.!]+$/, "")
+    .trim();
+  if (!s || s.length > 96 || INSTANT_FORBIDDEN.test(s)) return null;
+  const low = s.toLowerCase();
+  const winH = Math.max(400, Number(opts.windowHeight) || 900);
+  const frontApp = opts.frontApp || "";
+  const inBrowser = !frontApp || isKnownBrowserApp(frontApp);
+
+  // Repeat last scroll within 15s (Freefall instant.py)
+  const last = opts.lastScroll;
+  const now = typeof opts.now === "number" ? opts.now : Date.now();
+  if (last && now - last.at <= INSTANT_REPEAT_WINDOW_MS) {
+    if (
+      /^(?:again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|more)$/.test(
+        low,
+      )
+    ) {
+      return {
+        description: `Scroll ${last.dy >= 0 ? "down" : "up"} again`,
+        steps: [
+          { action: "scroll", x: 500, y: 500, dx: last.dx || 0, dy: last.dy },
+        ],
+        scrollDelta: { dx: last.dx || 0, dy: last.dy },
+      };
+    }
+    if (/^(?:a\s+)?(?:little|tiny|bit|wee)(?:\s+bit)?\s+more$/.test(low)) {
+      const halfY = Math.round(last.dy * 0.5) || (last.dy >= 0 ? 120 : -120);
+      const halfX = Math.round((last.dx || 0) * 0.5);
+      return {
+        description: `Scroll ${halfY >= 0 ? "down" : "up"} a little more`,
+        steps: [{ action: "scroll", x: 500, y: 500, dx: halfX, dy: halfY }],
+        scrollDelta: { dx: halfX, dy: halfY },
+      };
+    }
+  }
+
+  // Page-sized scrolling (Freefall instant.py)
+  const pageM = low.match(
+    /^(?:scroll|go|move)\s+(up|down)\s+(?:by\s+)?(?:(half)\s+(?:a\s+|of\s+a\s+)?|(a|one|two|three|four|five|\d{1,2})\s+(?:full\s+|whole\s+|entire\s+)?)(?:page|screen)s?$/,
+  );
+  if (pageM) {
+    const dir = pageM[1] === "up" ? -1 : 1;
+    const pages = pageM[2]
+      ? 0.5
+      : Math.min(
+          10,
+          Math.max(1, INSTANT_NUM[pageM[3]] || Number(pageM[3]) || 1),
+        );
+    const dy = Math.round(dir * pages * 0.85 * winH);
+    return {
+      description: `Scroll ${pageM[1]} ${pages === 0.5 ? "half a page" : `${pages} page${pages === 1 ? "" : "s"}`}`,
+      steps: [{ action: "scroll", x: 500, y: 500, dx: 0, dy }],
+      scrollDelta: { dx: 0, dy },
+    };
+  }
+  const pageKey = low.match(/^page\s+(up|down)$/);
+  if (pageKey) {
+    const dy = Math.round((pageKey[1] === "up" ? -1 : 1) * 0.85 * winH);
+    return {
+      description: `Page ${pageKey[1]}`,
+      steps: [{ action: "scroll", x: 500, y: 500, dx: 0, dy }],
+      scrollDelta: { dx: 0, dy },
+    };
+  }
+  if (/^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$/.test(low)) {
+    const dy =
+      last && now - last.at <= INSTANT_REPEAT_WINDOW_MS
+        ? last.dy
+        : Math.round(0.85 * winH);
+    return {
+      description: "Scroll another page",
+      steps: [{ action: "scroll", x: 500, y: 500, dx: 0, dy }],
+      scrollDelta: { dx: 0, dy },
+    };
+  }
+  if (
+    /^(?:scroll|go|jump)\s+(?:to\s+)?(?:the\s+)?(top|bottom)(?:\s+of\s+(?:the\s+)?page)?$/.test(
+      low,
+    )
+  ) {
+    const toTop = /\btop\b/.test(low);
+    return {
+      description: toTop ? "Scroll to top" : "Scroll to bottom",
+      steps: [{ action: "press", text: toTop ? "cmd+up" : "cmd+down" }],
+    };
+  }
+
+  // Browser-scoped shortcuts (never run outside a browser if front app is known non-browser)
+  const browserShortcuts = [
+    [/^(?:open\s+)?(?:a\s+)?new\s+tab$/, "cmd+t", "Open new tab", true],
+    [
+      /^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?next\s+tab$/,
+      "ctrl+tab",
+      "Next tab",
+      true,
+    ],
+    [
+      /^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(?:previous|prev)\s+tab$/,
+      "ctrl+shift+tab",
+      "Previous tab",
+      true,
+    ],
+    [
+      /^reopen\s+(?:the\s+)?(?:last\s+)?closed\s+tab$/,
+      "cmd+shift+t",
+      "Reopen closed tab",
+      true,
+    ],
+    [/^(?:go\s+)?back(?:\s+a\s+page)?$/, "cmd+[", "Go back", true],
+    [/^go\s+forward$/, "cmd+]", "Go forward", true],
+    [
+      /^(?:reload|refresh)(?:\s+(?:the|this)\s+page)?$/,
+      "cmd+r",
+      "Reload page",
+      true,
+    ],
+    [
+      /^(?:focus|select)\s+(?:the\s+)?(?:address|url)\s+bar$/,
+      "cmd+l",
+      "Focus address bar",
+      true,
+    ],
+    [
+      /^(?:open\s+|show\s+)?(?:the\s+)?find(?:\s+bar)?$|^find\s+(?:on|in)\s+(?:this|the)\s+page$/,
+      "cmd+f",
+      "Open Find",
+      true,
+    ],
+    [/^zoom\s+in$/, "cmd+=", "Zoom in", false],
+    [/^zoom\s+out$/, "cmd+-", "Zoom out", false],
+    [/^(?:reset\s+zoom|actual\s+size)$/, "cmd+0", "Reset zoom", false],
+    [/^undo(?:\s+(?:that|it|this))?$/, "cmd+z", "Undo", false],
+    [/^redo(?:\s+(?:that|it|this))?$/, "cmd+shift+z", "Redo", false],
+    [/^select\s+all$/, "cmd+a", "Select all", false],
+    [/^copy(?:\s+(?:that|this|selection))?$/, "cmd+c", "Copy", false],
+    [/^paste(?:\s+(?:that|it|here))?$/, "cmd+v", "Paste", false],
+  ];
+  for (const [rx, chord, description, browserOnly] of browserShortcuts) {
+    if (rx.test(low)) {
+      if (browserOnly && !inBrowser) return null;
+      return {
+        description,
+        steps: [{ action: "press", text: chord }],
+      };
+    }
+  }
+
+  // "find <query> on this page" (Nyx instant.py)
+  const findPage = s.match(
+    /^find\s+["']?(.{1,60}?)["']?\s+(?:on|in)\s+(?:this|the)\s+page$/i,
+  );
+  if (findPage && inBrowser) {
+    const q = findPage[1].trim();
+    if (q) {
+      return {
+        description: `Find "${q}" on page`,
+        steps: [
+          { action: "press", text: "cmd+f" },
+          { action: "type", text: q },
+          { action: "press", text: "return" },
+        ],
+      };
+    }
+  }
+
+  return null;
+}
+
+let lastInstantScroll = null;
 const actVerb =
   /^(?:do\s*:|act\s*:|open\b|launch\b|type\b|label\b|press\b|click\b|(?:double|right)[ -]click\b|move (?:the )?(?:cursor|pointer)\b|scroll\b|select\b|fill\b|go (?:to|on)\b|navigate\b|visit\b|browse\b|switch\b|search\b|tap\b|check\b|look at\b|inspect\b|read (?:my|the)\b|view\b|sort\b|change\b|set\b|turn (?:on|off)\b|rename\b|close\b|save\b|expand\b|collapse\b|play\b|beat\b|pause\b|filter\b|choose\b|copy\b|paste\b|drag\b|draw\b|sketch\b|paint\b|doodle\b|trace\b|sign\b|hold\b|glide\b|swipe\b|scrub\b|pan\b|orbit\b|lasso\b|circle\b|underline\b|submit\b|add\b|send\b|delete\b|remove\b|move\b|find\b|watch\b|solve\b|write (?:in|into|on|to|a (?:python|bash|shell|swift|js|script|program|file|latex))\b|edit\b|fix\b|compile\b|recompile\b|run\b|execute\b|build\b|test\b|make\b|create\b|recreate\b|start\b|complete\b)/i;
 const computerCue =
@@ -55,6 +266,14 @@ function inspect(text, commands = local) {
       kind: "local",
       description: describe[step.action] || step.action,
       action: step.action,
+    };
+  }
+  const instant = parseInstantCommand(text, { lastScroll: lastInstantScroll });
+  if (instant) {
+    return {
+      kind: "local",
+      description: instant.description,
+      action: instant.steps[0]?.action || "instant",
     };
   }
   const q = withoutCommandPrefix(text.trim()).replace(/^zip[, ]+/i, "");
@@ -433,7 +652,31 @@ async function runJob(
   if (step) {
     const text = await act([step], true);
     commands.completed(step);
+    if (step.action === "scroll") {
+      lastInstantScroll = {
+        at: Date.now(),
+        dx: Number(step.dx) || 0,
+        dy: Number(step.dy) || 0,
+      };
+    }
     return { text, local: true, applied };
+  }
+  const frontName = target?.name || native.front?.()?.name || "";
+  const instant = parseInstantCommand(job.text, {
+    lastScroll: lastInstantScroll,
+    windowHeight: bounds?.height || 900,
+    frontApp: frontName,
+  });
+  if (instant) {
+    const text = await act(instant.steps, true);
+    if (instant.scrollDelta) {
+      lastInstantScroll = {
+        at: Date.now(),
+        dx: instant.scrollDelta.dx,
+        dy: instant.scrollDelta.dy,
+      };
+    }
+    return { text: instant.description + ".", local: true, applied };
   }
   if (job.trust === "auto") {
     if (!job.model) throw Error("Connect Fireworks for this task.");
@@ -702,4 +945,11 @@ function serve() {
   });
 }
 if (require.main === module) serve();
-module.exports = { inspect, runJob, makeNative, sampleDriver };
+module.exports = {
+  inspect,
+  runJob,
+  makeNative,
+  sampleDriver,
+  parseInstantCommand,
+  isKnownBrowserApp,
+};

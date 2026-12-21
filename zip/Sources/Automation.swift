@@ -388,6 +388,10 @@ extension Session {
       guard let text = m["text"] as? String else { throw Problem.malformed }
       try await ClipboardPaste.paste(text)
       return true
+    case "paste_image":
+      guard let png = m["png_base64"] as? String else { throw Problem.malformed }
+      try await ClipboardPaste.pasteImageBase64(png)
+      return true
     case "chrome_eval":
       guard let code = m["code"] as? String else { throw Problem.malformed }
       let out = await ChromeFast.shared.evalJs(code)
@@ -464,7 +468,8 @@ extension Session {
     }
     let resolvedSource =
       source
-      ?? (op == "pointer" || op == "activate" || op == "guard" || op == "file_drop"
+      ?? (op == "pointer" || op == "pointer_batch" || op == "reflex_native" || op == "pixel_settle"
+        || op == "activate" || op == "guard" || op == "file_drop"
         ? CaptureTarget.mainDisplayFallback(preferredPID: preferredCapturePID ?? 0) : nil)
     guard let source = resolvedSource else {
       throw CGPreflightScreenCaptureAccess() ? SightError.window : SightError.screenRecording
@@ -494,6 +499,10 @@ extension Session {
       if !hudActive { window?.orderOut(nil) }
       return try await NativePointer.perform(
         m, source: source, cursor: cursor, enterHUD: enterHUD)
+    case "pointer_batch":
+      if !hudActive { window?.orderOut(nil) }
+      return try await NativePointer.performBatch(
+        m, source: source, cursor: cursor, enterHUD: enterHUD)
     case "file_drop":
       guard let paths = m["paths"] as? [String],
         let x = (m["x"] as? NSNumber)?.doubleValue,
@@ -507,6 +516,12 @@ extension Session {
       guard let mode = m["mode"] as? String, let roiDict = m["roi"] as? Packet else {
         throw Problem.malformed
       }
+      if !hudActive { window?.orderOut(nil) }
+      enterHUD?(nil)
+      let own = ProcessInfo.processInfo.processIdentifier
+      if NSWorkspace.shared.frontmostApplication?.processIdentifier == own {
+        try await source.activateWindow(fast: true)
+      }
       let roi = CGRect(
         x: roiDict["x"] as? Double ?? 0, y: roiDict["y"] as? Double ?? 0,
         width: roiDict["w"] as? Double ?? 1000, height: roiDict["h"] as? Double ?? 1000)
@@ -518,6 +533,12 @@ extension Session {
       ) { [weak self] pt in
         self?.cursor.move(toGlobal: pt, kind: "click", label: "Target", fast: true)
       }
+    case "pixel_settle":
+      let quietMs = (m["quiet_ms"] as? NSNumber)?.intValue ?? 140
+      let idleMs = (m["idle_ms"] as? NSNumber)?.intValue ?? 200
+      let ceilingMs = (m["ceiling_ms"] as? NSNumber)?.intValue ?? 1200
+      return try await PixelSettle.wait(
+        target: source, quietMs: quietMs, idleMs: idleMs, ceilingMs: ceilingMs)
     case "frame", "patch":
       let maxDim = CGFloat(m["max_dim"] as? Int ?? (source.isDisplay ? 1152 : 1600))
       let quality = CGFloat(m["quality"] as? Double ?? (source.isDisplay ? 0.68 : 0.86))
