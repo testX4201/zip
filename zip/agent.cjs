@@ -2,13 +2,18 @@
 // Uses native macOS Chrome control, local shell/code execution, persistent + rolling
 // visual memory, instant clipboard paste, sub-500ms ROI reflex, and adaptive thinking.
 // Never holds API credentials: all inference passes through the native Swift host.
+const dns = require("node:dns");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
-const { execFile } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 const { promisify } = require("node:util");
 const { setTimeout: pause } = require("node:timers/promises");
+
+try {
+  dns.setDefaultResultOrder("ipv4first");
+} catch {}
 const { cost, needsHand } = require("../app/controls/cost");
 const { question, visible, keyNames } = require("../app/controls/question");
 const { controlMap } = require("../app/controls/map");
@@ -2689,35 +2694,192 @@ function makeChromeBridge(
 
 function makeShellBridge() {
   return async function runShell(command, timeoutMs = 15000, signal) {
-    const ms = Math.min(60000, Math.max(1000, Number(timeoutMs) || 15000));
-    try {
-      const { stdout, stderr } = await execFileAsync(
-        "/bin/bash",
-        ["-lc", command],
-        {
-          timeout: ms,
-          maxBuffer: 2 * 1024 * 1024,
-          signal,
+    if (signal?.aborted) throw Error("Cancelled");
+    const ms = Math.min(60000, Math.max(200, Number(timeoutMs) || 15000));
+    return await new Promise((resolve, reject) => {
+      const detached = process.platform !== "win32";
+      let child;
+      try {
+        child = spawn("/bin/bash", ["-lc", command], {
+          detached,
+          stdio: ["ignore", "pipe", "pipe"],
           env: {
             ...process.env,
             PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
           },
-        },
-      );
-      return {
-        exitCode: 0,
-        stdout: String(stdout || "").slice(0, 8000),
-        stderr: String(stderr || "").slice(0, 4000),
+        });
+      } catch (e) {
+        return resolve({
+          exitCode: 1,
+          stdout: "",
+          stderr: String(e?.message || e).slice(0, 4000),
+        });
+      }
+
+      const MAX_CAPTURE = 64 * 1024;
+      let outBuf = "";
+      let errBuf = "";
+      let settled = false;
+      let timedOut = false;
+      let aborted = false;
+      let hardKillTimer = null;
+      let settleTimer = null;
+
+      const killGroup = (sig) => {
+        if (!child.pid) return;
+        if (detached) {
+          try {
+            process.kill(-child.pid, sig);
+            return;
+          } catch {}
+        }
+        try {
+          child.kill(sig);
+        } catch {}
       };
-    } catch (e) {
-      if (signal?.aborted) throw Error("Cancelled");
-      return {
-        exitCode: typeof e.code === "number" ? e.code : 1,
-        stdout: String(e.stdout || "").slice(0, 8000),
-        stderr: String(e.stderr || e.message || "").slice(0, 4000),
+
+      const groupAlive = () => {
+        if (!child.pid || !detached) return false;
+        try {
+          process.kill(-child.pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
       };
-    }
+
+      const destroyStreams = () => {
+        try {
+          child.stdout?.destroy();
+        } catch {}
+        try {
+          child.stderr?.destroy();
+        } catch {}
+      };
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        clearTimeout(settleTimer);
+        if (hardKillTimer && !groupAlive()) clearTimeout(hardKillTimer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+      };
+
+      const finish = (code) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (aborted || signal?.aborted) {
+          return reject(Error("Cancelled"));
+        }
+        if (timedOut) {
+          const note = `Command timed out after ${ms}ms (process group terminated).`;
+          const combinedErr = errBuf ? `${errBuf}\n${note}` : note;
+          return resolve({
+            exitCode: 124,
+            timedOut: true,
+            stdout: outBuf.slice(0, 8000),
+            stderr: combinedErr.slice(0, 4000),
+          });
+        }
+        resolve({
+          exitCode: typeof code === "number" ? code : 1,
+          stdout: outBuf.slice(0, 8000),
+          stderr: errBuf.slice(0, 4000),
+        });
+      };
+
+      const terminate = (reason) => {
+        if (reason === "timeout") timedOut = true;
+        if (reason === "abort") aborted = true;
+        killGroup("SIGTERM");
+        if (!hardKillTimer) {
+          hardKillTimer = setTimeout(
+            () => {
+              killGroup("SIGKILL");
+              destroyStreams();
+            },
+            reason === "abort" ? 150 : 250,
+          );
+          hardKillTimer.unref?.();
+        }
+        if (!settleTimer) {
+          settleTimer = setTimeout(
+            () => {
+              killGroup("SIGKILL");
+              destroyStreams();
+              finish(124);
+            },
+            reason === "abort" ? 260 : 500,
+          );
+          settleTimer.unref?.();
+        }
+      };
+
+      const onAbort = () => terminate("abort");
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+      const timer = setTimeout(() => terminate("timeout"), ms);
+      timer.unref?.();
+
+      child.stdout?.on("data", (chunk) => {
+        if (outBuf.length < MAX_CAPTURE) {
+          outBuf += chunk.toString("utf8");
+        }
+      });
+      child.stderr?.on("data", (chunk) => {
+        if (errBuf.length < MAX_CAPTURE) {
+          errBuf += chunk.toString("utf8");
+        }
+      });
+      child.on("error", (e) => {
+        if (!errBuf) errBuf = String(e?.message || e);
+        finish(1);
+      });
+      child.on("close", (code) => {
+        if ((timedOut || aborted) && groupAlive()) {
+          killGroup("SIGKILL");
+        }
+        finish(code);
+      });
+    });
   };
+}
+
+function parseDdgLiteHtml(html, limit = 6) {
+  const out = [];
+  const text = String(html || "");
+  if (!text) return out;
+  const links = [
+    ...text.matchAll(
+      /<a\b([^>]*\bclass=['"]?[^'">]*result-link[^'">]*['"]?[^>]*)>([\s\S]*?)<\/a>/gi,
+    ),
+  ];
+  const snips = [
+    ...text.matchAll(/class=['"]?result-snippet['"]?[^>]*>([\s\S]*?)<\/td>/gi),
+  ].map((m) => decodeXmlEntities(m[1]));
+  for (let i = 0; i < Math.min(limit, links.length); i++) {
+    const attrs = links[i][1] || "";
+    const hrefMatch = attrs.match(/\bhref=['"]([^'"]+)['"]/i);
+    if (!hrefMatch) continue;
+    let href = decodeXmlEntities(hrefMatch[1]);
+    const uddg = href.match(/[?&]uddg=([^&]+)/);
+    if (uddg) {
+      try {
+        href = decodeURIComponent(uddg[1]);
+      } catch {}
+    } else if (href.startsWith("//")) {
+      href = "https:" + href;
+    }
+    const title = decodeXmlEntities(links[i][2]);
+    if (title && /^https?:\/\//i.test(href)) {
+      out.push({
+        title,
+        url: href,
+        ...(snips[i] ? { snippet: snips[i].slice(0, 220) } : {}),
+      });
+    }
+  }
+  return out;
 }
 
 const decodeXmlEntities = (s) =>
@@ -2929,54 +3091,32 @@ async function runWebSearch(
       })().catch(() => null)
     : Promise.resolve(null);
 
+  let ddgRateLimited = false;
   const webPromise = (async () => {
     const now = Date.now();
     const waitMs = Math.max(0, (runWebSearch._nextDdgAt || 0) - now);
-    runWebSearch._nextDdgAt = Math.max(now, runWebSearch._nextDdgAt || 0) + 280;
+    runWebSearch._nextDdgAt = Math.max(now, runWebSearch._nextDdgAt || 0) + 650;
     if (waitMs > 0) await pause(waitMs, undefined, { signal }).catch(() => {});
 
-    const out = [];
     try {
       const r = await fetchText(
         "https://lite.duckduckgo.com/lite/",
-        4000,
+        4500,
         {
           "Content-Type": "application/x-www-form-urlencoded",
           Referer: "https://lite.duckduckgo.com/",
         },
         { method: "POST", body: "q=" + encodeURIComponent(q) },
       );
-      if (r.ok && r.text) {
-        const links = [
-          ...r.text.matchAll(
-            /<a[^>]+href="([^"]+)"[^>]*class=['"]?result-link['"]?[^>]*>([\s\S]*?)<\/a>/gi,
-          ),
-        ];
-        const snips = [
-          ...r.text.matchAll(
-            /class=['"]?result-snippet['"]?[^>]*>([\s\S]*?)<\/td>/gi,
-          ),
-        ].map((m) => decodeXmlEntities(m[1]));
-        for (let i = 0; i < Math.min(limit, links.length); i++) {
-          let href = decodeXmlEntities(links[i][1]);
-          const uddg = href.match(/[?&]uddg=([^&]+)/);
-          if (uddg) {
-            try {
-              href = decodeURIComponent(uddg[1]);
-            } catch {}
-          }
-          const title = decodeXmlEntities(links[i][2]);
-          if (title && /^https?:\/\//i.test(href)) {
-            out.push({
-              title,
-              url: href,
-              ...(snips[i] ? { snippet: snips[i].slice(0, 220) } : {}),
-            });
-          }
-        }
+      if (r.status === 202) {
+        ddgRateLimited = true;
+        return [];
+      }
+      if (r.status === 200 && r.text) {
+        return parseDdgLiteHtml(r.text, limit);
       }
     } catch {}
-    return out;
+    return [];
   })().catch(() => []);
 
   const youtubePromise = isYoutube
@@ -3154,7 +3294,10 @@ async function runWebSearch(
     ...(news.length ? { news } : {}),
     ...(!web.length && type !== "weather" && type !== "youtube"
       ? {
-          note: "General web index returned 0 direct hits (or target site is JS/Cloudflare-gated). Use browser(action:'open_url', url:'https://www.google.com/search?q=...') or open the target page directly in Chrome (and close temporary tabs via browser(action:'close_tab')) — never waste shell turns writing custom curl/python search scrapers.",
+          ...(ddgRateLimited ? { rate_limited: true } : {}),
+          note: ddgRateLimited
+            ? "General web index temporarily rate-limited direct fetch (HTTP 202). Do NOT retry the same web_search query — use browser(action:'open_url', url:'https://www.google.com/search?q=...') or open the target page directly in Chrome (and close temporary tabs via browser(action:'close_tab'))."
+            : "General web index returned 0 direct hits (or target site is JS/Cloudflare-gated). Use browser(action:'open_url', url:'https://www.google.com/search?q=...') or open the target page directly in Chrome (and close temporary tabs via browser(action:'close_tab')) — never waste shell turns writing custom curl/python search scrapers.",
         }
       : {}),
   };
@@ -4921,6 +5064,8 @@ async function runAutonomous(
   let macroPromise = null;
   let macroInjected = false;
   let errorStreak = 0;
+  const recentToolSigs = [];
+  const NON_POLLING_TOOLS = new Set(["web_search", "shell", "reason"]);
 
   for (let turn = 0; turn < maxTurns; turn++) {
     check();
@@ -5169,7 +5314,12 @@ async function runAutonomous(
           emit("progress", { text: "Running command…", step: applied + 1 });
           const res = await runShell(cmd, args.timeout_ms, signal);
           applied++;
+          if (res?.timedOut) localErr = true;
           out = JSON.stringify(res);
+          if (res?.timedOut) {
+            out +=
+              "\n[Timeout guard] This command timed out and its process group was terminated. Optimize/vectorize, reduce iterations, or switch to an analytic approach instead of re-running the same slow script.";
+          }
         } else if (name === "reason") {
           const q = String(args.question || "").trim();
           if (!q) throw Error("reason requires a non-empty question.");
@@ -5452,12 +5602,24 @@ async function runAutonomous(
     }
 
     for (const r of toolOutcomes) {
+      let toolContent = r.out;
+      const toolName = r.tc.function?.name;
+      if (NON_POLLING_TOOLS.has(toolName)) {
+        const sig = `${toolName}:${String(r.tc.function?.arguments || "").trim()}`;
+        if (recentToolSigs.includes(sig)) {
+          toolContent +=
+            "\n[Loop guard] You already ran this exact tool call recently. Switch strategy (e.g. open a URL in Chrome, simplify/fix the algorithm, or synthesize your verified answer) instead of repeating it.";
+          hadError = true;
+        }
+        recentToolSigs.push(sig);
+        if (recentToolSigs.length > 10) recentToolSigs.shift();
+      }
       if (r.err) hadError = true;
       if (r.captured) capturedInTurn = r.captured;
       messages.push({
         role: "tool",
         tool_call_id: r.tc.id,
-        content: r.out,
+        content: toolContent,
       });
     }
 
@@ -5479,6 +5641,14 @@ async function runAutonomous(
         if (last?.role === "tool" && typeof last.content === "string") {
           last.content += `\n\n[Background macro strategy]\n${plan}`;
         }
+      }
+    }
+
+    if (maxTurns >= 4 && turn === maxTurns - 2) {
+      const last = messages[messages.length - 1];
+      if (last?.role === "tool" && typeof last.content === "string") {
+        last.content +=
+          "\n\n[Turn budget] You have 1 turn remaining before the step limit. On your next turn, output your clearest complete verified answer (or concise progress summary) without calling more tools.";
       }
     }
 
@@ -5552,11 +5722,37 @@ async function runAutonomous(
       messages.push({ role: "user", content: systemPopupNote.trim() });
     }
   }
-  const doneMsg = `Paused after ${maxTurns} autonomous steps. Ask me to continue if needed.`;
+  let doneMsg = `Paused after ${maxTurns} autonomous steps. Ask me to continue if needed.`;
+  if (!signal?.aborted) {
+    try {
+      emit("progress", { text: "Summarizing progress…", step: applied });
+      const synth = await host("inference", {
+        body: {
+          model: job.model,
+          messages: [
+            ...messages,
+            {
+              role: "user",
+              content:
+                "You reached the autonomous step limit. Without calling any more tools, provide a concise, honest summary of everything you completed and verified (with exact values and file paths), plus any step still remaining so the user can ask you to continue.",
+            },
+          ],
+          max_tokens: 1536,
+          reasoning_effort: "none",
+          stream: false,
+        },
+      });
+      const synthText = synth?.json?.choices?.[0]?.message?.content;
+      if (typeof synthText === "string" && synthText.trim()) {
+        doneMsg = synthText.trim();
+      }
+    } catch {}
+  }
   emit("caption", { text: doneMsg, final: true });
   return {
     text: doneMsg,
     local: false,
+    paused: true,
     applied,
     memory,
     metrics: {
@@ -5590,5 +5786,6 @@ module.exports = {
   formatTranscriptCues,
   formatTimecode,
   runWebSearch,
+  parseDdgLiteHtml,
   readLocalPdf,
 };

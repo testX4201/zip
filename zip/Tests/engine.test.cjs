@@ -3635,3 +3635,316 @@ test("14-scenario Automation Bench: local PDF tab inspection, close_tab, YouTube
   assert.match(mres.description, /Gemini Helium/);
   assert.match(seenScripts[0], /#description-inline-expander #expand/);
 });
+
+test("makeShellBridge kills entire process group on timeout and abort without leaving orphaned children", async () => {
+  if (process.platform === "win32") return;
+  const { makeShellBridge } = require("../agent.cjs");
+  const { setTimeout: pause } = require("node:timers/promises");
+  const runShell = makeShellBridge();
+
+  const isAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // 1. Timeout must kill spawned background child & release stdout pipe promptly
+  const t0 = Date.now();
+  const res = await runShell(
+    `python3 -c 'import os, time; print("CHILD_PID=" + str(os.getpid()), flush=True); time.sleep(30)' & wait`,
+    350,
+  );
+  const elapsed = Date.now() - t0;
+  assert.equal(res.timedOut, true);
+  assert.equal(res.exitCode, 124);
+  assert.ok(
+    elapsed < 4000,
+    `Expected prompt timeout teardown, took ${elapsed}ms`,
+  );
+  const pidMatch = res.stdout.match(/CHILD_PID=(\d+)/);
+  assert.ok(pidMatch, `Expected child PID in stdout, got: ${res.stdout}`);
+  const childPid = Number(pidMatch[1]);
+  await pause(120);
+  assert.equal(
+    isAlive(childPid),
+    false,
+    `Orphaned child PID ${childPid} survived shell timeout!`,
+  );
+
+  // 2. Abort signal must also terminate spawned child process group
+  const ac = new AbortController();
+  let abortPid = 0;
+  const abortFile = `/tmp/zip-abort-pid-${process.pid}-${Date.now()}`;
+  const runP = runShell(
+    `python3 -c 'import os, time; open(${JSON.stringify(abortFile)}, "w").write(str(os.getpid())); time.sleep(30)' & wait`,
+    15000,
+    ac.signal,
+  );
+  for (let i = 0; i < 30; i++) {
+    await pause(30);
+    try {
+      abortPid = Number(
+        require("node:fs").readFileSync(abortFile, "utf8").trim(),
+      );
+      if (abortPid > 0) break;
+    } catch {}
+  }
+  ac.abort();
+  await assert.rejects(runP, /Cancelled/);
+  await pause(180);
+  try {
+    require("node:fs").unlinkSync(abortFile);
+  } catch {}
+  assert.ok(abortPid > 0, "Child PID should have been written before abort");
+  assert.equal(
+    isAlive(abortPid),
+    false,
+    `Orphaned child PID ${abortPid} survived abort!`,
+  );
+});
+
+test("parseDdgLiteHtml handles varied attributes/redirects and runAutonomous injects timeout, duplicate-loop, and turn-budget guards", async () => {
+  const { parseDdgLiteHtml } = require("../agent.cjs");
+  const html = `
+    <table>
+      <tr><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fartofproblemsolving.com%2Fwiki%2Findex.php%2F2000_IMO_Problems&amp;rut=abc" class='result-link'>2000 IMO Problems - AoPS</a></td></tr>
+      <tr><td class='result-snippet'>Problem 4: A magician has one hundred cards numbered 1 to 100 in three boxes.</td></tr>
+      <tr><td><a class="result-link" href="https://example.org/test">Example Org</a></td></tr>
+      <tr><td class="result-snippet">Second snippet text</td></tr>
+    </table>
+  `;
+  const parsed = parseDdgLiteHtml(html, 5);
+  assert.equal(parsed.length, 2);
+  assert.equal(
+    parsed[0].url,
+    "https://artofproblemsolving.com/wiki/index.php/2000_IMO_Problems",
+  );
+  assert.match(parsed[0].snippet, /magician/i);
+  assert.equal(parsed[1].url, "https://example.org/test");
+
+  // Verify timeout guard, duplicate-call loop guard, and final-turn budget nudge
+  let turn = 0;
+  let sawTimeoutGuard = false;
+  let sawLoopGuard = false;
+  let sawTurnBudget = false;
+  const native = {
+    permitted: () => true,
+    controls: () => null,
+    front: () => ({ pid: 42, name: "Terminal" }),
+    focus: () => ({ window: "w", frame: displayTarget.bounds, field: null }),
+    cursor: async () => ({ x: 100, y: 100 }),
+    open: async () => {},
+    chrome: { listTabs: async () => [] },
+    shell: async (cmd) => {
+      if (cmd === "slow") {
+        return { exitCode: 124, timedOut: true, stdout: "", stderr: "timeout" };
+      }
+      return { exitCode: 0, stdout: "ok:" + cmd, stderr: "" };
+    },
+    webSearch: async () => ({ query: "q", web: [] }),
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+  };
+
+  const res = await runJob(
+    {
+      text: "Run a quick shell probe",
+      model: "fixture",
+      target: displayTarget,
+      trust: "auto",
+      maxTurns: 8,
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "inference") {
+        const msgs = arg.body.messages;
+        const lastTool = msgs.filter((m) => m.role === "tool").at(-1);
+        if (lastTool?.content?.includes("[Timeout guard]"))
+          sawTimeoutGuard = true;
+        if (lastTool?.content?.includes("[Loop guard]")) sawLoopGuard = true;
+        if (lastTool?.content?.includes("[Turn budget]")) sawTurnBudget = true;
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "t1",
+                        type: "function",
+                        function: {
+                          name: "shell",
+                          arguments: JSON.stringify({ command: "slow" }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (turn === 2 || turn === 3) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "t" + turn,
+                        type: "function",
+                        function: {
+                          name: "web_search",
+                          arguments: JSON.stringify({ query: "same-query" }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (turn <= 7) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "t" + turn,
+                        type: "function",
+                        function: {
+                          name: "shell",
+                          arguments: JSON.stringify({
+                            command: "step-" + turn,
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: "Synthesized cleanly on final turn.",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(res.text, "Synthesized cleanly on final turn.");
+  assert.equal(sawTimeoutGuard, true);
+  assert.equal(sawLoopGuard, true);
+  assert.equal(sawTurnBudget, true);
+
+  // Also verify graceful tool-free synthesis when all maxTurns emit tool calls
+  let synthCalledWithoutTools = false;
+  const resPaused = await runJob(
+    {
+      text: "Run an 8-step probe",
+      model: "fixture",
+      target: displayTarget,
+      trust: "auto",
+      maxTurns: 8,
+      hostPid: 999,
+    },
+    native,
+    async (op, arg) => {
+      if (op === "inference") {
+        if (!arg.body.tools) {
+          synthCalledWithoutTools = true;
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: {
+                    role: "assistant",
+                    content:
+                      "Completed 8 steps and verified intermediate result 42.",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  tool_calls: [
+                    {
+                      id: "loop-" + Math.random().toString(36).slice(2, 7),
+                      type: "function",
+                      function: {
+                        name: "shell",
+                        arguments: JSON.stringify({
+                          command:
+                            "step-" + Math.random().toString(36).slice(2, 7),
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(synthCalledWithoutTools, true);
+  assert.equal(resPaused.paused, true);
+  assert.match(resPaused.text, /verified intermediate result 42/i);
+});
