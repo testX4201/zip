@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""Parallel OSWorld 2.1 runner for Zip's strict GUI-only agent (`ZipOSWorldAgent`).
+
+Runs directly against an `xlang-ai/OSWorld-V2@osworld-v2.1` checkout via `--osworld_dir`
+(or from inside the OSWorld-V2 directory). Enforces strict GUI-only mode:
+  - observation_type = "screenshot"
+  - action_space = "pyautogui"
+  - require_a11y_tree = False
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import logging
+import os
+import signal
+import sys
+import time
+from multiprocessing import Manager, Process, current_process
+from pathlib import Path
+from typing import Any
+
+# Ensure this `zip/osworld` package is importable regardless of cwd
+_ZIP_PARENT = str(Path(__file__).resolve().parents[1])
+if _ZIP_PARENT not in sys.path:
+    sys.path.insert(0, _ZIP_PARENT)
+
+from osworld.agent import (  # noqa: E402
+    DEFAULT_DEEPSEEK_BASE_URL,
+    DEFAULT_FIREWORKS_BASE_URL,
+    DEFAULT_FIREWORKS_MODEL,
+    ZipOSWorldAgent,
+)
+
+active_environments: list[Any] = []
+processes: list[Process] = []
+is_terminating = False
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run Zip strict GUI-only agent on OSWorld 2.1"
+    )
+    parser.add_argument(
+        "--osworld_dir",
+        type=str,
+        default=".",
+        help="Path to the xlang-ai/OSWorld-V2 checkout (default: current directory).",
+    )
+    parser.add_argument(
+        "--provider_name",
+        type=str,
+        default="docker",
+        choices=["docker", "aws", "vmware", "virtualbox", "azure"],
+    )
+    parser.add_argument("--path_to_vm", type=str, default=None)
+    parser.add_argument("--region", type=str, default="us-east-1")
+    parser.add_argument("--headless", action="store_true", default=True)
+    parser.add_argument("--no_headless", dest="headless", action="store_false")
+    parser.add_argument("--client_password", type=str, default="osworld-public-evaluation")
+    parser.add_argument("--screen_width", type=int, default=1920)
+    parser.add_argument("--screen_height", type=int, default=1080)
+    parser.add_argument("--sleep_after_execution", type=float, default=0.5)
+    parser.add_argument("--max_steps", type=int, default=500)
+    parser.add_argument(
+        "--checkpoint_eval_mode",
+        choices=["off", "inline"],
+        default="inline",
+    )
+    parser.add_argument("--checkpoint_steps", type=str, default="150,300")
+    parser.add_argument("--enable_vnc", action="store_true", default=False)
+    parser.add_argument("--enable_recording", action="store_true", default=False)
+    parser.add_argument("--save_model_eval_raw_info", action="store_true", default=True)
+
+    # Docker resource tuning (4G / 2 vCPU lets 4-6 parallel VMs fly on 16 vCPU / 32-64 GB RAM)
+    parser.add_argument("--docker_ram_size", type=str, default="4G")
+    parser.add_argument("--docker_cpu_cores", type=str, default="2")
+    parser.add_argument("--docker_disk_size", type=str, default="32G")
+
+    # Task selection
+    parser.add_argument("--eval_version", choices=["v1", "v2"], default="v2")
+    parser.add_argument("--test_config_base_dir", type=str, default="evaluation_examples")
+    parser.add_argument(
+        "--test_all_meta_path",
+        type=str,
+        default="evaluation_examples/test_v2_offline_no_internet.json",
+        help="Default: official 82-task offline subset.",
+    )
+    parser.add_argument("--domain", type=str, default="all")
+    parser.add_argument(
+        "--task_ids",
+        type=str,
+        default="",
+        help="Optional comma-separated task IDs for a pilot run, e.g. '001,002,003,004,005'.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Optional cap on number of unfinished tasks to run (0 = all).",
+    )
+
+    # Model / Zip harness config
+    parser.add_argument(
+        "--api_provider",
+        choices=["fireworks", "deepseek", "custom"],
+        default="fireworks",
+    )
+    parser.add_argument("--base_url", type=str, default="")
+    parser.add_argument("--model", type=str, default="")
+    parser.add_argument(
+        "--base_reasoning_effort",
+        choices=["none", "low", "medium", "high"],
+        default="low",
+    )
+    parser.add_argument("--max_tokens", type=int, default=4096)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--ocr_backend", choices=["auto", "rapidocr", "tesseract", "none"], default="auto")
+    parser.add_argument("--disable_macro_planner", action="store_true", default=False)
+    parser.add_argument("--disable_verify_before_done", action="store_true", default=False)
+
+    # Parallelism & output
+    parser.add_argument("--num_envs", type=int, default=4)
+    parser.add_argument("--result_dir", type=str, default="./results/osworld_v2/zip_gui")
+    parser.add_argument(
+        "--log_level",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        default="INFO",
+    )
+
+    args = parser.parse_args(argv)
+    # Fixed strict GUI-only settings
+    args.action_space = "pyautogui"
+    args.observation_type = "screenshot"
+
+    if not args.base_url:
+        if args.api_provider == "deepseek":
+            args.base_url = DEFAULT_DEEPSEEK_BASE_URL
+        else:
+            args.base_url = DEFAULT_FIREWORKS_BASE_URL
+    if not args.model:
+        if args.api_provider == "deepseek":
+            args.model = "deepseek-v4-flash-vision-exp"
+        else:
+            args.model = DEFAULT_FIREWORKS_MODEL
+    return args
+
+
+def _safe_model_slug(model: str) -> str:
+    return model.replace("/", "__").replace(":", "_")
+
+
+def _load_meta_tasks(args: argparse.Namespace) -> dict[str, list[str]]:
+    with open(args.test_all_meta_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+
+    if args.task_ids.strip():
+        wanted = [t.strip() for t in args.task_ids.split(",") if t.strip()]
+        wanted_set = set(wanted)
+        filtered: dict[str, list[str]] = {}
+        for domain, ids in meta.items():
+            matched = [tid for tid in ids if tid in wanted_set]
+            if matched:
+                filtered[domain] = matched
+        if not filtered:
+            raise SystemExit(f"None of --task_ids={wanted} were found in {args.test_all_meta_path}")
+        meta = filtered
+    elif args.domain != "all":
+        meta = {args.domain: meta[args.domain]}
+
+    return meta
+
+
+def _filter_unfinished(
+    meta: dict[str, list[str]],
+    result_root: str,
+    limit: int = 0,
+) -> list[tuple[str, str]]:
+    pending: list[tuple[str, str]] = []
+    for domain, ids in meta.items():
+        for tid in ids:
+            res_file = os.path.join(result_root, domain, tid, "result.txt")
+            if os.path.exists(res_file):
+                continue
+            pending.append((domain, tid))
+            if limit > 0 and len(pending) >= limit:
+                return pending
+    return pending
+
+
+def _summarize_results(meta: dict[str, list[str]], result_root: str) -> dict[str, Any]:
+    scores: list[float] = []
+    binary_passes = 0
+    per_task: dict[str, float] = {}
+    total_prompt = 0
+    total_cached = 0
+    total_completion = 0
+    total_steps = 0
+
+    for domain, ids in meta.items():
+        for tid in ids:
+            task_dir = os.path.join(result_root, domain, tid)
+            res_file = os.path.join(task_dir, "result.txt")
+            if not os.path.exists(res_file):
+                continue
+            try:
+                with open(res_file, "r", encoding="utf-8") as f:
+                    val = float(f.read().strip())
+            except Exception:
+                val = 0.0
+            scores.append(val)
+            per_task[f"{domain}/{tid}"] = val
+            if val >= 0.999:
+                binary_passes += 1
+            usage_file = os.path.join(task_dir, "zip_usage.json")
+            if os.path.exists(usage_file):
+                try:
+                    with open(usage_file, "r", encoding="utf-8") as f:
+                        u = json.load(f)
+                    total_prompt += int(u.get("prompt_tokens", 0))
+                    total_cached += int(u.get("cached_tokens", 0))
+                    total_completion += int(u.get("completion_tokens", 0))
+                    total_steps += int(u.get("env_steps", 0))
+                except Exception:
+                    pass
+
+    completed = len(scores)
+    return {
+        "completed": completed,
+        "total_selected": sum(len(v) for v in meta.values()),
+        "partial_score_pct": round((sum(scores) / completed) * 100.0, 2) if completed else 0.0,
+        "binary_pass_count": binary_passes,
+        "binary_pass_pct": round((binary_passes / completed) * 100.0, 2) if completed else 0.0,
+        "avg_steps": round(total_steps / completed, 1) if completed else 0.0,
+        "prompt_tokens": total_prompt,
+        "cached_tokens": total_cached,
+        "cache_hit_pct": round((total_cached / total_prompt) * 100.0, 1) if total_prompt else 0.0,
+        "completion_tokens": total_completion,
+        "per_task": per_task,
+    }
+
+
+def _install_docker_resource_patch(args: argparse.Namespace) -> None:
+    """Apply RAM/CPU/disk overrides before DesktopEnv.__init__ starts the Docker VM."""
+    from desktop_env.providers.docker.provider import DockerProvider
+
+    if getattr(DockerProvider.__init__, "_zip_patched", False):
+        return
+    orig_init = DockerProvider.__init__
+
+    def _patched_init(self: Any, region: str) -> None:
+        orig_init(self, region)
+        self.environment["RAM_SIZE"] = args.docker_ram_size
+        self.environment["CPU_CORES"] = args.docker_cpu_cores
+        self.environment["DISK_SIZE"] = args.docker_disk_size
+
+    _patched_init._zip_patched = True  # type: ignore[attr-defined]
+    DockerProvider.__init__ = _patched_init  # type: ignore[method-assign]
+
+
+def _worker_loop(
+    task_queue: Any,
+    args: argparse.Namespace,
+    result_root: str,
+    shared_scores: Any,
+) -> None:
+    os.chdir(args.osworld_dir)
+    if args.osworld_dir not in sys.path:
+        sys.path.insert(0, args.osworld_dir)
+
+    import lib_run_single
+    from desktop_env.desktop_env import DesktopEnv
+    from task_loader import load_task_config, resolve_task_json_path
+
+    worker_log = logging.getLogger(f"zip.worker.{current_process().name}")
+    env = None
+    try:
+        snapshot_name = None
+        if args.provider_name == "aws":
+            from desktop_env.providers.aws.manager import IMAGE_ID_MAP
+
+            screen_size = (args.screen_width, args.screen_height)
+            snapshot_name = IMAGE_ID_MAP[args.region].get(
+                screen_size, IMAGE_ID_MAP[args.region][(1920, 1080)]
+            )
+        elif args.provider_name == "docker":
+            _install_docker_resource_patch(args)
+
+        env = DesktopEnv(
+            path_to_vm=args.path_to_vm,
+            action_space="pyautogui",
+            provider_name=args.provider_name,
+            region=args.region,
+            snapshot_name=snapshot_name,
+            screen_size=(args.screen_width, args.screen_height),
+            headless=args.headless,
+            os_type="Ubuntu",
+            require_a11y_tree=False,
+            enable_proxy=True,
+            client_password=args.client_password,
+            force_disable_vnc=not args.enable_vnc,
+            force_disable_recording=not args.enable_recording,
+        )
+        active_environments.append(env)
+
+        agent = ZipOSWorldAgent(
+            model=args.model,
+            base_url=args.base_url,
+            screen_width=args.screen_width,
+            screen_height=args.screen_height,
+            base_reasoning_effort=args.base_reasoning_effort,
+            max_tokens=args.max_tokens,
+            temperature=args.temperature,
+            enable_macro_planner=not args.disable_macro_planner,
+            enable_verify_before_done=not args.disable_verify_before_done,
+            ocr_backend=args.ocr_backend,
+        )
+
+        while True:
+            try:
+                domain, example_id = task_queue.get(timeout=3)
+            except Exception:
+                break
+
+            example_result_dir = os.path.join(result_root, domain, example_id)
+            os.makedirs(example_result_dir, exist_ok=True)
+            t0 = time.perf_counter()
+
+            try:
+                config_file = resolve_task_json_path(
+                    task_id=example_id,
+                    base_dir=args.test_config_base_dir,
+                    domain=domain,
+                    eval_version=args.eval_version,
+                )
+                example = load_task_config(
+                    config_file,
+                    task_id=example_id,
+                    base_dir=args.test_config_base_dir,
+                    domain=domain,
+                    eval_version=args.eval_version,
+                )
+                worker_log.info(
+                    "[%s] Starting %s/%s: %s",
+                    current_process().name,
+                    domain,
+                    example_id,
+                    example["instruction"][:120],
+                )
+                lib_run_single.run_single_example(
+                    agent,
+                    env,
+                    example,
+                    args.max_steps,
+                    example["instruction"],
+                    args,
+                    example_result_dir,
+                    shared_scores,
+                )
+            except Exception as exc:
+                import traceback
+
+                worker_log.error(
+                    "[%s] Task %s/%s failed with exception: %s\n%s",
+                    current_process().name,
+                    domain,
+                    example_id,
+                    exc,
+                    traceback.format_exc(),
+                )
+                with open(os.path.join(example_result_dir, "error.txt"), "w", encoding="utf-8") as f:
+                    f.write(f"{exc}\n\n{traceback.format_exc()}")
+            finally:
+                usage = agent.usage_summary()
+                usage["wall_seconds"] = round(time.perf_counter() - t0, 2)
+                with open(
+                    os.path.join(example_result_dir, "zip_usage.json"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    json.dump(usage, f, indent=2)
+    finally:
+        if env is not None:
+            try:
+                env.close()
+            except Exception as exc:
+                worker_log.warning("Error closing env: %s", exc)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    osworld_dir = os.path.abspath(args.osworld_dir)
+    args.osworld_dir = osworld_dir
+    os.chdir(osworld_dir)
+    if osworld_dir not in sys.path:
+        sys.path.insert(0, osworld_dir)
+
+    if os.path.exists(".env"):
+        try:
+            from dotenv import load_dotenv
+
+            load_dotenv()
+        except Exception:
+            pass
+
+    os.makedirs("logs", exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d@%H%M%S")
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler(os.path.join("logs", f"zip-osworld-{ts}.log"), encoding="utf-8"),
+        ],
+    )
+    log = logging.getLogger("zip.runner")
+
+    result_root = os.path.join(
+        os.path.abspath(args.result_dir),
+        args.action_space,
+        args.observation_type,
+        _safe_model_slug(args.model),
+    )
+    os.makedirs(result_root, exist_ok=True)
+    with open(os.path.join(result_root, "args.json"), "w", encoding="utf-8") as f:
+        json.dump(vars(args), f, indent=2)
+
+    meta = _load_meta_tasks(args)
+    pending = _filter_unfinished(meta, result_root, limit=args.limit)
+    log.info(
+        "Zip Strict GUI-Only OSWorld 2.1 | model=%s | provider=%s | pending=%d / total=%d | num_envs=%d | max_steps=%d",
+        args.model,
+        args.provider_name,
+        len(pending),
+        sum(len(v) for v in meta.values()),
+        args.num_envs,
+        args.max_steps,
+    )
+    if not pending:
+        summary = _summarize_results(meta, result_root)
+        log.info("All selected tasks already completed: %s", json.dumps(summary, indent=2))
+        return 0
+
+    def _handle_sig(signum: int, _frame: Any) -> None:
+        global is_terminating
+        if is_terminating:
+            return
+        is_terminating = True
+        log.warning("Received signal %d; stopping worker processes...", signum)
+        for p in processes:
+            if p.is_alive():
+                p.terminate()
+        sys.exit(1)
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    with Manager() as manager:
+        task_queue = manager.Queue()
+        shared_scores = manager.list()
+        for item in pending:
+            task_queue.put(item)
+
+        worker_count = max(1, min(args.num_envs, len(pending)))
+        for idx in range(worker_count):
+            p = Process(
+                target=_worker_loop,
+                args=(task_queue, args, result_root, shared_scores),
+                name=f"ZipEnv-{idx + 1}",
+            )
+            p.daemon = False
+            p.start()
+            processes.append(p)
+
+        for p in processes:
+            p.join()
+
+    summary = _summarize_results(meta, result_root)
+    summary_path = os.path.join(result_root, "zip_summary.json")
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+
+    log.info("=== ZIP STRICT GUI-ONLY OSWORLD 2.1 SUMMARY ===")
+    log.info(
+        "Completed: %d/%d | Partial Score: %.2f%% | Strict Binary Pass: %d/%d (%.2f%%) | Avg Steps: %.1f | Prompt Cache Hit: %.1f%%",
+        summary["completed"],
+        summary["total_selected"],
+        summary["partial_score_pct"],
+        summary["binary_pass_count"],
+        summary["completed"],
+        summary["binary_pass_pct"],
+        summary["avg_steps"],
+        summary["cache_hit_pct"],
+    )
+    log.info("Saved full summary to %s", summary_path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2,3 +2,5 @@
 *.app/
 *.iconset/
 *.png
+__pycache__/
+*.pyc

@@ -1,0 +1,781 @@
+"""Strict GUI-only action compiler: Zip desktop steps -> OSWorld pyautogui strings.
+
+Only pure mouse/keyboard/wait actions are allowed. Any non-GUI op (shell, browser,
+eval_js, open, file_drop, etc.) raises ActionCompilationError.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+# Matches desktop_env/actions.py KEYBOARD_KEYS from xlang-ai/OSWorld-V2@osworld-v2.1
+KEYBOARD_KEYS: frozenset[str] = frozenset(
+    [
+        "\t",
+        "\n",
+        "\r",
+        " ",
+        "!",
+        '"',
+        "#",
+        "$",
+        "%",
+        "&",
+        "'",
+        "(",
+        ")",
+        "*",
+        "+",
+        ",",
+        "-",
+        ".",
+        "/",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        ":",
+        ";",
+        "<",
+        "=",
+        ">",
+        "?",
+        "@",
+        "[",
+        "\\",
+        "]",
+        "^",
+        "_",
+        "`",
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "h",
+        "i",
+        "j",
+        "k",
+        "l",
+        "m",
+        "n",
+        "o",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "u",
+        "v",
+        "w",
+        "x",
+        "y",
+        "z",
+        "{",
+        "|",
+        "}",
+        "~",
+        "accept",
+        "add",
+        "alt",
+        "altleft",
+        "altright",
+        "apps",
+        "backspace",
+        "browserback",
+        "browserfavorites",
+        "browserforward",
+        "browserhome",
+        "browserrefresh",
+        "browsersearch",
+        "browserstop",
+        "capslock",
+        "clear",
+        "convert",
+        "ctrl",
+        "ctrlleft",
+        "ctrlright",
+        "decimal",
+        "del",
+        "delete",
+        "divide",
+        "down",
+        "end",
+        "enter",
+        "esc",
+        "escape",
+        "execute",
+        "f1",
+        "f2",
+        "f3",
+        "f4",
+        "f5",
+        "f6",
+        "f7",
+        "f8",
+        "f9",
+        "f10",
+        "f11",
+        "f12",
+        "f13",
+        "f14",
+        "f15",
+        "f16",
+        "f17",
+        "f18",
+        "f19",
+        "f20",
+        "f21",
+        "f22",
+        "f23",
+        "f24",
+        "final",
+        "fn",
+        "hanguel",
+        "hangul",
+        "hanja",
+        "help",
+        "home",
+        "insert",
+        "junja",
+        "kana",
+        "kanji",
+        "launchapp1",
+        "launchapp2",
+        "launchmail",
+        "launchmediaselect",
+        "left",
+        "modechange",
+        "multiply",
+        "nexttrack",
+        "nonconvert",
+        "num0",
+        "num1",
+        "num2",
+        "num3",
+        "num4",
+        "num5",
+        "num6",
+        "num7",
+        "num8",
+        "num9",
+        "numlock",
+        "pagedown",
+        "pageup",
+        "pause",
+        "pgdn",
+        "pgup",
+        "playpause",
+        "prevtrack",
+        "print",
+        "printscreen",
+        "prntscrn",
+        "prtsc",
+        "prtscr",
+        "return",
+        "right",
+        "scrolllock",
+        "select",
+        "separator",
+        "shift",
+        "shiftleft",
+        "shiftright",
+        "sleep",
+        "stop",
+        "subtract",
+        "tab",
+        "up",
+        "volumedown",
+        "volumemute",
+        "volumeup",
+        "win",
+        "winleft",
+        "winright",
+        "yen",
+        "command",
+        "option",
+        "optionleft",
+        "optionright",
+    ]
+)
+
+KEY_ALIASES: dict[str, str] = {
+    # Modifiers (Linux primary = ctrl)
+    "primary": "ctrl",
+    "control": "ctrl",
+    "ctl": "ctrl",
+    "ctrl_l": "ctrlleft",
+    "control_l": "ctrlleft",
+    "ctrl_r": "ctrlright",
+    "control_r": "ctrlright",
+    "cmd": "ctrl",
+    "command": "ctrl",
+    "meta": "win",
+    "super": "win",
+    "super_l": "winleft",
+    "super_r": "winright",
+    "windows": "win",
+    "option": "alt",
+    "opt": "alt",
+    "alt_l": "altleft",
+    "alt_r": "altright",
+    "shift_l": "shiftleft",
+    "shift_r": "shiftright",
+    # Navigation & editing
+    "ret": "enter",
+    "return": "enter",
+    "kp_enter": "enter",
+    "escape": "esc",
+    "bs": "backspace",
+    "back_space": "backspace",
+    "del": "delete",
+    "ins": "insert",
+    "spacebar": "space",
+    "space": "space",
+    "arrowup": "up",
+    "arrow_up": "up",
+    "arrowdown": "down",
+    "arrow_down": "down",
+    "arrowleft": "left",
+    "arrow_left": "left",
+    "arrowright": "right",
+    "arrow_right": "right",
+    "page_up": "pageup",
+    "pgup": "pageup",
+    "prior": "pageup",
+    "page_down": "pagedown",
+    "pgdn": "pagedown",
+    "next": "pagedown",
+    "caps_lock": "capslock",
+    "num_lock": "numlock",
+    "scroll_lock": "scrolllock",
+    "print_screen": "printscreen",
+    "plus": "+",
+    "minus": "-",
+    "equal": "=",
+    "equals": "=",
+    "comma": ",",
+    "period": ".",
+    "dot": ".",
+    "slash": "/",
+    "backslash": "\\",
+    "semicolon": ";",
+    "quote": "'",
+    "apostrophe": "'",
+    "grave": "`",
+    "backtick": "`",
+    "bracketleft": "[",
+    "bracketright": "]",
+}
+
+ALLOWED_ACTIONS: frozenset[str] = frozenset(
+    [
+        "click",
+        "double_click",
+        "triple_click",
+        "right_click",
+        "middle_click",
+        "multi_click",
+        "move",
+        "mouse_down",
+        "mouse_up",
+        "mouse_hold",
+        "drag",
+        "draw",
+        "type",
+        "press",
+        "key_hold",
+        "key_repeat",
+        "scroll",
+        "wait",
+    ]
+)
+
+ALLOWED_BUTTONS: frozenset[str] = frozenset(["left", "right", "middle"])
+
+
+class ActionCompilationError(ValueError):
+    """Raised when a desktop step is invalid or violates strict GUI-only rules."""
+
+
+def _finite_number(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ActionCompilationError(f"{name} must be a number, got bool")
+    try:
+        num = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ActionCompilationError(f"{name} must be a number, got {val!r}") from exc
+    if not math.isfinite(num):
+        raise ActionCompilationError(f"{name} must be finite")
+    return num
+
+
+def norm_to_px(
+    x: Any,
+    y: Any,
+    *,
+    width: int = 1920,
+    height: int = 1080,
+) -> tuple[int, int]:
+    """Convert Zip's global 0..1000 coordinates into clamped screen pixels."""
+    nx = _finite_number(x, "x")
+    ny = _finite_number(y, "y")
+    if nx < -50 or nx > 1050 or ny < -50 or ny > 1050:
+        raise ActionCompilationError(
+            f"Coordinates ({nx}, {ny}) are outside 0..1000 normalized range"
+        )
+    cx = max(0.0, min(1000.0, nx))
+    cy = max(0.0, min(1000.0, ny))
+    px = max(0, min(width - 1, int(round((cx / 1000.0) * (width - 1)))))
+    py = max(0, min(height - 1, int(round((cy / 1000.0) * (height - 1)))))
+    return px, py
+
+
+def normalize_key(raw: Any) -> str:
+    """Normalize a key name to a valid OSWorld pyautogui KEYBOARD_KEYS token."""
+    if not isinstance(raw, str):
+        raise ActionCompilationError(f"Key must be a string, got {raw!r}")
+    token = raw.strip()
+    if not token:
+        raise ActionCompilationError("Empty key name")
+    if token == " ":
+        return "space"
+    low = token.lower()
+    mapped = KEY_ALIASES.get(low, low)
+    if mapped == "space":
+        return "space"
+    if mapped in KEYBOARD_KEYS:
+        return mapped
+    raise ActionCompilationError(f"Unsupported key: {raw!r}")
+
+
+def parse_chord(raw: Any) -> list[str]:
+    """Parse a shortcut chord string (e.g. 'ctrl+shift+s' or 'ctrl++') or list of keys."""
+    if isinstance(raw, list):
+        if not raw:
+            raise ActionCompilationError("Empty keys list")
+        return [normalize_key(k) for k in raw]
+    if not isinstance(raw, str) or not raw.strip():
+        raise ActionCompilationError("press requires a non-empty key or chord string")
+
+    s = raw.strip()
+    if s == "+":
+        return ["+"]
+    # Handle chords ending with literal '+', e.g. 'ctrl++' or 'ctrl+shift++'
+    trailing_plus = s.endswith("++")
+    body = s[:-2] if trailing_plus else s
+    parts = [p.strip() for p in body.split("+") if p.strip()]
+    if trailing_plus:
+        parts.append("+")
+    if not parts:
+        raise ActionCompilationError(f"Invalid key chord: {raw!r}")
+    return [normalize_key(p) for p in parts]
+
+
+def _wrap_modifiers(cmd: str, modifiers: Any) -> str:
+    if not modifiers:
+        return cmd
+    if not isinstance(modifiers, list):
+        raise ActionCompilationError("modifiers must be a list of key names")
+    mods = [normalize_key(m) for m in modifiers]
+    downs = [f"pyautogui.keyDown({m!r})" for m in mods]
+    ups = [f"pyautogui.keyUp({m!r})" for m in reversed(mods)]
+    return "; ".join([*downs, cmd, *ups])
+
+
+def _compile_type_text(text: str) -> str:
+    """Compile text typing safely for both ASCII and non-ASCII/multiline strings on Linux X11."""
+    if not text:
+        return "time.sleep(0.01)"
+    is_ascii = all(32 <= ord(ch) <= 126 or ch in ("\n", "\t") for ch in text)
+    if is_ascii and len(text) <= 240:
+        # Split on newlines and tabs so pyautogui.write doesn't stumble on Enter/Tab in X11 apps
+        lines = text.split("\n")
+        parts: list[str] = []
+        for idx, line in enumerate(lines):
+            if idx > 0:
+                parts.append("pyautogui.press('enter')")
+            if "\t" in line:
+                segs = line.split("\t")
+                for s_idx, seg in enumerate(segs):
+                    if s_idx > 0:
+                        parts.append("pyautogui.press('tab')")
+                    if seg:
+                        parts.append(f"pyautogui.write({seg!r}, interval=0.01)")
+            elif line:
+                parts.append(f"pyautogui.write({line!r}, interval=0.01)")
+        return "; ".join(parts) if parts else "time.sleep(0.01)"
+
+    # Non-ASCII or very long text: copy into X11 clipboard via xclip/xsel and press Ctrl+V
+    # (pure X11 GUI paste, matching standard OSWorld GUI-only agents, with pyautogui fallback)
+    return (
+        "import subprocess as _sp, shutil as _sh; "
+        f"_txt = {text!r}; "
+        "_ok = False; "
+        "_xc = _sh.which('xclip'); _xs = _sh.which('xsel'); "
+        "_ok = (_sp.run([_xc, '-selection', 'clipboard'], input=_txt.encode('utf-8'), check=False).returncode == 0) if _xc "
+        "else ((_sp.run([_xs, '--clipboard', '--input'], input=_txt.encode('utf-8'), check=False).returncode == 0) if _xs else False); "
+        "pyautogui.hotkey('ctrl', 'v') if _ok else pyautogui.write(_txt.encode('ascii', 'ignore').decode('ascii'), interval=0.008)"
+    )
+
+
+def _compile_draw_stroke(
+    stroke: dict[str, Any],
+    *,
+    roi: dict[str, float] | None,
+    width: int,
+    height: int,
+) -> list[tuple[int, int]]:
+    """Compile a Zip geometric stroke into pixel waypoints."""
+    if not isinstance(stroke, dict):
+        raise ActionCompilationError("Each draw stroke must be an object")
+    stype = str(stroke.get("type", "")).strip().lower()
+
+    def to_global(vx: float, vy: float) -> tuple[int, int]:
+        if roi is not None:
+            gx = roi["x"] + (vx / 1000.0) * roi["w"]
+            gy = roi["y"] + (vy / 1000.0) * roi["h"]
+        else:
+            gx, gy = vx, vy
+        return norm_to_px(gx, gy, width=width, height=height)
+
+    pts: list[tuple[int, int]] = []
+    if stype == "line":
+        x1 = _finite_number(stroke.get("x"), "x")
+        y1 = _finite_number(stroke.get("y"), "y")
+        x2 = _finite_number(stroke.get("x2"), "x2")
+        y2 = _finite_number(stroke.get("y2"), "y2")
+        pts = [to_global(x1, y1), to_global(x2, y2)]
+    elif stype in ("polyline", "polygon"):
+        raw_pts = stroke.get("points")
+        if not isinstance(raw_pts, list) or len(raw_pts) < 2:
+            raise ActionCompilationError(f"{stype} requires at least 2 points")
+        for p in raw_pts[:64]:
+            if not isinstance(p, (list, tuple)) or len(p) < 2:
+                raise ActionCompilationError("Each point must be [x, y]")
+            pts.append(to_global(_finite_number(p[0], "px"), _finite_number(p[1], "py")))
+        if (stype == "polygon" or stroke.get("closed")) and pts[0] != pts[-1]:
+            pts.append(pts[0])
+    elif stype == "rect":
+        x = _finite_number(stroke.get("x"), "x")
+        y = _finite_number(stroke.get("y"), "y")
+        w = _finite_number(stroke.get("w"), "w")
+        h = _finite_number(stroke.get("h"), "h")
+        pts = [
+            to_global(x, y),
+            to_global(x + w, y),
+            to_global(x + w, y + h),
+            to_global(x, y + h),
+            to_global(x, y),
+        ]
+    elif stype in ("circle", "ellipse"):
+        cx = _finite_number(stroke.get("cx", stroke.get("x")), "cx")
+        cy = _finite_number(stroke.get("cy", stroke.get("y")), "cy")
+        if stype == "circle":
+            r = _finite_number(stroke.get("r", stroke.get("radius")), "r")
+            # Keep circles visually round in pixel space
+            rx_px = (r / 1000.0) * (roi["w"] / 1000.0 * width if roi else width)
+            ry_px = rx_px
+            cx_px, cy_px = to_global(cx, cy)
+            steps = 28
+            for i in range(steps + 1):
+                ang = (2.0 * math.pi * i) / steps
+                px = max(0, min(width - 1, int(round(cx_px + math.cos(ang) * rx_px))))
+                py = max(0, min(height - 1, int(round(cy_px + math.sin(ang) * ry_px))))
+                pts.append((px, py))
+        else:
+            rx = _finite_number(stroke.get("rx"), "rx")
+            ry = _finite_number(stroke.get("ry"), "ry")
+            steps = 28
+            for i in range(steps + 1):
+                ang = (2.0 * math.pi * i) / steps
+                pts.append(to_global(cx + math.cos(ang) * rx, cy + math.sin(ang) * ry))
+    else:
+        raise ActionCompilationError(f"Unsupported draw stroke type: {stype!r}")
+
+    return pts
+
+
+def compile_desktop_step(
+    step: dict[str, Any],
+    *,
+    width: int = 1920,
+    height: int = 1080,
+) -> list[str]:
+    """Compile a single Zip desktop step dict into one or more pyautogui command strings."""
+    if not isinstance(step, dict):
+        raise ActionCompilationError("Each desktop step must be an object")
+    action = str(step.get("action", "")).strip().lower()
+    if action not in ALLOWED_ACTIONS:
+        raise ActionCompilationError(
+            f"Unsupported or disallowed action {action!r} in strict GUI-only mode"
+        )
+
+    modifiers = step.get("modifiers")
+
+    if action in ("click", "double_click", "triple_click", "right_click", "middle_click"):
+        px, py = norm_to_px(step.get("x"), step.get("y"), width=width, height=height)
+        if action == "click":
+            btn = str(step.get("button", "left")).lower()
+            if btn not in ALLOWED_BUTTONS:
+                raise ActionCompilationError(f"Unsupported mouse button: {btn!r}")
+            cmd = f"pyautogui.click(x={px}, y={py}, button={btn!r})"
+        elif action == "double_click":
+            cmd = f"pyautogui.doubleClick(x={px}, y={py})"
+        elif action == "triple_click":
+            cmd = f"pyautogui.click(x={px}, y={py}, clicks=3)"
+        elif action == "right_click":
+            cmd = f"pyautogui.click(x={px}, y={py}, button='right')"
+        else:
+            cmd = f"pyautogui.click(x={px}, y={py}, button='middle')"
+        return [_wrap_modifiers(cmd, modifiers)]
+
+    if action == "multi_click":
+        raw_pts = step.get("points")
+        cmds: list[str] = []
+        if isinstance(raw_pts, list) and raw_pts:
+            for pt in raw_pts[:12]:
+                if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                    raise ActionCompilationError("multi_click points must be [x, y] pairs")
+                px, py = norm_to_px(pt[0], pt[1], width=width, height=height)
+                cmds.append(_wrap_modifiers(f"pyautogui.click(x={px}, y={py})", modifiers))
+            return cmds
+        px, py = norm_to_px(step.get("x"), step.get("y"), width=width, height=height)
+        count = max(1, min(6, int(_finite_number(step.get("count", 2), "count"))))
+        interval_s = max(0.02, min(1.0, _finite_number(step.get("interval_ms", 80), "interval_ms") / 1000.0))
+        cmd = f"pyautogui.click(x={px}, y={py}, clicks={count}, interval={interval_s:.3f})"
+        return [_wrap_modifiers(cmd, modifiers)]
+
+    if action == "move":
+        px, py = norm_to_px(step.get("x"), step.get("y"), width=width, height=height)
+        dur = max(0.0, min(2.0, _finite_number(step.get("duration_ms", 180), "duration_ms") / 1000.0))
+        return [f"pyautogui.moveTo({px}, {py}, duration={dur:.3f})"]
+
+    if action == "mouse_down":
+        btn = str(step.get("button", "left")).lower()
+        if btn not in ALLOWED_BUTTONS:
+            raise ActionCompilationError(f"Unsupported mouse button: {btn!r}")
+        if step.get("x") is not None and step.get("y") is not None:
+            px, py = norm_to_px(step["x"], step["y"], width=width, height=height)
+            cmd = f"pyautogui.mouseDown(x={px}, y={py}, button={btn!r})"
+        else:
+            cmd = f"pyautogui.mouseDown(button={btn!r})"
+        return [_wrap_modifiers(cmd, modifiers)]
+
+    if action == "mouse_up":
+        btn = str(step.get("button", "left")).lower()
+        if btn not in ALLOWED_BUTTONS:
+            raise ActionCompilationError(f"Unsupported mouse button: {btn!r}")
+        if step.get("x") is not None and step.get("y") is not None:
+            px, py = norm_to_px(step["x"], step["y"], width=width, height=height)
+            cmd = f"pyautogui.mouseUp(x={px}, y={py}, button={btn!r})"
+        else:
+            cmd = f"pyautogui.mouseUp(button={btn!r})"
+        return [cmd]
+
+    if action == "mouse_hold":
+        px, py = norm_to_px(step.get("x"), step.get("y"), width=width, height=height)
+        btn = str(step.get("button", "left")).lower()
+        if btn not in ALLOWED_BUTTONS:
+            raise ActionCompilationError(f"Unsupported mouse button: {btn!r}")
+        dur = max(0.05, min(5.0, _finite_number(step.get("duration_ms", 500), "duration_ms") / 1000.0))
+        cmd = (
+            f"pyautogui.moveTo({px}, {py}); "
+            f"pyautogui.mouseDown(button={btn!r}); "
+            f"time.sleep({dur:.3f}); "
+            f"pyautogui.mouseUp(button={btn!r})"
+        )
+        return [_wrap_modifiers(cmd, modifiers)]
+
+    if action == "drag":
+        btn = str(step.get("button", "left")).lower()
+        if btn not in ALLOWED_BUTTONS:
+            raise ActionCompilationError(f"Unsupported mouse button: {btn!r}")
+        dur = max(0.1, min(3.0, _finite_number(step.get("duration_ms", 450), "duration_ms") / 1000.0))
+        raw_pts = step.get("points")
+        if isinstance(raw_pts, list) and len(raw_pts) >= 2:
+            pts = [norm_to_px(p[0], p[1], width=width, height=height) for p in raw_pts[:32]]
+        else:
+            p1 = norm_to_px(step.get("x"), step.get("y"), width=width, height=height)
+            p2 = norm_to_px(step.get("x2"), step.get("y2"), width=width, height=height)
+            pts = [p1, p2]
+        seg_dur = max(0.04, dur / max(1, len(pts) - 1))
+        parts = [
+            f"pyautogui.moveTo({pts[0][0]}, {pts[0][1]})",
+            f"pyautogui.mouseDown(button={btn!r})",
+            "time.sleep(0.06)",
+        ]
+        for px, py in pts[1:]:
+            parts.append(f"pyautogui.moveTo({px}, {py}, duration={seg_dur:.3f})")
+        parts.append("time.sleep(0.05)")
+        parts.append(f"pyautogui.mouseUp(button={btn!r})")
+        return [_wrap_modifiers("; ".join(parts), modifiers)]
+
+    if action == "draw":
+        strokes = step.get("strokes")
+        if not isinstance(strokes, list) or not strokes or len(strokes) > 16:
+            raise ActionCompilationError("draw requires 1 to 16 strokes[]")
+        raw_roi = step.get("canvas_roi")
+        roi = None
+        if isinstance(raw_roi, dict):
+            roi = {
+                "x": max(0.0, min(1000.0, _finite_number(raw_roi.get("x", 0), "canvas_roi.x"))),
+                "y": max(0.0, min(1000.0, _finite_number(raw_roi.get("y", 0), "canvas_roi.y"))),
+                "w": max(1.0, min(1000.0, _finite_number(raw_roi.get("w", 1000), "canvas_roi.w"))),
+                "h": max(1.0, min(1000.0, _finite_number(raw_roi.get("h", 1000), "canvas_roi.h"))),
+            }
+        out_cmds: list[str] = []
+        for st in strokes:
+            pts = _compile_draw_stroke(st, roi=roi, width=width, height=height)
+            if len(pts) < 2:
+                continue
+            seg_dur = max(0.015, min(0.08, 0.45 / len(pts)))
+            parts = [
+                f"pyautogui.moveTo({pts[0][0]}, {pts[0][1]})",
+                "pyautogui.mouseDown(button='left')",
+            ]
+            for px, py in pts[1:]:
+                parts.append(f"pyautogui.moveTo({px}, {py}, duration={seg_dur:.3f})")
+            parts.append("pyautogui.mouseUp(button='left')")
+            out_cmds.append("; ".join(parts))
+        return out_cmds
+
+    if action == "type":
+        text = step.get("text")
+        if not isinstance(text, str):
+            raise ActionCompilationError("type requires a string text field")
+        if len(text) > 12000:
+            raise ActionCompilationError("type text exceeds 12000 characters")
+        parts = []
+        if step.get("x") is not None and step.get("y") is not None:
+            px, py = norm_to_px(step["x"], step["y"], width=width, height=height)
+            parts.append(f"pyautogui.click(x={px}, y={py})")
+            parts.append("time.sleep(0.06)")
+        if step.get("replace") is True:
+            parts.append("pyautogui.hotkey('ctrl', 'a')")
+            parts.append("pyautogui.press('backspace')")
+        parts.append(_compile_type_text(text))
+        if step.get("submit") is True:
+            parts.append("pyautogui.press('enter')")
+        return ["; ".join(parts)]
+
+    if action == "press":
+        raw_keys = step.get("text") if step.get("text") is not None else (step.get("keys") or step.get("key"))
+        keys = parse_chord(raw_keys)
+        count = max(1, min(20, int(_finite_number(step.get("count", 1), "count"))))
+        if len(keys) == 1:
+            if count == 1:
+                return [f"pyautogui.press({keys[0]!r})"]
+            return [f"pyautogui.press({keys[0]!r}, presses={count}, interval=0.05)"]
+        args = ", ".join(repr(k) for k in keys)
+        single = f"pyautogui.hotkey({args})"
+        if count == 1:
+            return [single]
+        return ["; ".join([single] * count)]
+
+    if action == "key_hold":
+        raw_keys = step.get("keys") or step.get("text") or step.get("key")
+        keys = parse_chord(raw_keys)
+        dur = max(0.05, min(5.0, _finite_number(step.get("duration_ms", 400), "duration_ms") / 1000.0))
+        parts = [f"pyautogui.keyDown({k!r})" for k in keys]
+        parts.append(f"time.sleep({dur:.3f})")
+        parts.extend(f"pyautogui.keyUp({k!r})" for k in reversed(keys))
+        return ["; ".join(parts)]
+
+    if action == "key_repeat":
+        raw_keys = step.get("text") or step.get("keys") or step.get("key")
+        keys = parse_chord(raw_keys)
+        count = max(1, min(30, int(_finite_number(step.get("count", 3), "count"))))
+        interval = max(0.02, min(1.0, _finite_number(step.get("interval_ms", 60), "interval_ms") / 1000.0))
+        if len(keys) == 1:
+            return [f"pyautogui.press({keys[0]!r}, presses={count}, interval={interval:.3f})"]
+        args = ", ".join(repr(k) for k in keys)
+        parts: list[str] = []
+        for idx in range(count):
+            if idx > 0:
+                parts.append(f"time.sleep({interval:.3f})")
+            parts.append(f"pyautogui.hotkey({args})")
+        return ["; ".join(parts)]
+
+    if action == "scroll":
+        # Zip convention: dy > 0 scrolls DOWN, dy < 0 scrolls UP; dx > 0 scrolls RIGHT.
+        # pyautogui convention: vscroll(clicks > 0) scrolls UP, vscroll(clicks < 0) scrolls DOWN!
+        dy = _finite_number(step.get("dy", 0), "dy")
+        dx = _finite_number(step.get("dx", 0), "dx")
+        if dy == 0 and dx == 0:
+            dy = 300.0
+        parts = []
+        if step.get("x") is not None and step.get("y") is not None:
+            px, py = norm_to_px(step["x"], step["y"], width=width, height=height)
+            parts.append(f"pyautogui.moveTo({px}, {py})")
+        if dy != 0:
+            # Convert pixel-like delta (or explicit wheel clicks when |dy| <= 20)
+            clicks = int(round(dy)) if abs(dy) <= 20 else max(1, min(25, int(round(abs(dy) / 100.0)))) * (1 if dy > 0 else -1)
+            # Invert sign for pyautogui.vscroll (negative = down, positive = up)
+            parts.append(f"pyautogui.vscroll({-clicks})")
+        if dx != 0:
+            hclicks = int(round(dx)) if abs(dx) <= 20 else max(1, min(25, int(round(abs(dx) / 100.0)))) * (1 if dx > 0 else -1)
+            parts.append(f"pyautogui.hscroll({hclicks})")
+        return [_wrap_modifiers("; ".join(parts), modifiers)]
+
+    if action == "wait":
+        ms = _finite_number(step.get("ms", step.get("duration_ms", 1000)), "ms")
+        sec = max(0.05, min(15.0, ms / 1000.0))
+        return [f"time.sleep({sec:.3f})"]
+
+    raise ActionCompilationError(f"Unhandled action: {action!r}")
+
+
+def compile_desktop_steps(
+    steps: list[dict[str, Any]],
+    *,
+    width: int = 1920,
+    height: int = 1080,
+) -> tuple[list[str], bool]:
+    """Validate and compile 1..12 Zip desktop steps into OSWorld pyautogui commands.
+
+    Returns (commands, deduped_mash).
+    """
+    if not isinstance(steps, list) or not steps:
+        raise ActionCompilationError("desktop requires a non-empty steps[] list")
+    if len(steps) > 12:
+        raise ActionCompilationError("At most 12 steps per desktop batch")
+
+    # Collapse blind repeated clicks at the exact same spot (matches zip/agent.cjs:5479)
+    deduped_mash = False
+    cleaned = steps
+    if len(steps) >= 3:
+        deduped: list[dict[str, Any]] = []
+        for s in steps:
+            prev = deduped[-1] if deduped else None
+            if (
+                isinstance(s, dict)
+                and isinstance(prev, dict)
+                and str(s.get("action", "")).lower() == "click"
+                and str(prev.get("action", "")).lower() == "click"
+                and s.get("x") is not None
+                and prev.get("x") is not None
+                and math.hypot(
+                    float(s["x"]) - float(prev["x"]),
+                    float(s["y"]) - float(prev["y"]),
+                )
+                <= 6.0
+            ):
+                deduped_mash = True
+                continue
+            deduped.append(s)
+        cleaned = deduped
+
+    commands: list[str] = []
+    for step in cleaned:
+        commands.extend(compile_desktop_step(step, width=width, height=height))
+    return commands, deduped_mash

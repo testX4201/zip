@@ -1,0 +1,504 @@
+"""Comprehensive offline unit & end-to-end simulation tests for Zip's OSWorld 2.1 GUI-only harness."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw
+
+_ZIP_PARENT = str(Path(__file__).resolve().parents[1])
+if _ZIP_PARENT not in sys.path:
+    sys.path.insert(0, _ZIP_PARENT)
+
+from osworld import (  # noqa: E402
+    ROI_NOTE_PREFIX,
+    SYSTEM_PROMPT_LINUX_GUI,
+    ActionCompilationError,
+    HostOCR,
+    ZipOSWorldAgent,
+    annotate_coordinate_grid,
+    build_gui_tools,
+    compact_trajectory,
+    compile_desktop_step,
+    compile_desktop_steps,
+    crop_roi_with_grid,
+    encode_full_frame,
+    frame_diff_ratio,
+    norm_to_px,
+    normalize_key,
+    parse_chord,
+    prune_old_images,
+)
+from osworld import run_multienv_zip as runner_mod  # noqa: E402
+
+
+def _make_png(width: int = 1920, height: int = 1080, bg: tuple[int, int, int] = (30, 34, 42), box: tuple[int, int, int, int] | None = None) -> bytes:
+    img = Image.new("RGB", (width, height), bg)
+    if box is not None:
+        draw = ImageDraw.Draw(img)
+        draw.rectangle(box, fill=(240, 240, 240))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class _FakeOCR(HostOCR):
+    def __init__(self, labels: list[dict[str, Any]]) -> None:
+        super().__init__(backend="none")
+        self._fake_labels = labels
+
+    @property
+    def backend_name(self) -> str:
+        return "fake_ocr"
+
+    def recognize(self, png_bytes: bytes, *, roi=None, near=None, limit: int = 32) -> list[dict[str, Any]]:
+        return list(self._fake_labels[:limit])
+
+
+class TestActions(unittest.TestCase):
+    def test_norm_to_px_boundaries(self) -> None:
+        self.assertEqual(norm_to_px(0, 0, width=1920, height=1080), (0, 0))
+        self.assertEqual(norm_to_px(1000, 1000, width=1920, height=1080), (1919, 1079))
+        self.assertEqual(norm_to_px(500, 500, width=1920, height=1080), (960, 540))
+        with self.assertRaises(ActionCompilationError):
+            norm_to_px(2000, 500)
+        with self.assertRaises(ActionCompilationError):
+            norm_to_px(True, 500)
+
+    def test_key_normalization_and_chords(self) -> None:
+        self.assertEqual(normalize_key("primary"), "ctrl")
+        self.assertEqual(normalize_key("cmd"), "ctrl")
+        self.assertEqual(normalize_key("Super"), "win")
+        self.assertEqual(normalize_key("Return"), "enter")
+        self.assertEqual(normalize_key("ArrowLeft"), "left")
+        self.assertEqual(normalize_key("Escape"), "esc")
+        self.assertEqual(parse_chord("ctrl+shift+s"), ["ctrl", "shift", "s"])
+        self.assertEqual(parse_chord("ctrl++"), ["ctrl", "+"])
+        self.assertEqual(parse_chord(["Alt", "F4"]), ["alt", "f4"])
+        with self.assertRaises(ActionCompilationError):
+            normalize_key("nonexistent_weird_key")
+
+    def test_scroll_sign_inversion_and_modifiers(self) -> None:
+        # Zip dy > 0 = scroll DOWN -> pyautogui.vscroll(-N)
+        cmds_down = compile_desktop_step({"action": "scroll", "x": 500, "y": 500, "dy": 400})
+        self.assertIn("pyautogui.moveTo(960, 540)", cmds_down[0])
+        self.assertIn("pyautogui.vscroll(-4)", cmds_down[0])
+
+        # Zip dy < 0 = scroll UP -> pyautogui.vscroll(+N)
+        cmds_up = compile_desktop_step({"action": "scroll", "dy": -300, "modifiers": ["ctrl"]})
+        self.assertIn("pyautogui.keyDown('ctrl')", cmds_up[0])
+        self.assertIn("pyautogui.vscroll(3)", cmds_up[0])
+        self.assertIn("pyautogui.keyUp('ctrl')", cmds_up[0])
+
+    def test_type_ascii_multiline_and_unicode(self) -> None:
+        cmds_ascii = compile_desktop_step(
+            {"action": "type", "x": 200, "y": 300, "text": "hello\nworld", "replace": True, "submit": True}
+        )
+        c = cmds_ascii[0]
+        self.assertIn("pyautogui.click(x=384, y=324)", c)
+        self.assertIn("pyautogui.hotkey('ctrl', 'a')", c)
+        self.assertIn("pyautogui.write('hello', interval=0.01)", c)
+        self.assertIn("pyautogui.press('enter')", c)
+        self.assertIn("pyautogui.write('world', interval=0.01)", c)
+
+        cmds_uni = compile_desktop_step({"action": "type", "text": "café — 東京"})
+        self.assertIn("xclip", cmds_uni[0])
+        self.assertIn("pyautogui.hotkey('ctrl', 'v')", cmds_uni[0])
+
+    def test_drag_draw_and_mash_dedupe(self) -> None:
+        drag_cmds = compile_desktop_step({"action": "drag", "x": 100, "y": 200, "x2": 500, "y2": 600})
+        self.assertIn("pyautogui.mouseDown", drag_cmds[0])
+        self.assertIn("pyautogui.moveTo(960, 647", drag_cmds[0])
+        self.assertIn("pyautogui.mouseUp", drag_cmds[0])
+
+        draw_cmds = compile_desktop_step(
+            {
+                "action": "draw",
+                "canvas_roi": {"x": 100, "y": 100, "w": 500, "h": 500},
+                "strokes": [{"type": "circle", "cx": 500, "cy": 500, "r": 200}],
+            }
+        )
+        self.assertEqual(len(draw_cmds), 1)
+        self.assertIn("pyautogui.mouseDown(button='left')", draw_cmds[0])
+        self.assertIn("pyautogui.mouseUp(button='left')", draw_cmds[0])
+
+        batch, deduped = compile_desktop_steps(
+            [
+                {"action": "click", "x": 500, "y": 500},
+                {"action": "click", "x": 501, "y": 501},
+                {"action": "click", "x": 502, "y": 499},
+            ]
+        )
+        self.assertTrue(deduped)
+        self.assertEqual(len(batch), 1)
+
+    def test_strict_gui_rejects_non_gui_actions(self) -> None:
+        for bad in ("shell", "browser", "eval_js", "open", "file_drop", "live"):
+            with self.assertRaises(ActionCompilationError):
+                compile_desktop_step({"action": bad, "text": "ls"})
+
+
+class TestVisionAndCompaction(unittest.TestCase):
+    def test_grid_and_roi_do_not_mutate_and_label_globally(self) -> None:
+        raw_png = _make_png(1920, 1080, bg=(20, 20, 20), box=(900, 400, 1100, 600))
+        data_url, sz = encode_full_frame(raw_png, max_dim=1440, grid=True)
+        self.assertEqual(sz, (1920, 1080))
+        self.assertTrue(data_url.startswith("data:image/jpeg;base64,"))
+        decoded = Image.open(io.BytesIO(base64.b64decode(data_url.split(",", 1)[1])))
+        self.assertEqual(decoded.size, (1440, 810))
+
+        # Original image copy stays untouched
+        img = Image.new("RGB", (400, 300), (10, 10, 10))
+        annotated = annotate_coordinate_grid(img)
+        self.assertEqual(img.getpixel((40, 2)), (10, 10, 10))
+        self.assertNotEqual(annotated.tobytes(), img.tobytes())
+
+        roi_out = crop_roi_with_grid(raw_png, {"x": 450, "y": 350, "w": 150, "h": 200})
+        self.assertIn(ROI_NOTE_PREFIX, roi_out["note"])
+        self.assertIn("x=450..600", roi_out["note"])
+        self.assertIn("y=350..550", roi_out["note"])
+        self.assertTrue(roi_out["data_url"].startswith("data:image/jpeg;base64,"))
+
+    def test_frame_diff_stagnation_detection(self) -> None:
+        png1 = _make_png(640, 360, bg=(30, 30, 30))
+        png2 = _make_png(640, 360, bg=(30, 30, 30))
+        png3 = _make_png(640, 360, bg=(30, 30, 30), box=(0, 0, 320, 360))
+        self.assertEqual(frame_diff_ratio(png1, png2), 0.0)
+        self.assertGreater(frame_diff_ratio(png1, png3), 0.4)
+
+    def test_long_horizon_compaction_and_image_pruning_integrity(self) -> None:
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": SYSTEM_PROMPT_LINUX_GUI},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Instruction: Complete 100 steps."},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAA"}},
+                ],
+            },
+        ]
+        for i in range(30):
+            cid = f"call_{i}"
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": "desktop",
+                                "arguments": json.dumps({"steps": [{"action": "click", "x": 100 + i, "y": 200}]}),
+                            },
+                        }
+                    ],
+                }
+            )
+            messages.append({"role": "tool", "tool_call_id": cid, "content": f"Dispatched step {i}"})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"Step {i + 1} observation."},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,IMG{i}"}},
+                    ],
+                }
+            )
+
+        mem = {"output_file": "/home/user/report.xlsx", "rows_done": "28/30"}
+        compacted = compact_trajectory(messages, mem, max_messages=44, keep_recent=20)
+        self.assertTrue(compacted)
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertEqual(messages[2]["role"], "user")
+        self.assertIn("[Compacted trajectory ledger]", messages[2]["content"])
+        self.assertIn("/home/user/report.xlsx", messages[2]["content"])
+
+        # Verify ZERO orphaned role="tool" messages
+        valid_ids: set[str] = set()
+        for m in messages:
+            if m["role"] == "assistant" and m.get("tool_calls"):
+                for tc in m["tool_calls"]:
+                    valid_ids.add(tc["id"])
+            if m["role"] == "tool":
+                self.assertIn(m["tool_call_id"], valid_ids)
+
+        prune_old_images(messages, keep_full=2)
+        remaining_imgs = sum(
+            sum(1 for p in m["content"] if isinstance(p, dict) and p.get("type") == "image_url")
+            for m in messages
+            if isinstance(m.get("content"), list)
+        )
+        self.assertLessEqual(remaining_imgs, 2)
+
+
+class TestAgentEndToEndMock(unittest.TestCase):
+    def test_full_strict_gui_flow_roi_stagnation_ask_user_verify_done(self) -> None:
+        calls: list[dict[str, Any]] = []
+        scripted = [
+            # Subturn 1 on step 1: vision(roi) + memory(set) — ZERO VM steps!
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Zooming into File menu and recording goal.",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "vision",
+                                        "arguments": json.dumps({"action": "roi", "x": 0, "y": 0, "w": 200, "h": 120}),
+                                    },
+                                },
+                                {
+                                    "id": "tc_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "memory",
+                                        "arguments": json.dumps({"action": "set", "key": "target", "value": "save.txt"}),
+                                    },
+                                },
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 500, "completion_tokens": 40, "prompt_tokens_details": {"cached_tokens": 0}},
+            },
+            # Subturn 2 on step 1: concrete desktop burst
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_3",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "note": "Click input and type text",
+                                                "steps": [
+                                                    {"action": "click", "x": 100, "y": 50},
+                                                    {"action": "type", "text": "hello", "submit": True},
+                                                ],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 800, "completion_tokens": 30, "prompt_tokens_details": {"cached_tokens": 450}},
+            },
+            # Step 2 (stagnant screenshot!): agent asks user a clarifying question
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_4",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "ask_user",
+                                        "arguments": json.dumps({"question": "Which folder should I export to?"}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+            # Step 3 (with user_response + changed screen): model calls finish(done) -> triggers verify gate!
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_5",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "finish",
+                                        "arguments": json.dumps({"status": "done", "summary": "Saved file."}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+            # Step 3 subturn 2 (after verify gate): confirms finish(done) -> emits ["DONE"]!
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_6",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "finish",
+                                        "arguments": json.dumps({"status": "done", "summary": "Verified saved."}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+        ]
+
+        def fake_client(body: dict[str, Any]) -> dict[str, Any]:
+            calls.append(body)
+            return scripted.pop(0)
+
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_verify_before_done=True,
+            client_fn=fake_client,
+            ocr_engine=_FakeOCR([{"text": "File", "x": 42, "y": 24, "w": 30, "h": 14}]),
+        )
+        agent.task_current_date = "2026-12-23"
+
+        png_a = _make_png(1920, 1080, bg=(25, 25, 25))
+        png_b = _make_png(1920, 1080, bg=(25, 25, 25), box=(200, 200, 1400, 800))
+
+        # Step 1: internal ROI + memory -> emits desktop burst in 1 OSWorld step
+        resp1, acts1 = agent.predict("Save hello to save.txt", {"screenshot": png_a})
+        self.assertIn("Click input", resp1)
+        self.assertEqual(len(acts1), 2)
+        self.assertIn("pyautogui.click(x=192, y=54", acts1[0])
+        self.assertIn("pyautogui.write('hello'", acts1[1])
+        self.assertEqual(agent.memory.get("target"), "save.txt")
+        self.assertEqual(agent.stats["roi_calls"], 1)
+        # Verify task_current_date was injected into Turn 0
+        self.assertIn("2026-12-23", calls[0]["messages"][1]["content"][0]["text"])
+        # Verify tools are strictly GUI-only
+        tool_names = {t["function"]["name"] for t in build_gui_tools()}
+        self.assertEqual(tool_names, {"desktop", "vision", "memory", "reason", "finish", "ask_user"})
+
+        # Step 2: identical screenshot triggers stagnation + OCR injection + medium reasoning, emits ask_user
+        resp2, acts2 = agent.predict("Save hello to save.txt", {"screenshot": png_a})
+        self.assertEqual(acts2, [])
+        self.assertEqual(resp2, "Which folder should I export to?")
+        self.assertEqual(agent.stats["stagnation_events"], 1)
+        # Check stagnation + OCR made it into the prompt sent to LLM
+        last_user_before_ask = [m for m in calls[2]["messages"] if m["role"] == "user"][-1]["content"][0]["text"]
+        self.assertIn("Stagnation detected", last_user_before_ask)
+        self.assertIn("File", last_user_before_ask)
+
+        # Step 3: changed screenshot + user_response -> verify gate fires once -> emits ["DONE"]
+        resp3, acts3 = agent.predict(
+            "Save hello to save.txt",
+            {"screenshot": png_b, "user_response": "Use ~/Documents"},
+        )
+        self.assertEqual(acts3, ["DONE"])
+        self.assertIn("Verified saved", resp3)
+        usage = agent.usage_summary()
+        self.assertEqual(usage["env_steps"], 3)
+        self.assertGreater(usage["cache_hit_rate"], 0.0)
+
+    def test_infeasible_emits_fail_immediately(self) -> None:
+        def fake_client(_body: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_fail",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "finish",
+                                        "arguments": json.dumps(
+                                            {"status": "infeasible", "summary": "Source file does not exist."}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            client_fn=fake_client,
+            ocr_engine=_FakeOCR([]),
+        )
+        resp, acts = agent.predict("Edit missing file", {"screenshot": _make_png(640, 360)})
+        self.assertEqual(acts, ["FAIL"])
+        self.assertIn("does not exist", resp)
+
+    def test_runner_meta_filter_and_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_path = os.path.join(tmp, "meta.json")
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump({"tasks": ["001", "002", "003"]}, f)
+            args = runner_mod.parse_args(
+                ["--test_all_meta_path", meta_path, "--task_ids", "001,003", "--num_envs", "2"]
+            )
+            self.assertEqual(args.action_space, "pyautogui")
+            self.assertEqual(args.observation_type, "screenshot")
+            meta = runner_mod._load_meta_tasks(args)
+            self.assertEqual(meta, {"tasks": ["001", "003"]})
+
+            # Mark 001 complete with score 1.0, leave 003 unfinished
+            t1_dir = os.path.join(tmp, "res", "tasks", "001")
+            os.makedirs(t1_dir, exist_ok=True)
+            with open(os.path.join(t1_dir, "result.txt"), "w", encoding="utf-8") as f:
+                f.write("1.0\n")
+            with open(os.path.join(t1_dir, "zip_usage.json"), "w", encoding="utf-8") as f:
+                json.dump({"prompt_tokens": 1000, "cached_tokens": 600, "completion_tokens": 200, "env_steps": 12}, f)
+
+            pending = runner_mod._filter_unfinished(meta, os.path.join(tmp, "res"))
+            self.assertEqual(pending, [("tasks", "003")])
+
+            t3_dir = os.path.join(tmp, "res", "tasks", "003")
+            os.makedirs(t3_dir, exist_ok=True)
+            with open(os.path.join(t3_dir, "result.txt"), "w", encoding="utf-8") as f:
+                f.write("0.5\n")
+
+            summary = runner_mod._summarize_results(meta, os.path.join(tmp, "res"))
+            self.assertEqual(summary["completed"], 2)
+            self.assertEqual(summary["partial_score_pct"], 75.0)
+            self.assertEqual(summary["binary_pass_count"], 1)
+            self.assertEqual(summary["binary_pass_pct"], 50.0)
+            self.assertEqual(summary["cache_hit_pct"], 60.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

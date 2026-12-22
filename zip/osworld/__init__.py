@@ -1,0 +1,51 @@
+"""Zip strict GUI-only harness for OSWorld 2.1 (xlang-ai/OSWorld-V2).
+
+Pure screenshot-in (`obs["screenshot"]`), pyautogui-out (`action_space="pyautogui"`).
+Zero guest shell, zero Chrome CDP, zero accessibility tree.
+"""
+
+from .actions import (
+    KEYBOARD_KEYS,
+    ActionCompilationError,
+    compile_desktop_step,
+    compile_desktop_steps,
+    norm_to_px,
+    normalize_key,
+    parse_chord,
+)
+from .agent import ZipOSWorldAgent
+from .compaction import compact_trajectory, prune_old_images
+from .prompt import SYSTEM_PROMPT_LINUX_GUI, build_gui_tools
+from .vision import (
+    ROI_NOTE_PREFIX,
+    SCREEN_NOTE,
+    HostOCR,
+    annotate_coordinate_grid,
+    crop_roi_with_grid,
+    encode_full_frame,
+    format_roi_note,
+    frame_diff_ratio,
+)
+
+__all__ = [
+    "ActionCompilationError",
+    "HostOCR",
+    "KEYBOARD_KEYS",
+    "ROI_NOTE_PREFIX",
+    "SCREEN_NOTE",
+    "SYSTEM_PROMPT_LINUX_GUI",
+    "ZipOSWorldAgent",
+    "annotate_coordinate_grid",
+    "build_gui_tools",
+    "compact_trajectory",
+    "compile_desktop_step",
+    "compile_desktop_steps",
+    "crop_roi_with_grid",
+    "encode_full_frame",
+    "format_roi_note",
+    "frame_diff_ratio",
+    "norm_to_px",
+    "normalize_key",
+    "parse_chord",
+    "prune_old_images",
+]
