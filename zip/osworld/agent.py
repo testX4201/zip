@@ -183,6 +183,8 @@ class ZipOSWorldAgent:
 
         # Set externally by OSWorld's `_configure_agent_for_task`
         self.task_current_date: Optional[str] = None
+        # Optional path to append structured per-turn forensic JSONL trace
+        self.trace_path: Optional[str] = None
 
         # Per-episode state (initialized in reset())
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
@@ -241,6 +243,21 @@ class ZipOSWorldAgent:
         out["env_steps"] = self.step_count
         out["ocr_backend"] = self._ocr.backend_name
         return out
+
+    def _trace(self, event: str, payload: dict[str, Any]) -> None:
+        if not self.trace_path:
+            return
+        try:
+            rec = {
+                "ts": round(time.time(), 3),
+                "step": self.step_count,
+                "event": event,
+                **payload,
+            }
+            with open(self.trace_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+        except Exception:
+            pass
 
     def _call_llm(self, body: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -534,6 +551,18 @@ class ZipOSWorldAgent:
             diff_ratio = frame_diff_ratio(self._prev_png, cur_png)
             stagnation_note = self._build_stagnation_feedback(cur_png, diff_ratio)
             macro_plan = self._collect_macro_plan(timeout_s=0.05)
+            self._trace(
+                "obs",
+                {
+                    "screen_size": [sw, sh],
+                    "diff_ratio": diff_ratio,
+                    "stagnant_streak": self._stagnant_streak,
+                    "error_streak": self._error_streak,
+                    "has_stagnation_note": bool(stagnation_note),
+                    "has_macro_plan": bool(macro_plan),
+                    "has_user_response": bool(user_response),
+                },
+            )
 
             note_parts = [f"Step {self.step_count} observation (screen_diff={diff_ratio:.4f})."]
             if user_response:
@@ -827,12 +856,38 @@ class ZipOSWorldAgent:
                 prune_old_images(self.messages, keep_full=self.keep_full_images)
 
             if ask_user_question is not None and emitted_actions is None:
+                self._trace("ask_user", {"subturn": subturn, "effort": effort, "question": ask_user_question})
                 return ask_user_question, []
 
             if emitted_actions is not None:
+                self._trace(
+                    "emit",
+                    {
+                        "subturn": subturn,
+                        "effort": effort,
+                        "finish_reason": finish_reason,
+                        "tool_names": [str((tc.get("function") or {}).get("name", "")) for tc in tool_calls],
+                        "actions": emitted_actions,
+                        "had_error": turn_had_error,
+                        "commentary": "\n".join(commentary_parts).strip()[:240],
+                    },
+                )
                 return "\n".join(commentary_parts).strip() or "Executed GUI actions.", emitted_actions
 
+            self._trace(
+                "subturn",
+                {
+                    "subturn": subturn,
+                    "effort": effort,
+                    "finish_reason": finish_reason,
+                    "tool_names": [str((tc.get("function") or {}).get("name", "")) for tc in tool_calls],
+                    "roi_count": len(roi_attachments),
+                    "had_error": turn_had_error,
+                },
+            )
+
         # Exhausted internal subturns without a desktop/finish call — emit a safe WAIT
+        self._trace("subturn_exhausted", {"max_internal_subturns": self.max_internal_subturns})
         return (
             "\n".join(commentary_parts).strip() or "Observing screen before next action.",
             ["WAIT"],

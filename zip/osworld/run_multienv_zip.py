@@ -242,6 +242,70 @@ def _summarize_results(meta: dict[str, list[str]], result_root: str) -> dict[str
     }
 
 
+def _write_diagnostic_report(
+    meta: dict[str, list[str]],
+    result_root: str,
+    summary: dict[str, Any],
+) -> str:
+    """Write a concise, paste-ready forensic report of every task run in this batch."""
+    lines: list[str] = [
+        "# Zip OSWorld 2.1 Forensic Batch Report",
+        "",
+        f"- Completed: **{summary['completed']}/{summary['total_selected']}**",
+        f"- Partial score: **{summary['partial_score_pct']:.2f}%** | Strict binary pass: **{summary['binary_pass_count']}/{summary['completed']} ({summary['binary_pass_pct']:.2f}%)**",
+        f"- Avg steps: **{summary['avg_steps']}** | Prompt cache hit: **{summary['cache_hit_pct']:.1f}%** | Tokens: prompt={summary['prompt_tokens']}, cached={summary['cached_tokens']}, completion={summary['completion_tokens']}",
+        "",
+    ]
+    for domain, ids in meta.items():
+        for tid in ids:
+            task_dir = os.path.join(result_root, domain, tid)
+            if not os.path.isdir(task_dir):
+                continue
+            lines.append(f"## Task `{domain}/{tid}`")
+            res_txt = os.path.join(task_dir, "result.txt")
+            res_json = os.path.join(task_dir, "result.json")
+            err_txt = os.path.join(task_dir, "error.txt")
+            usage_json = os.path.join(task_dir, "zip_usage.json")
+            trace_jsonl = os.path.join(task_dir, "zip_trace.jsonl")
+
+            if os.path.exists(res_txt):
+                lines.append(f"- **Score (`result.txt`):** `{Path(res_txt).read_text(encoding='utf-8').strip()}`")
+            else:
+                lines.append("- **Score (`result.txt`):** MISSING (did not reach evaluation)")
+            if os.path.exists(res_json):
+                raw_j = Path(res_json).read_text(encoding="utf-8", errors="replace").strip()
+                lines.append(f"- **Evaluator detail (`result.json`):** `{raw_j[:600]}`")
+            if os.path.exists(usage_json):
+                lines.append(f"- **Usage (`zip_usage.json`):** `{Path(usage_json).read_text(encoding='utf-8').strip()}`")
+            if os.path.exists(err_txt):
+                err_body = Path(err_txt).read_text(encoding="utf-8", errors="replace").strip()
+                lines.append("- **Exception (`error.txt`):**")
+                lines.append("```text")
+                lines.append(err_body[:2500])
+                lines.append("```")
+            if os.path.exists(trace_jsonl):
+                raw_lines = [
+                    ln for ln in Path(trace_jsonl).read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()
+                ]
+                err_events = [ln for ln in raw_lines if '"had_error": true' in ln or '"has_stagnation_note": true' in ln or '"subturn_exhausted"' in ln]
+                lines.append(f"- **Trace events:** {len(raw_lines)} total, {len(err_events)} warning/stagnation/error events")
+                if err_events:
+                    lines.append("- **Sample warnings/errors (first 5):**")
+                    lines.append("```jsonl")
+                    lines.extend(err_events[:5])
+                    lines.append("```")
+                lines.append("- **Tail trace (last 8 events):**")
+                lines.append("```jsonl")
+                lines.extend(raw_lines[-8:])
+                lines.append("```")
+            lines.append("")
+
+    report_path = os.path.join(result_root, "zip_diagnostic_report.md")
+    with open(report_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return report_path
+
+
 def _install_docker_resource_patch(args: argparse.Namespace) -> None:
     """Apply RAM/CPU/disk overrides before DesktopEnv.__init__ starts the Docker VM."""
     from desktop_env.providers.docker.provider import DockerProvider
@@ -326,6 +390,10 @@ def _worker_loop(
 
             example_result_dir = os.path.join(result_root, domain, example_id)
             os.makedirs(example_result_dir, exist_ok=True)
+            trace_file = os.path.join(example_result_dir, "zip_trace.jsonl")
+            if os.path.exists(trace_file):
+                os.remove(trace_file)
+            agent.trace_path = trace_file
             t0 = time.perf_counter()
 
             try:
@@ -481,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     summary_path = os.path.join(result_root, "zip_summary.json")
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
+    report_path = _write_diagnostic_report(meta, result_root, summary)
 
     log.info("=== ZIP STRICT GUI-ONLY OSWORLD 2.1 SUMMARY ===")
     log.info(
@@ -494,7 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         summary["avg_steps"],
         summary["cache_hit_pct"],
     )
-    log.info("Saved full summary to %s", summary_path)
+    log.info("Saved summary to %s and forensic report to %s", summary_path, report_path)
     return 0
 
 

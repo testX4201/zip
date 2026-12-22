@@ -499,6 +499,12 @@ class TestAgentEndToEndMock(unittest.TestCase):
             self.assertEqual(summary["binary_pass_pct"], 50.0)
             self.assertEqual(summary["cache_hit_pct"], 60.0)
 
+            report_path = runner_mod._write_diagnostic_report(meta, os.path.join(tmp, "res"), summary)
+            report_text = Path(report_path).read_text(encoding="utf-8")
+            self.assertIn("Zip OSWorld 2.1 Forensic Batch Report", report_text)
+            self.assertIn("tasks/001", report_text)
+            self.assertIn("75.00%", report_text)
+
 
 if __name__ == "__main__":
     unittest.main()
