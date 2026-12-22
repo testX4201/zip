@@ -308,6 +308,39 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
     precondition(Session.detectPermissionIssue(message: "Network timed out.") == nil)
     print("PASS  Permission issue detection, build token stability, and notice dismissal")
 
+    // Made-up keys in the shape Google and Fireworks use.
+    let googleKey = "AIza" + String(repeating: "x", count: 35)
+    precondition(KeyOwner.of(googleKey) == .google && KeyOwner.of(" " + googleKey + "\n") == .google)
+    precondition(KeyOwner.of("AQ." + String(repeating: "x", count: 45)) == .google)
+    precondition(KeyOwner.of("fw_" + String(repeating: "x", count: 24)) == .fireworks)
+    precondition(KeyOwner.of("AIza") == nil && KeyOwner.of("What is AQ. short for in chemistry?") == nil)
+    precondition(KeyOwner.appears(in: "use " + googleKey + " for this") && !KeyOwner.appears(in: "open fw_notes"))
+    // The first two are Google's own words for a wrong key and for no key.
+    precondition(Gemini.failure("API key not valid. Please pass a valid API key.") == .rejected)
+    precondition(Gemini.failure("Permission denied on the service.") == .blocked)
+    precondition(Gemini.failure("API key expired. Please renew the API key.") == .expired)
+    precondition(Gemini.failure("You exceeded your current quota, please check your plan.") == .limited)
+    precondition(Gemini.failure("") == .silent)
+    let guarded = Session()
+    guarded.connect("synthetic_secret_98765432", .flash, "Test")
+    guarded.input = googleKey
+    guarded.liveEdit()
+    precondition(guarded.prefs && guarded.pastedKey == googleKey && guarded.input.isEmpty)
+    guarded.prefs = false
+    precondition(guarded.pastedKey == nil)
+    guarded.input = "sign in with " + googleKey
+    guarded.run()
+    precondition(!guarded.working && !guarded.prefs && guarded.failure.contains("API key"))
+    guarded.input = "sign in with synthetic_secret_98765432"
+    guarded.run()
+    precondition(!guarded.working && guarded.failure.contains("API key"))
+    precondition(guarded.promptHistory.isEmpty, "a key reached the prompt history")
+    let scratch = Vault(account: "Check", service: "dev.zip.test." + UUID().uuidString)
+    precondition(!scratch.isSaved && scratch.store("one") && scratch.isSaved)
+    precondition(scratch.store("two") && scratch.read() == "two")
+    precondition(scratch.forget() && !scratch.isSaved)
+    print("PASS  API keys recognized, kept out of prompts and history, saved and removed in Keychain")
+
     // Verify click-through overlays (like ZipCursor) never obstruct CaptureTarget.verify,
     // while interactive Zip windows still block clicks inside Zip's own UI.
     let fakeOwnPID: pid_t = 4242
@@ -445,16 +478,17 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
     precondition(
       aimPt != nil && abs(aimPt!.x - 110.0 / 160.0) < 0.04 && abs(aimPt!.y - 75.0 / 120.0) < 0.04,
       "ReflexEngine must locate white bullseye centroid on blue arena in BGRA buffer")
-    // Motion-aware PixelSettle tile diff & persistent-video mask checks
-    let settlePrev = [UInt8](repeating: 40, count: 160 * 90)
-    var settleCur = settlePrev
-    for y in 0..<10 {
-      for x in 0..<10 { settleCur[y * 160 + x] = 200 }  // tile 0 changed
-    }
-    let changed = PixelSettle.changedTiles(prev: settlePrev, cur: settleCur, width: 160, height: 90)
-    precondition(changed == Set([0]), "PixelSettle must detect changed tile 0")
-    let masked = PixelSettle.maskPersistentMotion(tiles: changed, counts: [0: 5], samples: 10)
-    precondition(masked.isEmpty, "PixelSettle must mask persistent motion tiles (e.g. playing video)")
+    // A changed area counts, and a playing video does not.
+    let still = [UInt8](repeating: 40, count: 320 * 180)
+    var moved = still
+    for y in 0..<18 { for x in 0..<18 { moved[y * 320 + x] = 200 } }
+    let changed = ScreenWatch.changedTiles(prev: still, cur: moved, width: 320, height: 180)
+    precondition(changed == Set([0]), "ScreenWatch must notice the changed corner")
+    precondition(ScreenWatch.changedTiles(prev: still, cur: still, width: 320, height: 180).isEmpty)
+    precondition(ScreenWatch.withoutMotion(changed, recent: [changed]) == changed)
+    precondition(
+      ScreenWatch.withoutMotion(changed, recent: Array(repeating: changed, count: 10)).isEmpty,
+      "ScreenWatch must ignore an area that never stops moving")
     // Freefall session-chord safety guard (Lock / Log Out / Force Quit refused; Cmd+A / Cmd+V allowed)
     precondition(
       NativePointer.isRefusedSessionChord(keyCode: 12, flags: [.maskCommand, .maskControl]),
@@ -471,7 +505,7 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
     precondition(
       !NativePointer.isRefusedSessionChord(keyCode: 9, flags: [.maskCommand]),
       "Cmd+V must be allowed")
-    print("PASS  Click-through cursor verify, fullscreen Chrome split-window guard, 120Hz ReflexEngine BGRA, PixelSettle & Freefall session-chord guard")
+    print("PASS  Click-through cursor verify, fullscreen Chrome split-window guard, 120Hz ReflexEngine BGRA, ScreenWatch & session-chord guard")
     try await checkMenu(s)
     if CommandLine.arguments.contains("--render") {
       try await render(s, "home", dark: false)

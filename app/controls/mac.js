@@ -2,6 +2,7 @@
 // contents, AXValue attributes or native pointers leave this adapter.
 const { randomUUID } = require("node:crypto");
 const { cleanName } = require("./map");
+const { frontApp } = require("./front");
 
 const roles = new Map([
   ["AXButton", "button"],
@@ -235,7 +236,15 @@ function createAdapter(lib) {
           const id = pid(background);
           if (id <= 0 || id === process.pid) return null;
           app = own(application(id));
-        } else app = copy(attribute, desktop, key("AXFocusedApplication"));
+        } else {
+          app = copy(attribute, desktop, key("AXFocusedApplication"));
+          if (!app) {
+            const front = frontApp("darwin");
+            if (front?.pid > 0 && front.pid !== process.pid) {
+              app = own(application(front.pid));
+            }
+          }
+        }
         const owner = pid(app);
         // Setting a timeout on the system-wide object changes the entire
         // process. Limit individual application/element calls instead.

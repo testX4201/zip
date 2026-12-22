@@ -398,9 +398,15 @@ struct Dialogue: View {
 struct Composer: View {
   @ObservedObject var s: Session
   @ObservedObject var live: Live
+  @ObservedObject var talk: Talk
   @FocusState private var focused: Bool
   private var busy: Bool { s.working || live.committed || s.choosing }
   private var hasInput: Bool { !s.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+  private var voiceHelp: String {
+    if s.talk.active { return "End the conversation" }
+    if s.listening { return "Finish dictation" }
+    return s.hasGemini ? "Talk to Zip" : "Dictate on this Mac"
+  }
   var status: String {
     if s.listening { return "Listening on this Mac" }
     if s.choosing { return "Choose a window" }
@@ -443,10 +449,9 @@ struct Composer: View {
           Button("Whole screen", systemImage: "rectangle.inset.filled") { s.captureWholeScreen() }
           Button("Choose window…", systemImage: "macwindow") { s.chooseWindow() }
           Button("Attach image…", systemImage: "photo") { s.chooseFile() }
-          Button("Paste image", systemImage: "doc.on.clipboard") { _ = s.pasteImage() }
-            .disabled(
-              NSPasteboard.general.string(forType: .string) != nil
-                || NSImage(pasteboard: .general) == nil)
+          Button("Paste image", systemImage: "doc.on.clipboard") {
+            if !s.pasteImage() { s.info = "There’s no picture on the clipboard." }
+          }
           Divider()
           Button("Try sample invoices", systemImage: "doc.text") { s.sample() }
         } label: {
@@ -462,7 +467,7 @@ struct Composer: View {
         .help("Attach a snapshot or image")
         .disabled(busy)
         TextField(
-          "", text: $s.input, prompt: Text(s.mode.hint).foregroundStyle(.secondary),
+          "", text: $s.input, prompt: Text(s.canSteer ? "What should change?" : s.mode.hint).foregroundStyle(.secondary),
           axis: .vertical
         )
         .textFieldStyle(.plain)
@@ -488,16 +493,16 @@ struct Composer: View {
           s.historyDown()
           return .handled
         }
-        .disabled(busy)
+        .disabled(busy && !s.canSteer)
         if live.active && !live.committed {
           WorkspaceIconButton("stop.fill", "Stop reply (Esc)") { s.stop() }
         }
         if !busy {
           WorkspaceIconButton(
-            s.listening ? "waveform.circle.fill" : "mic.fill",
-            s.listening ? "Stop dictating" : "Dictate on this Mac",
-            active: s.listening
-          ) { s.dictate() }
+            s.talk.active ? "waveform" : s.listening ? "waveform.circle.fill" : "mic.fill",
+            voiceHelp,
+            active: s.talk.active || s.listening
+          ) { s.toggleVoice() }
         }
         if busy {
           Button {
@@ -545,6 +550,7 @@ struct Composer: View {
           )
           .allowsHitTesting(false)
       )
+      TalkStrip(talk: s.talk) { s.talk.end() }
     }
     .task {
       try? await Task.sleep(for: .milliseconds(45))
@@ -558,16 +564,12 @@ struct Composer: View {
 struct WorkspaceView: View {
   @ObservedObject var s: Session
   @ObservedObject var live: Live
+  @ObservedObject private var access = Access.shared
   init(_ s: Session) {
     self.s = s
     self.live = s.live
   }
   var empty: Bool { s.turns.isEmpty && !live.active && s.photo == nil && !s.working }
-  private var missingPermission: PermissionIssue? {
-    if !Permissions.hasScreenRecording { return .screenRecording }
-    if !Permissions.hasAccessibility { return .accessibility }
-    return nil
-  }
   private var noticeText: String {
     if !s.failure.isEmpty { return s.failure }
     if !live.message.isEmpty { return live.message }
@@ -600,11 +602,8 @@ struct WorkspaceView: View {
             }
             Divider()
             Menu("Permissions") {
-              Text(
-                "Screen Recording: "
-                  + (Permissions.hasScreenRecording ? "Granted" : "Needs setup"))
-              Text(
-                "Accessibility: " + (Permissions.hasAccessibility ? "Granted" : "Needs setup"))
+              Text("Screen Recording: " + (access.screen ? "On" : "Off"))
+              Text("Accessibility: " + (access.control ? "On" : "Off"))
               Divider()
               Button("Reset & Open Screen Recording…") { s.fixPermission(.screenRecording) }
               Button("Reset & Open Accessibility…") { s.fixPermission(.accessibility) }
@@ -636,7 +635,7 @@ struct WorkspaceView: View {
           }
           .buttonStyle(WorkspacePillStyle(prominent: true, compact: true))
         }
-        if let missing = missingPermission {
+        if let missing = access.missing {
           Button {
             s.fixPermission(missing)
           } label: {
@@ -791,7 +790,7 @@ struct WorkspaceView: View {
         .fill(.primary.opacity(0.08))
         .frame(height: 1)
 
-      Composer(s: s, live: live)
+      Composer(s: s, live: live, talk: s.talk)
         .padding(.horizontal, 16)
         .padding(.top, 10)
         .padding(.bottom, 14)

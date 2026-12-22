@@ -12,9 +12,9 @@ enum SpeculativeIntent: Equatable {
 
   var badge: String {
     switch self {
-    case .switchChromeTab(let q): return "Pre-switched → \(q)"
-    case .openURL(let u): return "Pre-opened → \(u)"
-    case .switchApp(let a): return "Pre-focused → \(a)"
+    case .switchChromeTab(let q): return "Ready: \(q)"
+    case .openURL(let u): return "Ready: \(URL(string: u)?.host ?? u)"
+    case .switchApp(let a): return "Ready: \(a)"
     }
   }
 }
@@ -22,10 +22,10 @@ enum SpeculativeIntent: Equatable {
 struct SpeculativeCheckpoint {
   let intent: SpeculativeIntent
   let sourcePrompt: String
-  var previousAppPID: pid_t?
-  var previousChromeWindow: Int?
-  var previousChromeTabIndex: Int?
-  var openedChromeTabID: String?
+  var window: String?
+  var previousTab: String?
+  var openedTab: String?
+  var launchedApp: String?
 }
 
 enum SpeculativePlanner {
@@ -47,6 +47,24 @@ enum SpeculativePlanner {
     "gmail": "https://mail.google.com",
     "google": "https://www.google.com",
   ]
+
+  /// The one tab a name clearly means. Two equally good matches are left to the model.
+  static func match(_ query: String, in tabs: [Packet]) -> Packet? {
+    let q = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+    let words = q.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    guard !words.isEmpty else { return nil }
+    let scored = tabs.map { tab -> (Packet, Int) in
+      let title = (tab["title"] as? String ?? "").lowercased()
+      let host = (URL(string: tab["url"] as? String ?? "")?.host ?? "").lowercased()
+      let label = host.split(separator: ".").map(String.init)
+      if words.count == 1, label.contains(q) { return (tab, 100) }
+      if title.contains(q) { return (tab, 60) }
+      return (tab, words.allSatisfy { title.contains($0) || host.contains($0) } ? 40 : 0)
+    }
+    guard let best = scored.map(\.1).max(), best > 0 else { return nil }
+    let winners = scored.filter { $0.1 == best }
+    return winners.count == 1 ? winners[0].0 : nil
+  }
 
   static func analyze(_ raw: String) -> SpeculativeIntent? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -125,7 +143,6 @@ enum SpeculativePlanner {
   func onEdit(
     prompt: String,
     enabled: Bool,
-    engine: Engine,
     previousAppPID: pid_t?,
     onStatus: @escaping @MainActor (String) -> Void
   ) {
@@ -135,7 +152,7 @@ enum SpeculativePlanner {
 
     guard enabled else {
       if checkpoint != nil {
-        Task { await rollback(engine: engine, onStatus: onStatus) }
+        Task { await rollback(onStatus: onStatus) }
       }
       return
     }
@@ -146,7 +163,7 @@ enum SpeculativePlanner {
     if let active = checkpoint {
       if trimmed.isEmpty || deleted >= 3 || (nextIntent != nil && nextIntent != active.intent) {
         debounceTask?.cancel()
-        Task { await rollback(engine: engine, onStatus: onStatus) }
+        Task { await rollback(onStatus: onStatus) }
       } else {
         return
       }
@@ -159,74 +176,85 @@ enum SpeculativePlanner {
       try? await Task.sleep(for: .milliseconds(420))
       guard let self, !Task.isCancelled else { return }
       await self.execute(
-        intent: intent, sourcePrompt: trimmed, engine: engine, previousAppPID: previousAppPID,
-        onStatus: onStatus)
+        intent: intent, sourcePrompt: trimmed, previousAppPID: previousAppPID, onStatus: onStatus)
     }
   }
 
   private func execute(
     intent: SpeculativeIntent,
     sourcePrompt: String,
-    engine: Engine,
     previousAppPID: pid_t?,
     onStatus: @escaping @MainActor (String) -> Void
   ) async {
-    var cp = SpeculativeCheckpoint(
-      intent: intent, sourcePrompt: sourcePrompt, previousAppPID: previousAppPID)
-    do {
-      switch intent {
-      case .switchChromeTab(let query):
-        if let raw = try await engine.chrome(
-          "switch_tab", args: ["query": query, "read": false, "focus": true]) as? Packet
-        {
-          cp.previousChromeWindow = raw["window"] as? Int
-          cp.previousChromeTabIndex = raw["previousIndex"] as? Int
-          checkpoint = cp
-          onStatus(intent.badge + " · ⌫ undo")
-        }
-      case .openURL(let url):
-        // Check if an open tab already matches this host before opening a new one
-        if let tabs = try? await engine.chrome("list_tabs") as? [Packet],
-          let host = URL(string: url)?.host?.replacingOccurrences(of: "www.", with: "")
-        {
-          if let active = tabs.first(where: { ($0["active"] as? Bool) == true }) {
-            cp.previousChromeWindow = active["window"] as? Int
-            cp.previousChromeTabIndex = active["index"] as? Int
-          }
-          if let match = tabs.first(where: {
-            (($0["url"] as? String) ?? "").lowercased().contains(host)
-          }), let idx = match["index"] as? Int {
-            _ = try await engine.chrome(
-              "switch_tab",
-              args: [
-                "index": idx, "window": match["window"] as? Int ?? 1, "read": false, "focus": true,
-              ])
-            checkpoint = cp
-            onStatus("Pre-switched → \(host) · ⌫ undo")
-            return
-          }
-        }
-        if let raw = try await engine.chrome(
-          "open_url", args: ["url": url, "read": false, "wait_ms": 0, "focus": true]) as? Packet
-        {
-          if let i = raw["id"] as? Int {
-            cp.openedChromeTabID = String(i)
-          } else if let s = raw["id"] as? String {
-            cp.openedChromeTabID = s
-          }
-          checkpoint = cp
-          onStatus(intent.badge + " · ⌫ undo")
-        }
-      case .switchApp(let name):
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = ["-a", name]
-        try proc.run()
-        checkpoint = cp
-        onStatus(intent.badge + " · ⌫ undo")
+    var cp = SpeculativeCheckpoint(intent: intent, sourcePrompt: sourcePrompt)
+    func ask(_ request: Packet) async -> Packet {
+      await BrowserLink.handle(request, preferredPID: previousAppPID)
+    }
+    // Everything here happens behind the prompt. Taking the keyboard away from
+    // someone who is still typing would close the panel under their hands.
+    func show(_ tab: Packet, among tabs: [Packet], note: String) async {
+      let current = tabs.first {
+        $0["active"] as? Bool == true && $0["windowId"] as? String == tab["windowId"] as? String
       }
-    } catch {
-      // Speculative failures are silent — full agent handles it on submit.
+      guard current?["id"] as? String != tab["id"] as? String else { return }
+      cp.previousTab = current?["id"] as? String
+      cp.window = tab["windowId"] as? String
+      // Recorded first, so an edit that lands meanwhile can always undo it.
+      checkpoint = cp
+      let done = await ask([
+        "do": "select", "tab": tab["id"] ?? "", "windowId": tab["windowId"] ?? "", "focus": false,
+      ])
+      if done["error"] != nil {
+        if checkpoint?.sourcePrompt == sourcePrompt { checkpoint = nil }
+      } else if checkpoint?.sourcePrompt == sourcePrompt {
+        onStatus(note)
+      }
+    }
+    switch intent {
+    case .switchChromeTab(let query):
+      let tabs = await ask(["do": "tabs"])["tabs"] as? [Packet] ?? []
+      guard !Task.isCancelled, let match = SpeculativePlanner.match(query, in: tabs) else { return }
+      await show(match, among: tabs, note: intent.badge)
+    case .openURL(let url):
+      let tabs = await ask(["do": "tabs"])["tabs"] as? [Packet] ?? []
+      guard !Task.isCancelled else { return }
+      let host = URL(string: url)?.host?.replacingOccurrences(of: "www.", with: "") ?? url
+      if let match = tabs.first(where: {
+        (URL(string: $0["url"] as? String ?? "")?.host ?? "").hasSuffix(host)
+      }) {
+        await show(match, among: tabs, note: "Ready: \(host)")
+        return
+      }
+      checkpoint = cp
+      let made = await ask(["do": "open", "url": url, "focus": false])
+      guard let tab = made["tab"] as? String, let window = made["windowId"] as? String else {
+        if checkpoint?.sourcePrompt == sourcePrompt { checkpoint = nil }
+        return
+      }
+      if Task.isCancelled && checkpoint == nil {
+        // The person changed course while the tab was opening.
+        _ = await ask(["do": "close", "tab": tab, "windowId": window])
+        return
+      }
+      cp.openedTab = tab
+      cp.window = window
+      cp.previousTab =
+        tabs.first {
+          $0["active"] as? Bool == true && $0["windowId"] as? String == window
+        }?["id"] as? String
+      checkpoint = cp
+      onStatus(intent.badge)
+    case .switchApp(let name):
+      // Launching is the slow part, so do that quietly and bring it forward on Return.
+      let known = NSWorkspace.shared.runningApplications.contains { $0.localizedName == name }
+      guard !known else { return }
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+      proc.arguments = ["-g", "-a", name]
+      guard (try? proc.run()) != nil else { return }
+      cp.launchedApp = name
+      checkpoint = cp
+      onStatus(intent.badge)
     }
   }
 
@@ -236,26 +264,24 @@ enum SpeculativePlanner {
     checkpoint = nil
   }
 
-  func rollback(engine: Engine, onStatus: @escaping @MainActor (String) -> Void) async {
+  func rollback(onStatus: @escaping @MainActor (String) -> Void) async {
     debounceTask?.cancel()
     debounceTask = nil
     guard let cp = checkpoint else { return }
     checkpoint = nil
-    do {
-      if let tabID = cp.openedChromeTabID {
-        _ = try? await engine.chrome("close_tab", args: ["tabId": tabID])
+    onStatus("")
+    if let window = cp.window {
+      if let previous = cp.previousTab {
+        _ = await BrowserLink.handle(
+          ["do": "select", "tab": previous, "windowId": window, "focus": false], preferredPID: nil)
       }
-      if let prevIdx = cp.previousChromeTabIndex {
-        _ = try? await engine.chrome(
-          "switch_tab",
-          args: [
-            "index": prevIdx, "window": cp.previousChromeWindow ?? 1, "read": false, "focus": true,
-          ])
-      }
-      if let pid = cp.previousAppPID, pid != ProcessInfo.processInfo.processIdentifier {
-        NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+      if let opened = cp.openedTab {
+        _ = await BrowserLink.handle(
+          ["do": "close", "tab": opened, "windowId": window], preferredPID: nil)
       }
     }
-    onStatus("")
+    if let name = cp.launchedApp {
+      NSWorkspace.shared.runningApplications.first { $0.localizedName == name }?.terminate()
+    }
   }
 }

@@ -27,12 +27,14 @@ struct ZipSurface: View {
           ActionHUD(s: s)
         } else if s.prefs {
           Connect(
-            model: s.model, testEngine: s.verifyConnection ? s.engine : nil, onUse: s.connect,
+            model: s.model, testEngine: s.verifyConnection ? s.engine : nil,
+            connected: s.isConnected, pasted: s.pastedKey, onGemini: { s.hasGemini = $0 },
+            onUse: s.connect,
             back: { s.prefs = false })
         } else if s.expanded {
           WorkspaceView(s).frame(width: 756, height: 536)
         } else {
-          QuickPrompt(s: s, live: s.live)
+          QuickPrompt(s: s, live: s.live, talk: s.talk)
         }
       }
       .fixedSize()
@@ -105,48 +107,109 @@ private struct MicWaveform: View {
   }
 }
 
+/// The small bar while a task runs. A click or the shortcut turns it into a box for changing the task.
 struct ActionHUD: View {
   @ObservedObject var s: Session
   @State private var pulse = false
+  @FocusState private var typing: Bool
+  private var hasText: Bool { !s.steerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
   var body: some View {
-    HStack(spacing: 8) {
-      Badge(size: 20).scaleEffect(pulse ? 1.07 : 0.93)
-        .animation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true), value: pulse)
-        .onAppear { pulse = true }
-      Button {
-        s.steer()
-      } label: {
-        HStack(spacing: 6) {
-          Text(s.hudText.isEmpty ? "Working…" : s.hudText)
-            .font(.system(size: 12.5, weight: .medium)).foregroundStyle(.primary).lineLimit(1)
-            .truncationMode(.tail)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .transaction { $0.animation = nil }
-          if s.stepCount > 0 {
-            Text("\(s.stepCount)").font(.caption2.weight(.semibold)).monospacedDigit()
-              .contentTransition(.numericText())
-              .foregroundStyle(.primary.opacity(0.85))
-              .padding(.horizontal, 5).padding(.vertical, 2)
-              .background(.primary.opacity(0.12), in: Capsule())
-              .animation(.easeInOut(duration: 0.14), value: s.stepCount)
-          }
-        }.contentShape(Rectangle())
-      }.buttonStyle(.plain).help("Click to steer mid-task")
-      Button {
-        s.stop()
-      } label: {
-        Image(systemName: "stop.fill").font(.system(size: 9.5, weight: .bold))
-          .foregroundStyle(.white).frame(width: 22, height: 22)
-          .background(Color.red.opacity(0.82), in: Circle())
-      }.buttonStyle(.plain).help("Stop (Esc × 2)").accessibilityLabel("Stop (Esc × 2)")
-    }.padding(.horizontal, 9).padding(.vertical, 7).frame(width: 268)
+    VStack(alignment: .leading, spacing: 5) {
+      HStack(spacing: 8) {
+        Badge(size: 20).scaleEffect(s.steering ? 1 : pulse ? 1.07 : 0.93)
+          .animation(
+            s.steering ? nil : .easeInOut(duration: 0.75).repeatForever(autoreverses: true),
+            value: pulse
+          )
+          .onAppear { pulse = true }
+        if s.steering { box } else { progress }
+        Button {
+          s.stop()
+        } label: {
+          Image(systemName: "stop.fill").font(.system(size: 9.5, weight: .bold))
+            .foregroundStyle(.white).frame(width: 22, height: 22)
+            .background(Color.red.opacity(0.82), in: Circle())
+        }.buttonStyle(.plain).help("Stop (Esc × 2)").accessibilityLabel("Stop")
+      }
+      if s.steering {
+        Text(
+          !s.steerNote.isEmpty
+            ? s.steerNote : s.listening ? "Listening on this Mac…" : "Zip is waiting. Esc to carry on."
+        )
+        .font(.system(size: 13)).foregroundStyle(s.steerNote.isEmpty ? Color.secondary : .orange)
+        .fixedSize(horizontal: false, vertical: true).padding(.leading, 28)
+      }
+    }.padding(.horizontal, 9).padding(.vertical, 7).frame(width: s.steering ? 372 : 268)
       .fixedSize(horizontal: false, vertical: true)
+  }
+  private var progress: some View {
+    Button {
+      s.beginSteering()
+    } label: {
+      HStack(spacing: 6) {
+        Text(s.hudText.isEmpty ? "Working…" : s.hudText)
+          .font(.system(size: 12.5, weight: .medium)).foregroundStyle(.primary).lineLimit(1)
+          .truncationMode(.tail)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .transaction { $0.animation = nil }
+        if s.stepCount > 0 {
+          Text("\(s.stepCount)").font(.caption2.weight(.semibold)).monospacedDigit()
+            .contentTransition(.numericText())
+            .foregroundStyle(.primary.opacity(0.85))
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(.primary.opacity(0.12), in: Capsule())
+            .animation(.easeInOut(duration: 0.14), value: s.stepCount)
+        }
+        TalkLevel(talk: s.talk)
+        if s.canSteer {
+          Image(systemName: "text.cursor").font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+        }
+      }.contentShape(Rectangle())
+    }.buttonStyle(.plain).disabled(!s.canSteer)
+      .help("Tell Zip what to change" + (s.hotkey.enabled ? "  ⌥⇧Space" : ""))
+      .accessibilityLabel("Tell Zip what to change")
+  }
+  private var box: some View {
+    HStack(spacing: 6) {
+      TextField(
+        "", text: $s.steerText, prompt: Text("What should change?").foregroundStyle(.secondary),
+        axis: .vertical
+      )
+      .accessibilityLabel("Tell Zip what to change").textFieldStyle(.plain)
+      .font(.system(size: 14)).lineLimit(1...4).focused($typing)
+      .onKeyPress(keys: [.return]) { press in
+        guard !press.modifiers.contains(.shift) else { return .ignored }
+        s.sendSteering()
+        return .handled
+      }
+      .onSubmit { s.sendSteering() }
+      .task {
+        typing = true
+        try? await Task.sleep(for: .milliseconds(40))
+        if !Task.isCancelled { typing = true }
+      }
+      if s.listening { MicWaveform(level: s.voiceLevel) }
+      Button {
+        if hasText && !s.listening { s.sendSteering() } else { s.steerByVoice() }
+      } label: {
+        Image(systemName: s.listening ? "waveform" : hasText ? "arrow.up" : "mic.fill")
+          .font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
+          .frame(width: 22, height: 22)
+          .background(
+            s.listening ? Color.orange : Color(red: 0.23, green: 0.54, blue: 1), in: Circle())
+      }.buttonStyle(.plain)
+        .help(s.listening ? "Stop listening" : hasText ? "Send" : "Say it instead")
+        .accessibilityLabel(s.listening ? "Stop listening" : hasText ? "Send" : "Say it instead")
+    }
   }
 }
 
 struct QuickPrompt: View {
   @ObservedObject var s: Session
   @ObservedObject var live: Live
+  @ObservedObject var talk: Talk
+  @ObservedObject private var access = Access.shared
   @FocusState private var focused: Bool
   private var busy: Bool { s.working || live.committed || s.choosing }
   private var hasInput: Bool { !s.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -158,6 +221,7 @@ struct QuickPrompt: View {
   }
   private var hint: String {
     if s.listening { return "Listening…" }
+    if s.canSteer { return "What should change?" }
     if busy { return s.choosing ? "Choose a window…" : "Working…" }
     if s.mode == .point { return "What should I highlight?" }
     if s.mode == .draft { return "Describe your draft…" }
@@ -195,10 +259,9 @@ struct QuickPrompt: View {
         }
         Button("Choose window…", systemImage: "macwindow") { s.chooseWindow() }
         Button("Attach image…", systemImage: "photo") { s.chooseFile() }
-        Button("Paste image", systemImage: "doc.on.clipboard") { _ = s.pasteImage() }
-          .disabled(
-            NSPasteboard.general.string(forType: .string) != nil
-              || NSImage(pasteboard: .general) == nil)
+        Button("Paste image", systemImage: "doc.on.clipboard") {
+          if !s.pasteImage() { s.info = "There’s no picture on the clipboard." }
+        }
         Divider()
         Button("Try sample invoices", systemImage: "doc.text") { s.sample() }
       }
@@ -231,13 +294,15 @@ struct QuickPrompt: View {
       Toggle("Keep open", isOn: $s.pinned)
       Divider()
       Menu("Permissions") {
-        Text(
-          "Screen Recording: " + (Permissions.hasScreenRecording ? "Granted" : "Needs setup"))
-        Text("Accessibility: " + (Permissions.hasAccessibility ? "Granted" : "Needs setup"))
+        Text("Screen Recording: " + (access.screen ? "On" : "Off"))
+        Text("Accessibility: " + (access.control ? "On" : "Off"))
         Divider()
         Button("Reset & Open Screen Recording…") { s.fixPermission(.screenRecording) }
         Button("Reset & Open Accessibility…") { s.fixPermission(.accessibility) }
         Button("Reopen Zip") { s.reopenApp() }
+      }
+      Button(s.talk.active ? "End conversation" : "Talk to Zip", systemImage: "waveform") {
+        s.toggleTalk()
       }
       Button("Open workspace", systemImage: "arrow.up.left.and.arrow.down.right") {
         s.expanded = true
@@ -248,7 +313,7 @@ struct QuickPrompt: View {
       }
       if s.isConnected {
         if !s.timing.isEmpty { Text(s.timing) }
-        Button("Fireworks settings…") { openSettings() }
+        Button("Settings…") { openSettings() }
         Button("Disconnect") { s.disconnect() }
         Button("Forget saved key", role: .destructive) { s.disconnect(true) }
       } else {
@@ -266,14 +331,14 @@ struct QuickPrompt: View {
       .help("More · Model, Thinking, Autonomy, Workspace")
   }
   private var inputRow: some View {
-    HStack(spacing: 8) {
+    HStack(spacing: 6) {
       Badge(size: 24)
       TextField(
         "", text: $s.input, prompt: Text(hint).foregroundStyle(.secondary),
         axis: .vertical
       )
       .accessibilityLabel("Ask Zip").textFieldStyle(.plain).font(.system(size: 14.5))
-      .lineLimit(1...3).focused($focused).disabled(busy)
+      .lineLimit(1...3).focused($focused).disabled(busy && !s.canSteer)
       .onSubmit { s.run() }
       .onKeyPress(keys: [.return]) { press in
         guard !press.modifiers.contains(.shift) else { return .ignored }
@@ -297,17 +362,27 @@ struct QuickPrompt: View {
             .foregroundStyle(.cyan).frame(width: 24, height: 24)
         }.buttonStyle(.plain).help("Connect Fireworks")
       }
+      if s.canSteer && hasInput { primary("arrow.up", "Send", color: tone) { s.run() } }
       if busy {
         primary("stop.fill", "Stop", color: tone) { s.stop() }
-      } else if s.listening {
-        primary("waveform", "Finish dictation", color: .orange) { s.endDictation() }
-      } else if hasInput {
-        primary("arrow.up", live.active ? "Keep reply" : "Run", color: tone) { s.run() }
+      } else if s.listening || !hasInput {
+        voiceButton
       } else {
-        primary("mic.fill", "Dictate", color: tone) { s.dictate() }
+        primary("arrow.up", live.active ? "Keep reply" : "Run", color: tone) { s.run() }
       }
       overflowMenu
     }.padding(.horizontal, 2).frame(minHeight: 32)
+  }
+  private var voiceSymbol: String {
+    s.talk.active ? "waveform" : s.listening ? "waveform.circle.fill" : "mic.fill"
+  }
+  private var voiceHelp: String {
+    if s.talk.active { return "End the conversation" }
+    if s.listening { return "Finish dictation" }
+    return s.hasGemini ? "Talk to Zip" : "Dictate"
+  }
+  private var voiceButton: some View {
+    MiniIcon(voiceSymbol, voiceHelp) { s.toggleVoice() }
   }
   @ViewBuilder private var speculativeStrip: some View {
     if !s.speculativeStatus.isEmpty {
@@ -437,6 +512,7 @@ struct QuickPrompt: View {
     VStack(alignment: .leading, spacing: 7) {
       inputRow
       speculativeStrip
+      TalkStrip(talk: s.talk) { s.talk.end() }
       attachment
       details
     }.padding(.horizontal, 10).padding(.vertical, 8)

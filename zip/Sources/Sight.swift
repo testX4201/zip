@@ -91,6 +91,20 @@ enum Permissions {
   }
 }
 
+/// What macOS allows, kept up to date when Zip opens and after a refusal. Asking takes long
+/// enough that doing it while drawing made every keystroke lag by 30 ms.
+@MainActor final class Access: ObservableObject {
+  static let shared = Access()
+  @Published private(set) var screen = true
+  @Published private(set) var control = true
+  var missing: PermissionIssue? { !screen ? .screenRecording : !control ? .accessibility : nil }
+  func refresh() {
+    let now = (Permissions.hasScreenRecording, Permissions.hasAccessibility)
+    if screen != now.0 { screen = now.0 }
+    if control != now.1 { control = now.1 }
+  }
+}
+
 enum SightError: Error, LocalizedError {
   case window, file, noText, noTarget, moved, denied, unsafe, unavailable, activation, screenRecording
   var errorDescription: String? {
@@ -127,11 +141,13 @@ struct CaptureTarget {
   static func mainDisplayFallback(preferredPID: pid_t = 0) -> CaptureTarget {
     var displayID = CGMainDisplayID()
     if preferredPID > 0,
-      let rows = CGWindowListCopyWindowInfo(
-        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [Packet],
-      let best = CaptureTarget.selectBestWindow(forPID: preferredPID, from: rows)
+      let best = CaptureTarget.focusedWindowBounds(forPID: preferredPID)
+        ?? (CGWindowListCopyWindowInfo(
+          [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [Packet]).flatMap({
+          CaptureTarget.selectPageWindow(forPID: preferredPID, from: $0)
+        })
     {
-      let center = CGPoint(x: best.bounds.midX, y: best.bounds.midY)
+      let center = CGPoint(x: best.midX, y: best.midY)
       var count: UInt32 = 0
       var found: CGDirectDisplayID = 0
       if CGGetDisplaysWithPoint(center, 1, &found, &count) == .success && count > 0 {
@@ -175,6 +191,7 @@ struct Snapshot: Identifiable {
   let jpeg: Data
   let source: CaptureTarget?
   var autoCaptured: Bool = false
+  var rawImage: CGImage? = nil
   var preview: NSImage { NSImage(data: jpeg)! }
   static func jpegData(_ cg: CGImage, quality: CGFloat = 0.86) throws -> Data {
     guard
@@ -182,6 +199,92 @@ struct Snapshot: Identifiable {
         using: .jpeg, properties: [.compressionFactor: quality])
     else { throw SightError.file }
     return data
+  }
+  /// Draws an unobtrusive global 0..1000 coordinate ruler & hairline grid on a copy of `cg`
+  /// (never mutating rawImage used for OCR). Works for both full-screen captures (`roi == nil`)
+  /// and zoomed ROI crops (`roi = global 0..1000 CGRect`), always labeling GLOBAL coordinates.
+  static func withCoordinateGrid(_ cg: CGImage, roi: CGRect? = nil) -> CGImage {
+    let w = cg.width, h = cg.height
+    guard w >= 64, h >= 64,
+      let ctx = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return cg }
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+
+    let rx = roi.map { max(0.0, min(1000.0, Double($0.minX))) } ?? 0.0
+    let ry = roi.map { max(0.0, min(1000.0, Double($0.minY))) } ?? 0.0
+    let rw = roi.map { max(1.0, min(1000.0 - rx, Double($0.width))) } ?? 1000.0
+    let rh = roi.map { max(1.0, min(1000.0 - ry, Double($0.height))) } ?? 1000.0
+
+    func niceStep(_ span: Double) -> Int {
+      if span <= 35 { return 5 }
+      if span <= 85 { return 10 }
+      if span <= 170 { return 20 }
+      if span <= 280 { return 25 }
+      if span <= 560 { return 50 }
+      return 100
+    }
+    let stepX = roi == nil ? 100 : niceStep(rw)
+    let stepY = roi == nil ? 100 : niceStep(rh)
+    let lineAlpha: CGFloat = roi == nil ? 0.22 : 0.30
+    let fontSize: CGFloat = max(10, min(13, CGFloat(min(w, h)) / 68.0))
+    let ink: [NSAttributedString.Key: Any] = [
+      .font: NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold),
+      .foregroundColor: NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.15, alpha: 0.98),
+      .backgroundColor: NSColor.black.withAlphaComponent(0.74),
+    ]
+    let lineColor = NSColor(calibratedRed: 0.0, green: 0.94, blue: 1.0, alpha: lineAlpha).cgColor
+    let tickColor = NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.15, alpha: 0.55).cgColor
+    let lineW: CGFloat = max(1, (CGFloat(w) / 1400.0).rounded())
+
+    // Minor edge ticks at half-step on full-screen captures
+    if roi == nil {
+      ctx.setFillColor(tickColor)
+      for t in stride(from: 50, to: 1000, by: 100) {
+        let px = CGFloat(Double(t) / 1000.0) * CGFloat(w)
+        ctx.fill(CGRect(x: px, y: CGFloat(h) - 8, width: lineW, height: 8))
+        ctx.fill(CGRect(x: px, y: 0, width: lineW, height: 8))
+        let py = CGFloat(h) * (1.0 - CGFloat(Double(t) / 1000.0))
+        ctx.fill(CGRect(x: 0, y: py, width: 8, height: lineW))
+        ctx.fill(CGRect(x: CGFloat(w) - 8, y: py, width: 8, height: lineW))
+      }
+    }
+
+    let firstX = (Int(floor(rx / Double(stepX))) + 1) * stepX
+    var gx = firstX
+    while Double(gx) < rx + rw - 0.5 {
+      let frac = (Double(gx) - rx) / rw
+      let px = CGFloat(frac) * CGFloat(w)
+      ctx.setFillColor(lineColor)
+      ctx.fill(CGRect(x: px, y: 0, width: lineW, height: CGFloat(h)))
+      let lbl = ("x\(gx)" as NSString)
+      let sz = lbl.size(withAttributes: ink)
+      let lx = max(2, min(CGFloat(w) - sz.width - 2, px + 2))
+      lbl.draw(at: CGPoint(x: lx, y: CGFloat(h) - sz.height - 1), withAttributes: ink)
+      lbl.draw(at: CGPoint(x: lx, y: 1), withAttributes: ink)
+      gx += stepX
+    }
+
+    let firstY = (Int(floor(ry / Double(stepY))) + 1) * stepY
+    var gy = firstY
+    while Double(gy) < ry + rh - 0.5 {
+      let frac = (Double(gy) - ry) / rh
+      let py = CGFloat(h) * (1.0 - CGFloat(frac))
+      ctx.setFillColor(lineColor)
+      ctx.fill(CGRect(x: 0, y: py, width: CGFloat(w), height: lineW))
+      let lbl = ("y\(gy)" as NSString)
+      let sz = lbl.size(withAttributes: ink)
+      let ly = max(sz.height + 2, min(CGFloat(h) - sz.height * 2 - 2, py - sz.height / 2))
+      lbl.draw(at: CGPoint(x: 2, y: ly), withAttributes: ink)
+      lbl.draw(at: CGPoint(x: CGFloat(w) - sz.width - 2, y: ly), withAttributes: ink)
+      gy += stepY
+    }
+    return ctx.makeImage() ?? cg
   }
   static func load(_ url: URL) throws -> Snapshot {
     guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw SightError.file }
@@ -231,7 +334,8 @@ struct Snapshot: Identifiable {
       let rows = CGWindowListCopyWindowInfo(
         [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
     else { return nil }
-    var candidates: [(win: SCWindow, area: CGFloat)] = []
+    let focusedBounds = CaptureTarget.focusedWindowBounds(forPID: pid)
+    var candidates: [(win: SCWindow, isFocused: Bool, area: CGFloat)] = []
     for row in rows {
       let owner = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
       guard owner == pid,
@@ -242,9 +346,17 @@ struct Snapshot: Identifiable {
         let widNum = row[kCGWindowNumber as String] as? NSNumber,
         let matched = content.windows.first(where: { $0.windowID == CGWindowID(widNum.uint32Value) })
       else { continue }
-      candidates.append((matched, rect.width * rect.height))
+      let isFocused =
+        focusedBounds.map {
+          abs($0.minX - rect.minX) <= 3 && abs($0.width - rect.width) <= 3
+            && abs($0.maxY - rect.maxY) <= 3
+        } ?? false
+      candidates.append((matched, isFocused, rect.width * rect.height))
     }
-    candidates.sort { $0.area > $1.area }
+    candidates.sort { a, b in
+      if a.isFocused != b.isFocused { return a.isFocused }
+      return a.area > b.area
+    }
     for candidate in candidates {
       let filter = SCContentFilter(desktopIndependentWindow: candidate.win)
       if let shot = try? await Snapshot.take(filter) {
@@ -312,8 +424,9 @@ struct Snapshot: Identifiable {
     return (display.displayID, filter)
   }
   @MainActor static func captureDisplay(
-    maxDim: CGFloat = 1152, quality: CGFloat = 0.68, roi: CGRect? = nil, interactive: Bool = true,
-    displayID pinnedDisplayID: CGDirectDisplayID? = nil, preferredPID: pid_t? = nil
+    maxDim: CGFloat = 1440, quality: CGFloat = 0.78, roi: CGRect? = nil, interactive: Bool = true,
+    displayID pinnedDisplayID: CGDirectDisplayID? = nil, preferredPID: pid_t? = nil,
+    grid: Bool = false
   ) async throws -> Snapshot {
     let mainID =
       NSScreen.main?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
@@ -322,10 +435,11 @@ struct Snapshot: Identifiable {
       CGWindowListCopyWindowInfo(
         [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
     var wanted: CGDirectDisplayID? = pinnedDisplayID
-    if wanted == nil, let pref = preferredPID, pref > 0, let rows,
-      let best = CaptureTarget.selectBestWindow(forPID: pref, from: rows)
+    if wanted == nil, let pref = preferredPID, pref > 0,
+      let best = CaptureTarget.focusedWindowBounds(forPID: pref)
+        ?? rows.flatMap({ CaptureTarget.selectPageWindow(forPID: pref, from: $0) })
     {
-      let center = CGPoint(x: best.bounds.midX, y: best.bounds.midY)
+      let center = CGPoint(x: best.midX, y: best.midY)
       wanted = NSScreen.screens.compactMap {
         $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
       }.first { CGDisplayBounds($0).contains(center) }
@@ -368,7 +482,9 @@ struct Snapshot: Identifiable {
       config.width = max(160, Int(sw * scale))
       config.height = max(100, Int(sh * scale))
     } else {
-      let scale = min(maxDim / max(area.width, area.height), CGFloat(filter.pointPixelScale))
+      let aspect = max(area.width, area.height) / max(1, min(area.width, area.height))
+      let effMaxDim = aspect > 2.2 ? max(maxDim, 2048) : maxDim
+      let scale = min(effMaxDim / max(area.width, area.height), CGFloat(filter.pointPixelScale))
       config.width = max(16, Int(area.width * scale))
       config.height = max(16, Int(area.height * scale))
     }
@@ -376,26 +492,39 @@ struct Snapshot: Identifiable {
     config.capturesAudio = false
     let image = try await SCScreenshotManager.captureImage(
       contentFilter: filter, configuration: config)
+    let outImage = grid ? withCoordinateGrid(image, roi: roi) : image
     return Snapshot(
-      name: "Whole screen", jpeg: try jpegData(image, quality: quality),
+      name: "Whole screen", jpeg: try jpegData(outImage, quality: quality),
       source: CaptureTarget(
         filter: filter, id: 0, pid: frontPID, bounds: CGDisplayBounds(displayID),
         isDisplay: true, displayID: displayID),
-      autoCaptured: false)
+      autoCaptured: false, rawImage: image)
   }
-  static func read(_ data: Data) throws -> [LabelBox] {
+  static let ocrQueue = DispatchQueue(label: "dev.zip.vision.ocr", qos: .userInitiated)
+  static func read(_ cg: CGImage, fast: Bool = false, minHeight: Float = 0.003) throws -> [LabelBox] {
     let req = VNRecognizeTextRequest()
-    req.recognitionLevel = .accurate
+    req.recognitionLevel = fast ? .fast : .accurate
     req.usesLanguageCorrection = false
-    req.minimumTextHeight = 0.007
+    req.minimumTextHeight = minHeight
+    try VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+    return try extractBoxes(req)
+  }
+  static func read(_ data: Data, fast: Bool = false, minHeight: Float = 0.003) throws -> [LabelBox] {
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = fast ? .fast : .accurate
+    req.usesLanguageCorrection = false
+    req.minimumTextHeight = minHeight
     try VNImageRequestHandler(data: data, options: [:]).perform([req])
+    return try extractBoxes(req)
+  }
+  private static func extractBoxes(_ req: VNRecognizeTextRequest) throws -> [LabelBox] {
     var boxes: [LabelBox] = []
     for obs in req.results ?? [] {
-      guard let top = obs.topCandidates(1).first, top.confidence > 0.28 else { continue }
+      guard let top = obs.topCandidates(1).first, top.confidence > 0.25 else { continue }
       let r = obs.boundingBox
       let rect = CGRect(x: r.minX, y: 1 - r.maxY, width: r.width, height: r.height)
       boxes.append(LabelBox(id: boxes.count + 1, text: String(top.string.prefix(96)), rect: rect))
-      if boxes.count >= 160 { break }
+      if boxes.count >= 200 { break }
     }
     guard !boxes.isEmpty else { throw SightError.noText }
     return boxes
@@ -858,11 +987,23 @@ private final class ZipCursorView: NSView {
     return (p, view)
   }
 
-  func beginSession(label: String? = nil) {
+  private func displayBounds(containing point: CGPoint) -> CGRect? {
+    NSScreen.screens.compactMap {
+      $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+    }.map { CGDisplayBounds($0) }.first { $0.contains(point) }
+  }
+
+  func beginSession(label: String? = nil, near target: CGPoint? = nil) {
     sessionActive = true
     hideTimer?.cancel()
     hideTimer = nil
-    wake(label: label)
+    if let target, let existing = currentGlobal,
+      let wantBounds = displayBounds(containing: target),
+      !wantBounds.contains(existing)
+    {
+      currentGlobal = nil
+    }
+    wake(label: label, near: target)
   }
 
   func setStatus(_ label: String?) {
@@ -881,20 +1022,17 @@ private final class ZipCursorView: NSView {
     if let existing = currentGlobal { return existing }
     let mainBounds = CGDisplayBounds(CGMainDisplayID())
     if let target {
-      let screenBounds =
-        NSScreen.screens.compactMap {
-          $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
-        }.map { CGDisplayBounds($0) }.first { $0.contains(target) } ?? mainBounds
+      let screenBounds = displayBounds(containing: target) ?? mainBounds
       return CGPoint(x: screenBounds.midX, y: screenBounds.minY + min(110, screenBounds.height * 0.14))
     }
     return CGPoint(x: mainBounds.midX, y: mainBounds.minY + min(110, mainBounds.height * 0.14))
   }
 
-  func wake(label: String? = nil) {
+  func wake(label: String? = nil, near target: CGPoint? = nil) {
     guard Bundle.main.bundleIdentifier != "dev.zip.test" else { return }
     hideTimer?.cancel()
     hideTimer = nil
-    let start = defaultStartPoint()
+    let start = defaultStartPoint(near: target)
     let (p, v) = ensurePanel(at: start)
     v.updateLabel(label, preserveIfNil: true)
     if !isVisible {
@@ -908,6 +1046,8 @@ private final class ZipCursorView: NSView {
         p.animator().alphaValue = 1
       }
     } else {
+      currentGlobal = start
+      p.setFrameOrigin(origin(forGlobal: start))
       p.orderFrontRegardless()
     }
     if !sessionActive { scheduleAutoHide(seconds: 6.0) }
@@ -1113,6 +1253,25 @@ enum ZipSyntheticInput {
   }
 }
 
+/// While the person types to Zip, its box has the keyboard. Real keys and clicks wait here, so they
+/// can't end up in that box or take the keyboard away from it.
+@MainActor enum InputGate {
+  private(set) static var closed = false
+  /// Goes up with each instruction, so a burst can tell that it is out of date.
+  private(set) static var instructions = 0
+  static func close() { closed = true }
+  static func open(instruction: Bool = false) {
+    if instruction { instructions += 1 }
+    closed = false
+  }
+  /// False when a new instruction arrived since `mark` and the rest shouldn't happen.
+  static func pass(_ mark: Int) async throws -> Bool {
+    while closed { try await Task.sleep(for: .milliseconds(15)) }
+    try Task.checkCancellation()
+    return instructions == mark
+  }
+}
+
 enum ClipboardPaste {
   @MainActor static func paste(_ text: String) async throws {
     guard AXIsProcessTrusted() else { throw SightError.denied }
@@ -1225,7 +1384,7 @@ enum NativePointer {
     var flags: CGEventFlags = []
     for raw in list {
       switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-      case "cmd", "command", "meta", "super": flags.insert(.maskCommand)
+      case "cmd", "command", "meta", "super", "primary": flags.insert(.maskCommand)
       case "shift": flags.insert(.maskShift)
       case "alt", "option", "opt": flags.insert(.maskAlternate)
       case "ctrl", "control": flags.insert(.maskControl)
@@ -1254,6 +1413,14 @@ enum NativePointer {
     return CGPoint(x: x, y: y)
   }
 
+  /// An exact screen position can be on another display than the one being captured. Squeezing it
+  /// into that display would move the click.
+  private static func clampToDisplay(_ pt: CGPoint, _ fallback: CGRect) -> CGPoint {
+    if fallback.contains(pt) { return clamp(pt, in: fallback) }
+    let home = CaptureTarget.displays().first { $0.bounds.contains(pt) }?.bounds
+    return clamp(pt, in: home ?? fallback)
+  }
+
   private static func resolvePoint(_ dict: Packet, bounds: CGRect, xKey: String = "x", yKey: String = "y")
     -> CGPoint?
   {
@@ -1261,13 +1428,13 @@ enum NativePointer {
       let sx = (dict["screen_x"] as? NSNumber)?.doubleValue,
       let sy = (dict["screen_y"] as? NSNumber)?.doubleValue
     {
-      return clamp(CGPoint(x: sx, y: sy), in: bounds)
+      return clampToDisplay(CGPoint(x: sx, y: sy), bounds)
     }
     if xKey == "x2", yKey == "y2",
       let sx = (dict["screen_x2"] as? NSNumber)?.doubleValue,
       let sy = (dict["screen_y2"] as? NSNumber)?.doubleValue
     {
-      return clamp(CGPoint(x: sx, y: sy), in: bounds)
+      return clampToDisplay(CGPoint(x: sx, y: sy), bounds)
     }
     if let nx = (dict[xKey] as? NSNumber)?.doubleValue,
       let ny = (dict[yKey] as? NSNumber)?.doubleValue
@@ -1328,18 +1495,20 @@ enum NativePointer {
 
   private static func postMouse(
     src: CGEventSource?, type: CGEventType, at pt: CGPoint, button: CGMouseButton,
-    flags: CGEventFlags = [], clickState: Int64 = 0, delta: CGPoint? = nil
+    flags: CGEventFlags = [], clickState: Int64 = 0, delta: CGPoint? = nil,
+    eventNumber: Int64 = 0, tap: CGEventTapLocation = .cghidEventTap
   ) {
     guard let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: pt, mouseButton: button)
     else { return }
     if !flags.isEmpty { ev.flags = flags }
     if clickState > 0 { ev.setIntegerValueField(.mouseEventClickState, value: clickState) }
+    if eventNumber > 0 { ev.setIntegerValueField(.mouseEventNumber, value: eventNumber) }
     if let d = delta {
       ev.setIntegerValueField(.mouseEventDeltaX, value: Int64(d.x.rounded()))
       ev.setIntegerValueField(.mouseEventDeltaY, value: Int64(d.y.rounded()))
     }
     ZipSyntheticInput.tag(ev)
-    ev.post(tap: .cghidEventTap)
+    ev.post(tap: tap)
   }
 
   /// Private WindowServer fields (ported from Freefall's EventPoster.swift) so split-window/pid events carry the exact window ID.
@@ -1465,7 +1634,8 @@ enum NativePointer {
   @MainActor private static func dragGlide(
     src: CGEventSource?, from start: CGPoint, to target: CGPoint, kind: String, label: String?,
     fast: Bool, curved: Bool, penDown: Bool, dragSpec: (CGMouseButton, CGEventType),
-    flags: CGEventFlags, cursor: ZipCursor, source: CaptureTarget
+    flags: CGEventFlags, cursor: ZipCursor, source: CaptureTarget,
+    eventNumber: Int64 = 0, tap: CGEventTapLocation = .cghidEventTap
   ) async throws {
     let dist = hypot(target.x - start.x, target.y - start.y)
     let dur = fast ? min(0.24, max(0.09, dist / 2800.0)) : min(0.40, max(0.13, dist / 2000.0))
@@ -1481,7 +1651,9 @@ enum NativePointer {
         throw JobError("Paused · Zip was frontmost.")
       }
       let delta = CGPoint(x: pt.x - prev.x, y: pt.y - prev.y)
-      postMouse(src: src, type: dragSpec.1, at: pt, button: dragSpec.0, flags: flags, delta: delta)
+      postMouse(
+        src: src, type: dragSpec.1, at: pt, button: dragSpec.0, flags: flags, delta: delta,
+        eventNumber: eventNumber, tap: tap)
       cursor.move(
         toGlobal: pt, kind: kind, label: label, fast: true, continuous: true, penDown: penDown)
       prev = pt
@@ -1532,16 +1704,51 @@ enum NativePointer {
     }
 
     let savedCursor = currentCursor()
+    let endsWithHover = steps.last(where: {
+      let a = ($0["action"] as? String ?? "").lowercased()
+      return a != "wait" && a != "sleep"
+    }).map { ($0["action"] as? String ?? "").lowercased() == "move" } ?? false
     defer {
       releaseHeldButtons(cursor: cursor)
-      restorePhysicalCursor(to: savedCursor)
+      if !endsWithHover { restorePhysicalCursor(to: savedCursor) }
     }
 
+    let mark = InputGate.instructions
+    let anchorPID = (request["anchor_pid"] as? NSNumber).map { pid_t($0.int32Value) }
+    let anchorFrame: CGRect? = (request["anchor_frame"] as? Packet).flatMap { f in
+      guard let x = (f["x"] as? NSNumber)?.doubleValue,
+        let y = (f["y"] as? NSNumber)?.doubleValue,
+        let w = (f["width"] as? NSNumber)?.doubleValue,
+        let h = (f["height"] as? NSNumber)?.doubleValue, w > 0, h > 0
+      else { return nil }
+      return CGRect(x: x, y: y, width: w, height: h)
+    }
     var results: [Packet] = []
     results.reserveCapacity(steps.count)
     var prevAction = ""
     for (idx, rawStep) in steps.enumerated() {
-      try Task.checkCancellation()
+      guard try await InputGate.pass(mark) else {
+        return ["ok": true, "interrupted": true, "count": idx, "results": results]
+      }
+      if let anchorPID {
+        let frontNow = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if frontNow != anchorPID && frontNow != own {
+          return ["ok": false, "lock_lost": true, "count": idx, "results": results]
+        }
+        if (idx == 0 || prevAction == "wait"), let want = anchorFrame,
+          let cur = CaptureTarget.focusedWindowBounds(forPID: anchorPID)
+        {
+          let same = abs(cur.minX - want.minX) <= 2 && abs(cur.width - want.width) <= 2
+            && abs(cur.maxY - want.maxY) <= 2 && abs(cur.minY - want.minY) <= 180
+          let childDialog = cur.width < want.width - 10 && cur.height < want.height - 10
+            && (cur.width * cur.height) < (want.width * want.height * 0.65)
+            && cur.minX >= want.minX - 4 && cur.minY >= want.minY - 4
+            && cur.maxX <= want.maxX + 4 && cur.maxY <= want.maxY + 4
+          if !same && !childDialog {
+            return ["ok": false, "lock_lost": true, "count": idx, "results": results]
+          }
+        }
+      }
       var step = rawStep
       if step["fast"] == nil { step["fast"] = true }
       let act = (step["action"] as? String ?? "click").lowercased()
@@ -1550,15 +1757,18 @@ enum NativePointer {
         let wasMouse = prevAction.contains("click") || prevAction == "drag" || prevAction == "mouse_up"
         let isKey = act == "paste" || act == "type" || act == "press" || act == "key_hold" || act == "key_repeat"
         if wasMouse && isKey {
-          try await Task.sleep(for: .milliseconds(25))
-        } else if act != "wait" {
-          try await Task.sleep(for: .milliseconds(8))
+          try await Task.sleep(for: .milliseconds(12))
+        } else if act != "wait" && prevAction != "wait" {
+          try await Task.sleep(for: .milliseconds(4))
         }
       }
       let r = try await perform(
         step, source: source, cursor: cursor, enterHUD: nil,
-        skipActivation: true, skipRestore: true, suppressHUD: true)
+        skipActivation: true, skipRestore: true, suppressHUD: true, burst: true)
       results.append(r)
+      if r["interrupted"] as? Bool == true {
+        return ["ok": true, "interrupted": true, "count": idx, "results": results]
+      }
       prevAction = act
     }
     return ["ok": true, "via": "cursor_batch", "count": steps.count, "results": results]
@@ -1566,12 +1776,17 @@ enum NativePointer {
 
   @MainActor static func perform(
     _ request: Packet, source: CaptureTarget, cursor: ZipCursor, enterHUD: ((CGRect?) -> Void)?,
-    skipActivation: Bool = false, skipRestore: Bool = false, suppressHUD: Bool = false
+    skipActivation: Bool = false, skipRestore: Bool = false, suppressHUD: Bool = false,
+    burst: Bool = false
   ) async throws -> Packet {
     try Task.checkCancellation()
     guard AXIsProcessTrusted() else { throw SightError.denied }
 
     let action = (request["action"] as? String ?? "click").lowercased()
+    let mark = InputGate.instructions
+    guard try await InputGate.pass(mark) else {
+      return ["ok": true, "interrupted": true, "action": action]
+    }
     let label = request["label"] as? String
     let fast = request["fast"] as? Bool ?? false
     let mods = modifierFlags(for: request["modifiers"] as? [String] ?? [])
@@ -1645,11 +1860,22 @@ enum NativePointer {
           penDown: true, dragSpec: (s.button, s.drag), flags: mods, cursor: cursor, source: source)
         heldPoint = pt
       } else {
-        await cursor.glide(toGlobal: pt, kind: "move", label: label, fast: fast, penDown: false)
-        let saved = skipRestore ? nil : currentCursor()
-        postMouse(src: src, type: .mouseMoved, at: pt, button: .left, flags: mods)
-        try await Task.sleep(for: .milliseconds(6))
-        if let saved { restorePhysicalCursor(to: saved) }
+        if burst {
+          cursor.move(toGlobal: pt, kind: "move", label: label, fast: true)
+        } else {
+          await cursor.glide(toGlobal: pt, kind: "move", label: label, fast: fast, penDown: false)
+        }
+        // Warp + post a tiny 2px mouseMoved delta so Chromium/AppKit NSTrackingArea reliably
+        // fires mouseenter & CSS :hover across displays, and leave the cursor hovering at `pt`.
+        let prePt = CGPoint(x: max(bounds.minX, pt.x - 2), y: max(bounds.minY, pt.y - 2))
+        CGWarpMouseCursorPosition(prePt)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        postMouse(src: src, type: .mouseMoved, at: prePt, button: .left, flags: mods)
+        try await Task.sleep(for: .milliseconds(burst ? 2 : 8))
+        postMouse(
+          src: src, type: .mouseMoved, at: pt, button: .left, flags: mods,
+          delta: CGPoint(x: pt.x - prePt.x, y: pt.y - prePt.y))
+        try await Task.sleep(for: .milliseconds(burst ? 2 : 16))
       }
       return ["ok": true, "via": "cursor", "action": action, "x": pt.x, "y": pt.y]
 
@@ -1675,21 +1901,25 @@ enum NativePointer {
 
       for (pIdx, pt) in resolvedPoints.enumerated() {
         try source.verify(["screen_x": pt.x, "screen_y": pt.y])
-        await cursor.glide(
-          toGlobal: pt, kind: action, label: label, fast: fast || pIdx > 0, penDown: false)
-        try Task.checkCancellation()
-        try source.verify(["screen_x": pt.x, "screen_y": pt.y])
+        if burst {
+          cursor.move(toGlobal: pt, kind: action, label: label, fast: true)
+        } else {
+          await cursor.glide(
+            toGlobal: pt, kind: action, label: label, fast: fast || pIdx > 0, penDown: false)
+          try Task.checkCancellation()
+          try source.verify(["screen_x": pt.x, "screen_y": pt.y])
+        }
         let saved = skipRestore ? nil : currentCursor()
         defer { if let saved { restorePhysicalCursor(to: saved) } }
         postMouse(src: src, type: .mouseMoved, at: pt, button: spec.button, flags: mods)
-        try await Task.sleep(for: .milliseconds(6))
+        try await Task.sleep(for: .milliseconds(burst ? 3 : 6))
         for c in 1...clicks {
           try Task.checkCancellation()
           let clickState = Int64(action == "double_click" ? c : 1)
           postMouse(
             src: src, type: spec.down, at: pt, button: spec.button, flags: mods,
             clickState: clickState)
-          try await Task.sleep(for: .milliseconds(10))
+          try await Task.sleep(for: .milliseconds(burst ? 6 : 10))
           postMouse(
             src: src, type: spec.up, at: pt, button: spec.button, flags: mods,
             clickState: clickState)
@@ -1697,7 +1927,7 @@ enum NativePointer {
             try await Task.sleep(for: .milliseconds(intervalMs))
           }
         }
-        try await Task.sleep(for: .milliseconds(5))
+        try await Task.sleep(for: .milliseconds(burst ? 2 : 5))
         lastPt = pt
         if pIdx + 1 < resolvedPoints.count {
           try await Task.sleep(for: .milliseconds(intervalMs))
@@ -1712,7 +1942,7 @@ enum NativePointer {
       try source.verify(["screen_x": pt.x, "screen_y": pt.y])
       await cursor.glide(toGlobal: pt, kind: "move", label: label, fast: fast, penDown: false)
       try Task.checkCancellation()
-      let saved = currentCursor()
+      let saved = skipRestore ? nil : currentCursor()
       var held = false
       defer {
         if held {
@@ -1720,7 +1950,7 @@ enum NativePointer {
           cursor.move(
             toGlobal: pt, kind: "move", label: label, fast: true, continuous: true, penDown: false)
         }
-        restorePhysicalCursor(to: saved)
+        if let saved { restorePhysicalCursor(to: saved) }
       }
       postMouse(src: src, type: .mouseMoved, at: pt, button: spec.button, flags: mods)
       try await Task.sleep(for: .milliseconds(8))
@@ -1807,26 +2037,35 @@ enum NativePointer {
       await cursor.glide(
         toGlobal: startPt, kind: "move", label: label ?? "Drag", fast: fast, penDown: false)
       try Task.checkCancellation()
-      let saved = currentCursor()
+      // macOS Cocoa CoreDrag (HTML5 draggable="true" in Chrome/Safari & native AppKit DnD)
+      // requires .cgSessionEventTap + .privateState + consistent mouseEventNumber across down->drag->up!
+      let dragSrc = CGEventSource(stateID: .privateState) ?? src
+      let dragTap: CGEventTapLocation = .cgSessionEventTap
+      let dragNum = Int64.random(in: 1000...30000)
+      let saved = skipRestore ? nil : currentCursor()
       var held = false
       defer {
         if held {
-          postMouse(src: src, type: spec.up, at: currentPt, button: spec.button, flags: mods)
+          postMouse(
+            src: dragSrc, type: spec.up, at: currentPt, button: spec.button, flags: mods,
+            clickState: 1, eventNumber: dragNum, tap: dragTap)
           cursor.move(
             toGlobal: currentPt, kind: "move", label: label, fast: true, continuous: true,
             penDown: false)
         }
-        restorePhysicalCursor(to: saved)
+        if let saved { restorePhysicalCursor(to: saved) }
       }
-      postMouse(src: src, type: .mouseMoved, at: startPt, button: spec.button, flags: mods)
-      try await Task.sleep(for: .milliseconds(8))
-      postMouse(src: src, type: spec.down, at: startPt, button: spec.button, flags: mods, clickState: 1)
+      postMouse(src: dragSrc, type: .mouseMoved, at: startPt, button: spec.button, flags: mods, tap: dragTap)
+      try await Task.sleep(for: .milliseconds(25))
+      postMouse(
+        src: dragSrc, type: spec.down, at: startPt, button: spec.button, flags: mods,
+        clickState: 1, eventNumber: dragNum, tap: dragTap)
       held = true
       cursor.move(
         toGlobal: startPt, kind: "drag", label: label ?? "Drag", fast: true, continuous: true,
         penDown: true)
       try await Task.sleep(for: .milliseconds(holdBefore))
-      // Small initial nudge helps macOS / Chrome tab strips engage drag sessions cleanly.
+      // Small initial nudge helps macOS / Chrome tab strips & CoreDrag engage drag sessions cleanly.
       let second = pts[1]
       let dx0 = second.x - startPt.x
       let dy0 = second.y - startPt.y
@@ -1836,20 +2075,23 @@ enum NativePointer {
           x: (startPt.x + (dx0 / d0) * 6.0).rounded(),
           y: (startPt.y + (dy0 / d0) * 6.0).rounded())
         postMouse(
-          src: src, type: spec.drag, at: nudge, button: spec.button, flags: mods,
-          delta: CGPoint(x: nudge.x - startPt.x, y: nudge.y - startPt.y))
+          src: dragSrc, type: spec.drag, at: nudge, button: spec.button, flags: mods,
+          delta: CGPoint(x: nudge.x - startPt.x, y: nudge.y - startPt.y),
+          eventNumber: dragNum, tap: dragTap)
         currentPt = nudge
         try await Task.sleep(for: .milliseconds(24))
       }
       for nextPt in pts.dropFirst() {
         try await dragGlide(
-          src: src, from: currentPt, to: nextPt, kind: "drag", label: label ?? "Drag", fast: false,
+          src: dragSrc, from: currentPt, to: nextPt, kind: "drag", label: label ?? "Drag", fast: false,
           curved: false, penDown: true, dragSpec: (spec.button, spec.drag), flags: mods,
-          cursor: cursor, source: source)
+          cursor: cursor, source: source, eventNumber: dragNum, tap: dragTap)
         currentPt = nextPt
       }
       try await Task.sleep(for: .milliseconds(holdAfter))
-      postMouse(src: src, type: spec.up, at: currentPt, button: spec.button, flags: mods, clickState: 1)
+      postMouse(
+        src: dragSrc, type: spec.up, at: currentPt, button: spec.button, flags: mods,
+        clickState: 1, eventNumber: dragNum, tap: dragTap)
       held = false
       cursor.move(
         toGlobal: currentPt, kind: "move", label: label, fast: true, continuous: true,
@@ -1959,7 +2201,9 @@ enum NativePointer {
       let utf16 = Array(text.utf16)
       var idx = 0
       while idx < utf16.count {
-        try Task.checkCancellation()
+        guard try await InputGate.pass(mark) else {
+          return ["ok": true, "interrupted": true, "action": action, "typed": idx]
+        }
         let ch = utf16[idx]
         if ch == 10 || ch == 13 {
           if let d = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true),
@@ -2545,6 +2789,7 @@ enum ReflexEngine {
 
   @MainActor static func run(
     mode: String, roi: CGRect, count: Int, maxMs: Int, trigger: String, target: CaptureTarget,
+    anchorPID: pid_t? = nil,
     onClick: (@MainActor @Sendable (CGPoint) -> Void)? = nil
   ) async throws -> Packet {
     guard AXIsProcessTrusted() else { throw SightError.denied }
@@ -2575,6 +2820,7 @@ enum ReflexEngine {
     let start = ProcessInfo.processInfo.systemUptime
     let deadline = start + Double(maxMs) / 1000.0
     let own = ProcessInfo.processInfo.processIdentifier
+    let gateMark = InputGate.instructions
     let clickNotify: (@Sendable (CGPoint) -> Void)? =
       onClick.map { cb in
         { pt in Task { @MainActor in cb(pt) } }
@@ -2592,7 +2838,12 @@ enum ReflexEngine {
     }
     while !sink.isDone {
       try Task.checkCancellation()
-      if NSWorkspace.shared.frontmostApplication?.processIdentifier == own {
+      let frontNow = NSWorkspace.shared.frontmostApplication?.processIdentifier
+      if InputGate.closed || InputGate.instructions != gateMark {
+        sink.stop()
+        break
+      }
+      if frontNow == own || (anchorPID != nil && frontNow != nil && frontNow != anchorPID) {
         sink.stop()
         break
       }
@@ -2604,209 +2855,180 @@ enum ReflexEngine {
   }
 }
 
-/// Motion-aware pixel settling (16×9 tile grid @ 30 Hz): exits as soon as page repaints stop
-/// while ignoring persistent video/animation tiles (e.g. YouTube playback).
-enum PixelSettle {
-  static let gridX = 16
-  static let gridY = 9
-  static let pixDelta = 18
-  static let tileFrac = 0.004
-  static let motionMin = 8
-  static let motionFrac = 0.35
+/// Watches a thumbnail of the display while Zip uses the desktop. A step can then wait until the
+/// screen has reacted and gone quiet, instead of sleeping, and prove that it changed something.
+/// The stream stays open for the whole task: opening one costs more than most steps take.
+@MainActor final class ScreenWatch {
+  static let shared = ScreenWatch()
+  nonisolated static let gridX = 16
+  nonisolated static let gridY = 9
+  private nonisolated static let width = 320
+  private nonisolated static let height = 180
+  private var stream: SCStream?
+  private var sink: Sink?
+  private var displayID: CGDirectDisplayID?
 
-  static func changedTiles(prev: [UInt8], cur: [UInt8], width w: Int, height h: Int) -> Set<Int> {
+  /// Tiles where more than a stray pixel changed.
+  nonisolated static func changedTiles(prev: [UInt8], cur: [UInt8], width w: Int, height h: Int)
+    -> Set<Int>
+  {
     guard prev.count == w * h, cur.count == w * h, w >= gridX, h >= gridY else { return [] }
-    let tw = max(1, w / gridX)
-    let th = max(1, h / gridY)
-    let tileArea = Double(tw * th)
+    let tw = w / gridX
+    let th = h / gridY
     var out = Set<Int>()
-    for gy in 0..<gridY {
-      let y0 = gy * th
-      for gx in 0..<gridX {
-        let x0 = gx * tw
-        var diffCnt = 0
-        for y in y0..<(y0 + th) {
-          let row = y * w
-          for x in x0..<(x0 + tw) {
-            if abs(Int(cur[row + x]) - Int(prev[row + x])) > pixDelta {
-              diffCnt += 1
+    prev.withUnsafeBufferPointer { a in
+      cur.withUnsafeBufferPointer { b in
+        for tile in 0..<(gridX * gridY) {
+          let x0 = tile % gridX * tw
+          let y0 = tile / gridX * th
+          var different = 0
+          for y in y0..<(y0 + th) {
+            let row = y * w
+            for x in x0..<(x0 + tw) where abs(Int(b[row + x]) - Int(a[row + x])) > 18 {
+              different += 1
             }
           }
-        }
-        if Double(diffCnt) / tileArea > tileFrac {
-          out.insert(gy * gridX + gx)
+          if different > 1 { out.insert(tile) }
         }
       }
     }
     return out
   }
-
-  static func maskPersistentMotion(tiles: Set<Int>, counts: [Int: Int], samples: Int) -> Set<Int> {
-    guard samples >= motionMin else { return tiles }
-    var persistent = Set<Int>()
-    for (idx, n) in counts where Double(n) >= motionFrac * Double(samples) {
-      persistent.insert(idx)
-    }
-    if persistent.isEmpty { return tiles }
-    var grown = persistent
-    for i in persistent {
-      let y = i / gridX
-      let x = i % gridX
+  /// A playing video or a spinner never goes quiet. Leave out tiles, and their neighbours, that
+  /// changed in at least a third of the recent frames.
+  nonisolated static func withoutMotion(_ tiles: Set<Int>, recent: [Set<Int>]) -> Set<Int> {
+    guard recent.count >= 8 else { return tiles }
+    var counts: [Int: Int] = [:]
+    for frame in recent { for tile in frame { counts[tile, default: 0] += 1 } }
+    var masked = Set<Int>()
+    for (tile, n) in counts where Double(n) >= 0.35 * Double(recent.count) {
       for dy in -1...1 {
         for dx in -1...1 {
-          let ny = y + dy
-          let nx = x + dx
-          if ny >= 0 && ny < gridY && nx >= 0 && nx < gridX {
-            grown.insert(ny * gridX + nx)
-          }
+          let x = tile % gridX + dx
+          let y = tile / gridX + dy
+          if x >= 0, x < gridX, y >= 0, y < gridY { masked.insert(y * gridX + x) }
         }
       }
     }
-    return tiles.subtracting(grown)
+    return tiles.subtracting(masked)
   }
 
-  private final class SettleSink: NSObject, SCStreamOutput, @unchecked Sendable {
-    let quietSec: Double
-    let idleSec: Double
-    let ceilingSec: Double
-    let start: TimeInterval
+  private final class Sink: NSObject, SCStreamOutput, @unchecked Sendable {
     private let lock = NSLock()
-    private var prevLuma: [UInt8]?
-    private var w = 0
-    private var h = 0
-    private var counts: [Int: Int] = [:]
-    private var samples = 0
-    private var changedAny = false
-    private var lastChange: TimeInterval
-    private var finished = false
-    private var outcome = "ceiling"
-
-    init(quietMs: Int, idleMs: Int, ceilingMs: Int) {
-      self.quietSec = Double(max(40, min(1000, quietMs))) / 1000.0
-      self.idleSec = Double(max(60, min(1500, idleMs))) / 1000.0
-      self.ceilingSec = Double(max(120, min(4000, ceilingMs))) / 1000.0
-      let now = ProcessInfo.processInfo.systemUptime
-      self.start = now
-      self.lastChange = now
-      super.init()
+    private var current: [UInt8]?
+    private var base: [UInt8]?
+    private var recent: [(at: Double, tiles: Set<Int>)] = []
+    private var lastChange = -Double.infinity
+    var hasFrame: Bool { lock.withLock { current != nil } }
+    var changedAt: Double { lock.withLock { lastChange } }
+    func mark() { lock.withLock { base = current } }
+    func changedSinceMark() -> Bool? {
+      lock.withLock {
+        guard let base, let current else { return nil }
+        let tiles = ScreenWatch.changedTiles(
+          prev: base, cur: current, width: ScreenWatch.width, height: ScreenWatch.height)
+        return !ScreenWatch.withoutMotion(tiles, recent: recent.map(\.tiles)).isEmpty
+      }
     }
-
-    func stop() {
-      lock.lock()
-      finished = true
-      lock.unlock()
-    }
-
-    var isDone: Bool {
-      lock.lock()
-      let d = finished || (ProcessInfo.processInfo.systemUptime - start) >= ceilingSec
-      lock.unlock()
-      return d
-    }
-
-    func result() -> Packet {
-      lock.lock()
-      let out: Packet = [
-        "result": outcome,
-        "ms": Int((ProcessInfo.processInfo.systemUptime - start) * 1000),
-        "changed": changedAny,
-        "samples": samples,
-      ]
-      lock.unlock()
-      return out
-    }
-
     func stream(
       _ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
       of type: SCStreamOutputType
     ) {
-      guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
-      let now = ProcessInfo.processInfo.systemUptime
-      lock.lock()
-      if finished || (now - start) >= ceilingSec {
-        finished = true
-        lock.unlock()
-        return
-      }
-      lock.unlock()
-      guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-      CVPixelBufferLockBaseAddress(pb, .readOnly)
-      defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-      guard let rawBase = CVPixelBufferGetBaseAddress(pb) else { return }
-      let base = rawBase.assumingMemoryBound(to: UInt8.self)
-      let pw = CVPixelBufferGetWidth(pb)
-      let ph = CVPixelBufferGetHeight(pb)
-      let bpr = CVPixelBufferGetBytesPerRow(pb)
-      guard pw >= PixelSettle.gridX, ph >= PixelSettle.gridY else { return }
-      var cur = [UInt8](repeating: 0, count: pw * ph)
-      for y in 0..<ph {
-        let row = base.advanced(by: y * bpr)
-        let dst = y * pw
-        for x in 0..<pw {
-          cur[dst + x] = row[x * 4 + 1]  // green channel ≈ luminance
+      // A still screen sends frames without a picture. Quiet is measured by the clock instead.
+      guard type == .screen, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+      CVPixelBufferLockBaseAddress(pixels, .readOnly)
+      defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+      let w = CVPixelBufferGetWidth(pixels)
+      let h = CVPixelBufferGetHeight(pixels)
+      guard w == ScreenWatch.width, h == ScreenWatch.height,
+        let raw = CVPixelBufferGetBaseAddress(pixels)
+      else { return }
+      let bytes = raw.assumingMemoryBound(to: UInt8.self)
+      let stride = CVPixelBufferGetBytesPerRow(pixels)
+      let next = [UInt8](unsafeUninitializedCapacity: w * h) { out, count in
+        for y in 0..<h {
+          let row = bytes + y * stride
+          for x in 0..<w { out[y * w + x] = row[x * 4 + 1] }  // green is close to brightness
         }
+        count = w * h
       }
-      lock.lock()
-      defer { lock.unlock() }
-      if finished { return }
-      guard let prev = prevLuma, w == pw, h == ph else {
-        prevLuma = cur
-        w = pw
-        h = ph
-        return
-      }
-      prevLuma = cur
-      samples += 1
-      let rawTiles = PixelSettle.changedTiles(prev: prev, cur: cur, width: pw, height: ph)
-      for idx in rawTiles { counts[idx, default: 0] += 1 }
-      let real = PixelSettle.maskPersistentMotion(tiles: rawTiles, counts: counts, samples: samples)
-      if !real.isEmpty {
-        changedAny = true
-        lastChange = now
-      }
-      let quietFor = now - lastChange
-      if !changedAny && quietFor >= idleSec {
-        outcome = "idle"
-        finished = true
-      } else if changedAny && quietFor >= quietSec {
-        outcome = "settled"
-        finished = true
-      } else if (now - start) >= ceilingSec {
-        outcome = "ceiling"
-        finished = true
+      let now = ProcessInfo.processInfo.systemUptime
+      lock.withLock {
+        defer { current = next }
+        guard let current else { return }
+        let tiles = ScreenWatch.changedTiles(prev: current, cur: next, width: w, height: h)
+        recent.append((now, tiles))
+        recent.removeAll { now - $0.at > 1.2 }
+        if !ScreenWatch.withoutMotion(tiles, recent: recent.map(\.tiles)).isEmpty {
+          lastChange = now
+        }
       }
     }
   }
 
-  @MainActor static func wait(
-    target: CaptureTarget, quietMs: Int = 140, idleMs: Int = 200, ceilingMs: Int = 1200
-  ) async throws -> Packet {
-    let (_, filter) = try await Snapshot.displayFilter(for: target.displayID)
+  private func start(_ target: CaptureTarget) async throws -> Sink {
+    if let sink, stream != nil, displayID == target.displayID { return sink }
+    stop()
+    let (id, filter) = try await Snapshot.displayFilter(for: target.displayID)
     let config = SCStreamConfiguration()
-    config.width = 160
-    config.height = 90
-    config.scalesToFit = true
+    config.width = Self.width
+    config.height = Self.height
+    config.scalesToFit = false
     config.pixelFormat = kCVPixelFormatType_32BGRA
     config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-    config.queueDepth = 2
+    config.queueDepth = 3
     config.showsCursor = false
     config.capturesAudio = false
-    let sink = SettleSink(quietMs: quietMs, idleMs: idleMs, ceilingMs: ceilingMs)
+    let sink = Sink()
     let stream = SCStream(filter: filter, configuration: config, delegate: nil)
-    let queue = DispatchQueue(label: "dev.zip.settle", qos: .userInitiated)
-    try stream.addStreamOutput(sink, type: .screen, sampleHandlerQueue: queue)
+    try stream.addStreamOutput(
+      sink, type: .screen, sampleHandlerQueue: DispatchQueue(label: "dev.zip.watch", qos: .userInitiated))
     try await stream.startCapture()
-    defer {
-      sink.stop()
-      Task { try? await stream.stopCapture() }
+    self.stream = stream
+    self.sink = sink
+    displayID = target.displayID ?? id
+    for _ in 0..<25 where !sink.hasFrame { try await Task.sleep(for: .milliseconds(8)) }
+    return sink
+  }
+  func stop() {
+    if let stream { Task { try? await stream.stopCapture() } }
+    stream = nil
+    sink = nil
+  }
+  /// Remember the screen as it is before the next steps.
+  func mark(_ target: CaptureTarget) async throws -> Bool {
+    let sink = try await start(target)
+    sink.mark()
+    return sink.hasFrame
+  }
+  func settle(
+    _ target: CaptureTarget, quietMs: Int, idleMs: Int, ceilingMs: Int, sinceMark: Bool,
+    stopOnChange: Bool = false
+  ) async throws -> Packet {
+    let sink = try await start(target)
+    let began = ProcessInfo.processInfo.systemUptime
+    let quiet = Double(max(40, min(1000, quietMs))) / 1000
+    let idle = Double(max(60, min(1500, idleMs))) / 1000
+    let ceiling = Double(max(120, min(4000, ceilingMs))) / 1000
+    var result = "ceiling"
+    while ProcessInfo.processInfo.systemUptime - began < ceiling {
+      try await Task.sleep(for: .milliseconds(12))
+      if sinceMark && stopOnChange && sink.changedSinceMark() == true {
+        result = "changed"
+        break
+      }
+      let now = ProcessInfo.processInfo.systemUptime
+      let reacted = sink.changedAt > began - 0.35
+      if reacted ? now - max(sink.changedAt, began - 0.05) >= quiet : now - began >= idle {
+        result = reacted ? "settled" : "idle"
+        break
+      }
     }
-    while !sink.isDone {
-      try Task.checkCancellation()
-      try await Task.sleep(for: .milliseconds(25))
-    }
-    sink.stop()
-    try? await stream.stopCapture()
-    return sink.result()
+    var reply: Packet = [
+      "result": result, "ms": Int((ProcessInfo.processInfo.systemUptime - began) * 1000),
+    ]
+    if sinceMark, let changed = sink.changedSinceMark() { reply["changed_since_mark"] = changed }
+    return reply
   }
 }
 
@@ -3199,17 +3421,28 @@ enum MediaWatcher {
     var captured: [(image: CGImage, label: String)] = []
     let t0 = ProcessInfo.processInfo.systemUptime
     let stepSec = dur / Double(max(1, count - 1))
+    let gateMark = InputGate.instructions
+    var watchInterrupted = false
 
     do {
       for i in 0..<count {
         try Task.checkCancellation()
+        if InputGate.closed || InputGate.instructions != gateMark {
+          watchInterrupted = true
+          break
+        }
         let targetT = t0 + Double(i) * stepSec
         while true {
           try Task.checkCancellation()
+          if InputGate.closed || InputGate.instructions != gateMark {
+            watchInterrupted = true
+            break
+          }
           let rem = targetT - ProcessInfo.processInfo.systemUptime
           if rem <= 0.015 { break }
           try await Task.sleep(for: .milliseconds(Int(min(0.12, rem) * 1000)))
         }
+        if watchInterrupted { break }
         onStatus?(listen ? "Watching & listening (\(i + 1)/\(count))…" : "Watching live (\(i + 1)/\(count))…")
         let img = try await SCScreenshotManager.captureImage(
           contentFilter: filter, configuration: shotConfig)
@@ -3222,6 +3455,13 @@ enum MediaWatcher {
       speechReq?.endAudio()
       speechTask?.cancel()
       throw error
+    }
+    if watchInterrupted {
+      audioSink?.detachSpeech()
+      if let s = audioStream { try? await s.stopCapture() }
+      speechReq?.endAudio()
+      speechTask?.cancel()
+      return ["interrupted": true, "frames_captured": captured.count]
     }
 
     let actualDuration = max(0.1, ProcessInfo.processInfo.systemUptime - t0)

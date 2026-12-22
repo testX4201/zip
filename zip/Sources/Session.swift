@@ -159,14 +159,32 @@ enum Compose {
     didSet { ZipPreferences.store.set(speakReplies, forKey: "dev.zip.speakReplies") }
   }
   @Published var isConnected = false
-  @Published var prefs = false
+  @Published var prefs = false {
+    didSet { if prefs { talk.end() } else { pastedKey = nil } }
+  }
+  /// Gemini Live talks and listens. Everything it wants done goes through startEngine and deliver.
+  let talk = Talk()
+  @Published var hasGemini = false
+  var taskEnd: ((String) -> Void)?
+  var hearingEnds: Task<Void, Never>?
+  func reportEnd(_ text: String) {
+    let end = taskEnd
+    taskEnd = nil
+    end?(text)
+  }
+  /// A key pasted into the prompt, on its way to the field in Settings.
+  var pastedKey: String?
   var verifyConnection = CommandLine.arguments.contains("--check-fireworks")
   @Published var pinned = false
   @Published var expanded = false
   var presentPanel: ((Bool) -> Void)?
+  /// Center point (in CoreGraphics global coordinates) of the active target display, so the HUD
+  /// and cursor render on the monitor Zip is actually working on.
+  var hudDisplayPoint: CGPoint? = nil
   @Published var input = ""
   @Published var mode = Mode.ask
   @Published var photo: Snapshot?
+  var lastRoiCapture: (image: CGImage, rect: CGRect)? = nil
   @Published var turns: [Turn] = []
   @Published var editing = ""
   @Published var stream = ""
@@ -184,6 +202,16 @@ enum Compose {
   @Published var hudActive = false
   @Published var hudText = ""
   @Published var stepCount = 0
+  /// The person is saying what to change while a task runs. The task waits at its next step.
+  @Published var steering = false
+  @Published var steerText = "" { didSet { if steering && steerText != oldValue { steerNote = "" } } }
+  @Published var steerNote = ""
+  /// Sent, but not taken up by the task yet. Nothing in here may get lost if the task ends first.
+  var unheard: [String] = []
+  var agentTask = false
+  var steerIdle: Task<Void, Never>?
+  var takeKeys: ((Bool) -> Void)?
+  var canSteer: Bool { agentTask && working && engineTurn != nil && approval == nil }
   @Published var voiceLevel: Float = 0
   @Published var speculativeStatus = ""
   @Published var promptHistory: [String] = []
@@ -211,6 +239,29 @@ enum Compose {
   private var id = UUID()
   var task: Task<Void, Never>?
   var transport = Provider.remote
+  var warmedAt = -Double.infinity
+  /// Opening Zip gives us a second or two before Return. Use it to have the model read Zip's
+  /// instructions, so the first request doesn't wait for that.
+  func warmUp() {
+    if isConnected && trust == .auto { WebReader.shared.prepare() }
+    let now = ProcessInfo.processInfo.systemUptime
+    guard isConnected, trust == .auto, !working, now - warmedAt > 240 else { return }
+    warmedAt = now
+    let chosen = model
+    let secret = key
+    Task { [weak self] in
+      guard let self, let prefix = try? await self.engine.request(["op": "prefix"]),
+        let system = prefix["system"] as? String, let tools = prefix["tools"] as? [Packet]
+      else { return }
+      _ = try? await Provider.desktop(
+        [
+          "model": chosen.rawValue, "tools": tools, "max_tokens": 1,
+          "messages": [
+            ["role": "system", "content": system], ["role": "user", "content": "Ready?"],
+          ],
+        ], key: secret, model: chosen, session: self.transport)
+    }
+  }
   let picker = WindowPicker()
   let guide = Guide()
   let cursor = ZipCursor()
@@ -283,20 +334,21 @@ enum Compose {
     } else {
       speaker.stop()
     }
+    if canSteer && !steering {
+      // Typed in the open window instead of the small bar. Same rule: Zip waits while you type.
+      engine.hold(!input.isEmpty)
+      return
+    }
     guard !working, !prefs, !choosing, !live.committed, input != pausedInput else { return }
     let q = input.trimmingCharacters(in: .whitespacesAndNewlines)
     // SwiftUI can deliver the final edit after the speech callback.
     if pendingSubmission == q { return }
     pendingSubmission = nil
     classify?.cancel()
-    if isConnected && (q.contains(key) || (q.count > 7 && key.hasPrefix(q))) {
-      stop()
-      failure = "Remove the key from your prompt."
-      return
-    }
+    if refusesKey(q) { return }
     if Bundle.main.bundleIdentifier != "dev.zip.test" && intent == .ask {
       speculative.onEdit(
-        prompt: q, enabled: speculativeEnabled && trust == .auto, engine: engine,
+        prompt: q, enabled: speculativeEnabled && trust == .auto,
         previousAppPID: preferredCapturePID
       ) { [weak self] status in
         self?.speculativeStatus = status
@@ -308,6 +360,22 @@ enum Compose {
       route = ""
       answerLive()
     }
+  }
+  /// Keeps API keys out of every request. A key on its own was meant for Settings, so take it there.
+  func refusesKey(_ q: String) -> Bool {
+    if KeyOwner.of(q) != nil, !(isConnected && q == key) {
+      stop()
+      input = ""
+      pausedInput = nil
+      pastedKey = q
+      prefs = true
+      return true
+    }
+    guard KeyOwner.appears(in: q) || (isConnected && (q.contains(key) || (q.count > 7 && key.hasPrefix(q))))
+    else { return false }
+    stop()
+    failure = "There’s an API key in your prompt, so Zip didn’t send it."
+    return true
   }
   func answerLive() {
     guard !working, !prefs, !live.committed, !choosing else { return }
@@ -404,7 +472,7 @@ enum Compose {
     timing = ""
     prefs = false
     if erase { ZipPreferences.store.removeObject(forKey: "dev.zip.remembered") }
-    if erase && !Vault.forget() {
+    if erase && !Vault.fireworks.forget() {
       failure = "Keychain couldn’t remove the key."
     } else {
       info = erase ? "Key removed from Keychain." : "Disconnected."
@@ -413,7 +481,7 @@ enum Compose {
   func undoSpeculative() {
     Task { @MainActor [weak self] in
       guard let self else { return }
-      await self.speculative.rollback(engine: self.engine) { [weak self] status in
+      await self.speculative.rollback { [weak self] status in
         self?.speculativeStatus = status
       }
     }
@@ -424,9 +492,16 @@ enum Compose {
     voiceLevel = 0
     if engineTurn != nil { window?.level = .floating }
     engineTurn = nil
+    let draft = closeSteering()
+    unheard = []
+    reportEnd("The person stopped the task.")
     stopEngine()
     live.clear(off: true)
-    if !current.isEmpty && input.isEmpty { input = current }
+    if !draft.isEmpty {
+      input = draft
+    } else if !current.isEmpty && input.isEmpty {
+      input = current
+    }
     pausedInput = input
     id = UUID()
     task?.cancel()
@@ -474,6 +549,7 @@ enum Compose {
       return
     }
     permissionIssue = Self.detectPermissionIssue(error: error, message: failure)
+    if permissionIssue != nil { Access.shared.refresh() }
   }
   static func detectPermissionIssue(error: Error? = nil, message: String) -> PermissionIssue? {
     if let se = error as? SightError {
@@ -526,15 +602,7 @@ enum Compose {
     input = ""
     cache = []
     scanJob?.cancel()
-    if let image {
-      let jpg = image.jpeg
-      scanJob = Task {
-        let boxes = try? await Task.detached { try Snapshot.read(jpg) }.value
-        guard !Task.isCancelled, self.photo?.id == image.id else { return }
-        self.cache = boxes ?? []
-        if self.intent == .point { self.liveEdit() }
-      }
-    }
+    if let image { readLabels(image) }
     if image?.source == nil { SCContentSharingPicker.shared.isActive = false }
     if image == nil && mode == .point { mode = .ask }
     focusTick += 1
@@ -595,6 +663,7 @@ enum Compose {
     if intent == .ask { liveEdit(finishedSpeech: true) }
   }
   func dictate() {
+    talk.end()
     speaker.stop()
     if listening {
       endDictation()
@@ -631,17 +700,17 @@ enum Compose {
     }
   }
   func run() {
+    if canSteer {
+      if deliver(input) { input = "" } else { failure = steerNote }
+      return
+    }
     guard !working, !prefs, !choosing, !live.committed else { return }
     let q = input.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !q.isEmpty else { return }
     speculative.promote()
     speculativeStatus = ""
+    if refusesKey(q) { return }
     recordPrompt(q)
-    if isConnected && (q.contains(key) || (q.count > 7 && key.hasPrefix(q))) {
-      stop()
-      failure = "Remove the key from your prompt."
-      return
-    }
     if intent == .ask {
       if listening {
         voice.stop()
@@ -665,11 +734,7 @@ enum Compose {
       prefs = true
       return
     }
-    if isConnected && (question.contains(key) || (question.count > 7 && key.hasPrefix(question))) {
-      stop()
-      failure = "Remove your key from the prompt."
-      return
-    }
+    if refusesKey(question) { return }
     if live.enabled {
       voice.stop()
       listening = false
@@ -794,7 +859,8 @@ enum Compose {
     }
   }
   func restoreSavedConnection() {
-    guard !verifyConnection, let saved = Vault.read(), !saved.isEmpty else { return }
+    hasGemini = Vault.gemini.isSaved
+    guard !verifyConnection, let saved = Vault.fireworks.read(), !saved.isEmpty else { return }
     key = saved
     if let raw = ZipPreferences.store.string(forKey: "dev.zip.model"),
       let savedModel = Model(rawValue: raw)
@@ -806,7 +872,8 @@ enum Compose {
     info = ""
   }
   func refreshActiveWindow(pid: pid_t, name: String? = nil) {
-    guard autoVision, !contextLocked, !working, !prefs, !choosing, approval == nil,
+    // In Autonomous, Zip looks at the screen itself when a task needs it.
+    guard trust != .auto, autoVision, !contextLocked, !working, !prefs, !choosing, approval == nil,
       pid != ProcessInfo.processInfo.processIdentifier
     else { return }
     Task { @MainActor [weak self] in

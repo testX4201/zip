@@ -2967,13 +2967,16 @@ test("browser locateEl & pre-action cursor glide emit move before click with exa
   const bridge = makeChromeBridge(null, "Google Chrome", async (code) => {
     assert.match(code, /pointerover/);
     assert.match(code, /mouseover/);
-    assert.match(code, /chrome_top = rawTop >= 0 && rawTop <= 220/);
+    assert.match(code, /devicePixelRatio/);
     return JSON.stringify({
       found: true,
       cx: 410,
       cy: 520,
-      chrome_top: 0,
-      chrome_left: 0,
+      iw: 1470,
+      ih: 923,
+      ow: 1470,
+      oh: 923,
+      dpr: 2,
       wx: 0,
       wy: 33,
       label: "SUBMIT",
@@ -3576,7 +3579,7 @@ test("14-scenario Automation Bench: local PDF tab inspection, close_tab, YouTube
   const tools = agentTools();
   const browserTool = tools.find((t) => t.function?.name === "browser");
   assert.ok(
-    browserTool.function.parameters.properties.action.enum.includes(
+    browserTool.function.parameters.properties.steps.items.properties.action.enum.includes(
       "close_tab",
     ),
   );
@@ -3961,11 +3964,8 @@ test("nativePointer drives real physical cursor for desktop actions and visible 
   assert.equal(needsInitialScreen("Check React releases on GitHub"), false);
 
   const sysPrompt = buildSystemPrompt(true);
-  assert.match(sysPrompt, /real OS cursor|real cursor/i);
-  assert.match(
-    sysPrompt,
-    /NEVER.*osascript.*click|osascript.*fake|never.*osascript/i,
-  );
+  assert.match(sysPrompt, /real mouse and keyboard/i);
+  assert.match(sysPrompt, /never click.*osascript/i);
 
   const pointerCalls = [];
   let domClicks = 0;
@@ -4306,6 +4306,33 @@ test("computeBrowserScreenPoint eliminates +33px fullscreen Chrome notch offset 
   );
   assert.deepEqual(windowed, { screen_x: 500, screen_y: 248 });
 
+  // Case 4: the page is zoomed to 90% (numbers read from a real tab)
+  const zoomed = {
+    cx: 1238,
+    cy: 200,
+    iw: 1633,
+    ih: 928,
+    ow: 1470,
+    oh: 835,
+    dpr: 1.7999999523162842,
+    wx: 0,
+    wy: 121,
+  };
+  const page = { x: 0, y: 121, w: 1470, h: 835, scale: 2 };
+  const display = { x: 0, y: 0, width: 1470, height: 956 };
+  const right = { screen_x: 1114, screen_y: 301 };
+  assert.deepEqual(computeBrowserScreenPoint(zoomed, page, display), right);
+  assert.deepEqual(computeBrowserScreenPoint(zoomed, null, display), right);
+  // 150% on an ordinary display next to it
+  assert.deepEqual(
+    computeBrowserScreenPoint(
+      { cx: 400, cy: 100, iw: 1280, ih: 640, ow: 1920, oh: 1048, dpr: 1.5 },
+      { x: 1470, y: -92, w: 1920, h: 1048, scale: 1 },
+      { x: 1470, y: -124, width: 1920, height: 1080 },
+    ),
+    { screen_x: 2070, screen_y: 146 },
+  );
+
   // Stagnation guard: repeated identical desktop clicks must inject a [Loop guard] warning and cap retained screenshots to <= 3
   let turn = 0;
   let sawLoopGuard = false;
@@ -4497,6 +4524,7 @@ test("CodeMirror 6 atomic LaTeX replacement in typeEl and modifier-chord safety 
       Event: function (type, init) {
         return { type, ...init };
       },
+      location: { href: "https://example.test/editor" },
       JSON,
       Math,
       Number,
@@ -4547,12 +4575,7 @@ test("CodeMirror 6 atomic LaTeX replacement in typeEl and modifier-chord safety 
 test("Decoupled Background Reasoner keeps Actor instant, chains desktop steps via pointer_batch, handles Google Docs native paste, and prompt covers reflex + bursts", async () => {
   const { buildSystemPrompt } = require("../agent.cjs");
   const sysPrompt = buildSystemPrompt(true);
-  assert.match(sysPrompt, /reflex/i, "System prompt must document reflex tool");
-  assert.match(
-    sysPrompt,
-    /color_wait/i,
-    "System prompt must document color_wait for reaction benchmarks",
-  );
+  assert.match(sysPrompt, /live/i, "System prompt must document the live tool");
   assert.match(
     sysPrompt,
     /burst|chain/i,
@@ -5395,4 +5418,855 @@ test("live-benchmark fixes: search_and_open web+fast+arxiv abs, opaque CM6 nativ
     true,
     "4 consecutive eval_js calls should trip loop guard",
   );
+});
+
+test("the native host accepts every tool the agent offers", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const { agentTools } = require("../agent.cjs");
+  const swift = fs.readFileSync(
+    path.join(__dirname, "../Sources/Engine.swift"),
+    "utf8",
+  );
+  const list = swift.match(/allowedTools: Set<String> = \[([\s\S]*?)\]/)?.[1];
+  assert.ok(list, "Engine.swift must declare allowedTools");
+  const allowed = [...list.matchAll(/"([a-z_]+)"/g)].map((m) => m[1]).sort();
+  const offered = agentTools()
+    .map((t) => t.function.name)
+    .sort();
+  assert.deepEqual(offered, allowed);
+});
+
+// A browser with real tab identity, answering the native host's requests.
+function fakeBrowser(tabs) {
+  const vm = require("node:vm");
+  const state = { tabs, log: [], next: 900, focused: [] };
+  const page = (t) =>
+    (t.sandbox ??= vm.createContext({ ...t.page, window: {} }));
+  state.link = async (m) => {
+    state.log.push(m);
+    const list = () =>
+      state.tabs.map((t, i) => ({ ...t, page: undefined, index: i + 1 }));
+    const chosen = state.tabs.find((t) => t.id === m.tab);
+    if (m.do === "tabs") return { browser: "Google Chrome", tabs: list() };
+    if (m.do === "eval") {
+      const target = m.tab ? chosen : state.tabs.find((t) => t.active);
+      if (!target) return { error: "Apple event -1728", code: -1728 };
+      return { raw: String(vm.runInContext(m.code, page(target))) };
+    }
+    if (m.do === "open") {
+      const id = String(state.next++);
+      for (const t of state.tabs) t.active = false;
+      state.tabs.push({
+        id,
+        windowId: "w1",
+        window: 1,
+        active: true,
+        title: "Opened",
+        url: m.url,
+        page: { location: { href: m.url } },
+      });
+      return { browser: "Google Chrome", tab: id, windowId: "w1" };
+    }
+    if (m.do === "close") {
+      state.tabs = state.tabs.filter((t) => t.id !== m.tab);
+      return { closed: true, browser: "Google Chrome" };
+    }
+    if (m.do === "select") {
+      for (const t of state.tabs) t.active = t.id === m.tab;
+      return { browser: "Google Chrome", index: 1, window: 1 };
+    }
+    throw Error("Unexpected request " + m.do);
+  };
+  return state;
+}
+const tab = (id, url, active = false, extra = {}) => ({
+  id,
+  windowId: "w1",
+  window: 1,
+  active,
+  title: url,
+  url,
+  page: { location: { href: url } },
+  ...extra,
+});
+const linked = (state) => {
+  const { makeChromeBridge } = require("../agent.cjs");
+  return makeChromeBridge(null, null, null, null, null, state.link);
+};
+
+test("Zip keeps working in its own tab when the person switches to another one", async () => {
+  const state = fakeBrowser([
+    tab("1", "https://zip.test/", true),
+    tab("2", "https://mail.test/"),
+  ]);
+  const bridge = linked(state);
+  await bridge.listTabs();
+  assert.equal(await bridge.evalJs("location.href"), "https://zip.test/");
+  state.tabs[0].active = false;
+  state.tabs[1].active = true;
+  assert.equal(await bridge.evalJs("location.href"), "https://zip.test/");
+  // A closed tab falls back to the one in front instead of failing for good.
+  state.tabs.shift();
+  assert.equal(await bridge.evalJs("location.href"), "https://mail.test/");
+});
+
+test("closing a tab uses the tab the model saw, never whatever moved into its place", async () => {
+  const state = fakeBrowser([
+    tab("1", "https://bank.test/"),
+    tab("2", "https://old.test/"),
+    tab("3", "https://zip.test/", true),
+  ]);
+  const bridge = linked(state);
+  await bridge.listTabs();
+  await assert.rejects(bridge.closeTab(), /which tab/i);
+  // The person closes the first tab, so every position shifts by one.
+  state.tabs.shift();
+  await bridge.closeTab({ index: 2 });
+  assert.deepEqual(
+    state.tabs.map((t) => t.url),
+    ["https://zip.test/"],
+  );
+  await bridge.openUrl({ url: "https://temp.test/", wait_ms: 0, read: false });
+  assert.equal(state.tabs.length, 2);
+  await bridge.closeTab();
+  assert.deepEqual(
+    state.tabs.map((t) => t.url),
+    ["https://zip.test/"],
+  );
+});
+
+test("private windows stay out of the tab list unless one is in front", async () => {
+  const hidden = tab("9", "https://secret.test/", true, {
+    windowId: "w2",
+    window: 2,
+    private: true,
+  });
+  const state = fakeBrowser([tab("1", "https://zip.test/", true), hidden]);
+  assert.deepEqual(
+    (await linked(state).listTabs()).map((t) => t.url),
+    ["https://zip.test/"],
+  );
+  hidden.window = 1;
+  state.tabs = [hidden];
+  assert.deepEqual(
+    (await linked(state).listTabs()).map((t) => t.url),
+    ["https://secret.test/"],
+  );
+});
+
+test("page scripts can await their result", async () => {
+  const state = fakeBrowser([
+    tab("1", "https://zip.test/", true, {
+      page: { setTimeout, location: { href: "https://zip.test/" } },
+    }),
+  ]);
+  const bridge = linked(state);
+  await bridge.listTabs();
+  assert.equal(
+    await bridge.evalJs(
+      "new Promise((r) => setTimeout(() => r({ ok: 1 }), 40))",
+    ),
+    '{"ok":1}',
+  );
+  assert.equal(
+    await bridge.evalJs("(async () => { throw Error('no luck'); })()"),
+    "JS_ERR: no luck",
+  );
+});
+
+test("a browser that blocks page scripts explains the way out once", async () => {
+  const { makeChromeBridge } = require("../agent.cjs");
+  const bridge = makeChromeBridge(null, null, null, null, null, async (m) =>
+    m.do === "eval"
+      ? {
+          error: "turned off",
+          code: 12,
+          scripts_off: true,
+          browser: "ego lite",
+        }
+      : { browser: "ego lite", tabs: [tab("1", "https://zip.test/", true)] },
+  );
+  await bridge.listTabs();
+  await assert.rejects(
+    bridge.evalJs("1"),
+    /Allow JavaScript from Apple Events/,
+  );
+});
+
+test("the engine starts with flags that leave web access working", () => {
+  const { execFileSync } = require("node:child_process");
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const swift = fs.readFileSync(
+    path.join(__dirname, "../Sources/Engine.swift"),
+    "utf8",
+  );
+  const flags = [
+    ...swift.match(/p\.arguments = \[([\s\S]*?)\]/)[1].matchAll(/"(--[^"]+)"/g),
+  ].map((m) => m[1]);
+  // --jitless removes WebAssembly, and Node's fetch can't run without it.
+  const out = execFileSync(
+    process.execPath,
+    [
+      ...flags,
+      "-e",
+      "fetch('data:,ok').then((r) => r.text()).then((t) => console.log(typeof WebAssembly, t))",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(out.trim(), "object ok");
+});
+
+test("unrelated search results are refused, and the site someone named is opened", () => {
+  const { onTopic, pickResult, readablePage } = require("../search.cjs");
+  const junk = [
+    {
+      title: "Charlie Puth - Attention (Lyrics)",
+      url: "https://m.youtube.com/watch?v=1",
+    },
+    {
+      title: "South Korean won",
+      url: "https://en.wikipedia.org/wiki/South_Korean_won",
+    },
+  ];
+  assert.equal(onTopic(junk, "who won the 2026 US Open men's singles"), false);
+  assert.equal(onTopic(junk, "deepseek flash release notes"), false);
+  const real = [
+    {
+      title: "Attention Is All You Need - Wikipedia",
+      url: "https://en.wikipedia.org/wiki/Attention_Is_All_You_Need",
+    },
+    {
+      title: "Attention Is All You Need",
+      url: "https://arxiv.org/pdf/1706.03762",
+    },
+    {
+      title: "[1706.03762] Attention Is All You Need",
+      url: "https://arxiv.org/abs/1706.03762",
+    },
+  ];
+  const query = "arxiv attention is all you need";
+  assert.equal(onTopic(real, query), true);
+  assert.equal(
+    pickResult(real, { query }).url,
+    "https://arxiv.org/abs/1706.03762",
+  );
+  assert.equal(
+    pickResult(real, { query: "attention paper", domain: "wikipedia.org" }).url,
+    real[0].url,
+  );
+  assert.equal(
+    readablePage("https://arxiv.org/pdf/1706.03762v7"),
+    "https://arxiv.org/abs/1706.03762v7",
+  );
+});
+
+test("pages give their article, and long ones the parts about the question", () => {
+  const { htmlToText, passages } = require("../search.cjs");
+  const filler =
+    "<p>Nothing to see in this paragraph about the weather.</p>".repeat(30);
+  const text = htmlToText(
+    `<html><head><title>x</title></head><body><nav>Home Login</nav><main><h1>Otters</h1>${filler}<p>A sea otter holds its breath for 5 minutes &amp; dives to 75&nbsp;m.</p>${filler}</main><footer>Cookies</footer><script>var a = 1</script></body></html>`,
+  );
+  assert.ok(!/Login|Cookies|var a/.test(text));
+  const best = passages(text, "how long can a sea otter hold its breath", 500);
+  assert.match(best, /^Otters/);
+  assert.match(best, /holds its breath for 5 minutes & dives to 75 m/);
+  assert.ok(best.length < 720);
+});
+
+test("weather understands where and defaults to this Mac's time zone city", () => {
+  const { weatherPlace, homeCity } = require("../search.cjs");
+  assert.equal(weatherPlace("Sydney weather tomorrow"), "Sydney");
+  assert.equal(
+    weatherPlace("Sydney weather forecast Wednesday December 23 2026"),
+    "Sydney",
+  );
+  assert.equal(weatherPlace("will it rain in New York tonight?"), "New York");
+  assert.equal(weatherPlace("what's the weather like today?"), "");
+  if (process.platform === "darwin") {
+    const home = homeCity("America/New_York");
+    assert.equal(home.name, "New York");
+    assert.ok(Math.abs(home.latitude - 40.7) < 0.1);
+    assert.ok(Math.abs(home.longitude + 74) < 0.1);
+  }
+});
+
+test("an instruction sent mid-task replaces the answer in flight and keeps the work done", async () => {
+  const { createSteering } = require("../agent.cjs");
+  const steering = createSteering();
+  const asked = [];
+  const dropped = [];
+  const opened = [];
+  const steered = [];
+  const say = (message, finish_reason) => ({
+    status: 200,
+    json: { choices: [{ finish_reason, message }] },
+  });
+  const open = (url) =>
+    say(
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "t" + asked.length,
+            type: "function",
+            function: {
+              name: "browser",
+              arguments: JSON.stringify({
+                steps: [{ action: "open_url", url }],
+              }),
+            },
+          },
+        ],
+      },
+      "tool_calls",
+    );
+  const res = await runJob(
+    {
+      text: "Open the first site",
+      model: "live",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+      dualBrain: false,
+      tabs: [],
+      steering,
+    },
+    {
+      front: () => ({ pid: 1, name: "Google Chrome" }),
+      focus: () => null,
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: {
+        listTabs: async () => [],
+        openUrl: async ({ url }) => {
+          opened.push(url);
+          return { opened: true, url, text: "x".repeat(80), links: [{}] };
+        },
+      },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    (op, arg) => {
+      if (op !== "inference") return Promise.resolve(true);
+      const n = asked.push(structuredClone(arg.body.messages));
+      if (n === 1) return Promise.resolve(open("https://one.test/"));
+      if (n === 2) {
+        // The model is still thinking when the person speaks up.
+        const never = new Promise(() => {});
+        never.drop = () => dropped.push(n);
+        setTimeout(() => steering.push("no, open the second one"), 10);
+        return never;
+      }
+      if (n === 3) return Promise.resolve(open("https://two.test/"));
+      return Promise.resolve(
+        say({ role: "assistant", content: "Opened the second site." }, "stop"),
+      );
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+    (op, m) => op === "steered" && steered.push(m.text),
+  );
+  assert.equal(res.text, "Opened the second site.");
+  assert.deepEqual(opened, ["https://one.test/", "https://two.test/"]);
+  assert.deepEqual(dropped, [2]);
+  assert.deepEqual(steered, ["no, open the second one"]);
+  assert.match(asked[2].at(-1).content, /no, open the second one/);
+  assert.ok(asked[2].some((m) => m.role === "tool"));
+});
+
+test("typing holds a task between steps, and a message stops the rest of the batch", async () => {
+  const { createSteering } = require("../agent.cjs");
+  const steering = createSteering();
+  const clicked = [];
+  let turn = 0;
+  let toolResult = "";
+  const started = Date.now();
+  let heldFor = 0;
+  const res = await runJob(
+    {
+      text: "Click all three",
+      model: "live",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+      dualBrain: false,
+      tabs: [],
+      steering,
+    },
+    {
+      front: () => ({ pid: 1, name: "Google Chrome" }),
+      focus: () => null,
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: {
+        listTabs: async () => [],
+        clickEl: async ({ text }) => {
+          clicked.push(text);
+          if (text === "one") {
+            steering.hold(true);
+            setTimeout(() => {
+              heldFor = Date.now() - started;
+              steering.push("that's enough");
+            }, 120);
+          }
+          return { clicked: true };
+        },
+      },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op, arg) => {
+      if (op !== "inference") return true;
+      if (++turn > 1) {
+        toolResult = arg.body.messages.find((m) => m.role === "tool").content;
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "Stopped after one." },
+              },
+            ],
+          },
+        };
+      }
+      return {
+        status: 200,
+        json: {
+          choices: [
+            {
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  {
+                    id: "a",
+                    type: "function",
+                    function: {
+                      name: "browser",
+                      arguments: JSON.stringify({
+                        steps: ["one", "two", "three"].map((text) => ({
+                          action: "click",
+                          text,
+                        })),
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      };
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(res.text, "Stopped after one.");
+  assert.deepEqual(clicked, ["one"]);
+  assert.ok(heldFor >= 110);
+  assert.match(toolResult, /new instruction/);
+});
+
+test("window lock: chords that leave or close the chosen window are refused", () => {
+  const lock = require("../lock.cjs");
+  assert.deepEqual(lock.chord("cmd+q"), {
+    mods: { meta: true, ctrl: false, alt: false, shift: false },
+    key: "q",
+  });
+  assert.equal(lock.chord("q"), null);
+  for (const text of ["cmd+q", "cmd+tab", "cmd+w", "cmd+`", "ctrl+right", "cmd+n"])
+    assert.match(
+      lock.review([{ action: "press", text }]),
+      /locked to the window you chose/,
+      text,
+    );
+  // A bare "q" belongs to the window; typing or a harmless chord is not a chord.
+  assert.equal(lock.review([{ action: "press", text: "q" }]), "");
+  assert.equal(lock.review([{ action: "type", text: "cmd+q" }]), "");
+  assert.equal(lock.review([{ action: "press", text: "cmd+a" }]), "");
+  // Tab-level chords only matter in a browser, and only while playing.
+  assert.equal(
+    lock.review([{ action: "keys", text: "cmd+t" }], { browser: true }),
+    "",
+  );
+  assert.match(
+    lock.review([{ action: "keys", text: "cmd+t" }], {
+      browser: true,
+      game: true,
+    }),
+    /another tab/,
+  );
+  assert.match(
+    lock.review([{ action: "keys", text: "ctrl+tab" }], {
+      browser: true,
+      game: true,
+    }),
+    /switches tabs/,
+  );
+  assert.equal(
+    lock.review([{ action: "keys", text: "ctrl+tab" }], { browser: true }),
+    "",
+  );
+  // Array key shapes count too.
+  assert.match(
+    lock.review([{ action: "press", keys: ["cmd", "q"] }]),
+    /quits the app/,
+  );
+});
+
+test("window lock: stays on the window it adopted, and display runs adopt the front window", () => {
+  const lock = require("../lock.cjs");
+  const t = {
+    pid: 15,
+    name: "Fixture",
+    bundle: "local.fixture",
+    bounds: { x: 81, y: 12, width: 600, height: 400 },
+  };
+  const now = (w = "a") => ({ window: w, frame: t.bounds, field: null });
+  const L = lock.createLock(t);
+  assert.equal(lock.adopt(L, now("a"), 16), false); // wrong app
+  assert.equal(L.anchor, null);
+  assert.equal(lock.adopt(L, now("a"), 15), true); // first look adopts it
+  assert.equal(lock.same(L, now("a"), 15), true);
+  assert.equal(lock.same(L, now("other"), 15), false); // other window, same app and frame
+  assert.equal(
+    lock.same(L, { window: "a", frame: { ...t.bounds, x: 90 }, field: null }, 15),
+    false,
+  );
+  assert.equal(lock.same(L, now("a"), 16), false);
+
+  // Chrome in full screen reports a taller frame than the picked area.
+  const fs = lock.createLock({
+    ...t,
+    bounds: { x: 0, y: 121, width: 1470, height: 835 },
+  });
+  assert.equal(
+    lock.adopt(
+      fs,
+      {
+        window: "c",
+        frame: { x: 0, y: 0, width: 1470, height: 956 },
+        field: null,
+      },
+      15,
+    ),
+    true,
+  );
+
+  // A whole-display target locks to the window focused when the run starts.
+  const d = lock.createLock({
+    ...t,
+    display: true,
+    bounds: { x: 0, y: 0, width: 1200, height: 800 },
+  });
+  const d0 = {
+    window: "w1",
+    frame: { x: 0, y: 0, width: 1200, height: 800 },
+    field: null,
+  };
+  assert.equal(lock.adopt(d, d0, 15), true);
+  assert.equal(lock.same(d, d0, 15), true);
+  assert.equal(lock.same(d, { ...d0, window: "w2" }, 15), false);
+  // No focused window to anchor to: the app in front is the fallback.
+  const f = lock.createLock({ ...t, display: true });
+  assert.equal(lock.adopt(f, null, 15), true);
+  assert.equal(lock.adopt(f, null, 15), true);
+  assert.equal(lock.adopt(f, null, 16), false);
+});
+
+test("window lock: a desktop chord that would switch or close wins nothing but a stop", async () => {
+  for (const text of ["cmd+q", "cmd+tab", "cmd+w", "ctrl+right", "cmd+n"]) {
+    const r = rig();
+    r.plan([{ action: "press", text }]);
+    await assert.rejects(r.run(), /locked to the window you chose/, text);
+    assert.deepEqual(r.inputs, [], text);
+  }
+});
+
+test("window lock: when the chosen window is no longer in front, the next input stops", async () => {
+  const r = rig();
+  let turns = 0;
+  await assert.rejects(
+    r.run(question, async (op, v) => {
+      if (op === "inference") {
+        turns++;
+        if (turns === 2) r.defocus(); // same app and frame, different window
+        if (turns <= 2)
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "t" + turns,
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [{ action: "click", x: 250, y: 500 }],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "Done." },
+              },
+            ],
+          },
+        };
+      }
+      return r.call(op, v);
+    }),
+    /locked to the window you chose/,
+  );
+  // The first click went through; the turn after the window changed sent none.
+  assert.equal(r.inputs.filter(([name]) => name === "click").length, 1);
+});
+
+test("steering: typing hold interrupts live/watch immediately, stops multi-call turns, and drains final-turn steers", async () => {
+  const { createSteering } = require("../agent.cjs");
+  const steering = createSteering();
+  let dropped = false;
+  const never = new Promise(() => {});
+  never.drop = () => {
+    dropped = true;
+  };
+  setTimeout(() => steering.hold(true), 15);
+  const res = await steering.unless(never, () => never.drop());
+  assert.equal(res, null);
+  assert.equal(dropped, true);
+  steering.hold(false);
+
+  // A steer arriving during a multi-call turn halts remaining tool calls.
+  const ran = [];
+  let turn = 0;
+  const out = await runJob(
+    {
+      text: "Click then check",
+      model: "live",
+      target: displayTarget,
+      trust: "auto",
+      hostPid: 999,
+      dualBrain: false,
+      tabs: [],
+      steering,
+    },
+    {
+      front: () => ({ pid: 1, name: "Google Chrome" }),
+      focus: () => ({ window: "w1", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: {
+        listTabs: async () => [],
+        clickEl: async ({ text }) => {
+          ran.push(text);
+          if (text === "first") steering.push("stop and report");
+          return { clicked: true };
+        },
+      },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op) => {
+      if (op !== "inference") return true;
+      turn++;
+      if (turn === 1) {
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "c1",
+                      type: "function",
+                      function: {
+                        name: "browser",
+                        arguments: JSON.stringify({
+                          steps: [{ action: "click", text: "first" }],
+                        }),
+                      },
+                    },
+                    {
+                      id: "c2",
+                      type: "function",
+                      function: {
+                        name: "browser",
+                        arguments: JSON.stringify({
+                          steps: [{ action: "click", text: "second" }],
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return {
+        status: 200,
+        json: {
+          choices: [
+            {
+              finish_reason: "stop",
+              message: { role: "assistant", content: "Steered cleanly." },
+            },
+          ],
+        },
+      };
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.deepEqual(ran, ["first"]);
+  assert.equal(out.text, "Steered cleanly.");
+});
+
+test("window management: list_windows, focus_window, move_window and switch_space update display bounds and re-anchor lock", async () => {
+  const display2 = { x: 1470, y: 0, width: 1920, height: 1080 };
+  const movedWin = { x: 1600, y: 60, width: 1400, height: 920 };
+  let curFocus = { window: "w1", frame: displayTarget.bounds, field: null };
+  let curPid = 1;
+  const winCalls = [];
+  let turn = 0;
+  const out = await runJob(
+    {
+      text: "Move Chrome to display 2 and click inside",
+      model: "live",
+      target: { ...displayTarget },
+      displays: [displayTarget.bounds, display2],
+      trust: "auto",
+      hostPid: 999,
+      dualBrain: false,
+      tabs: [],
+    },
+    {
+      front: () => ({ pid: curPid, name: "Google Chrome" }),
+      focus: () => curFocus,
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: { listTabs: async () => [] },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op, arg) => {
+      if (op === "windows") {
+        winCalls.push(arg);
+        if (arg.do === "move") {
+          curFocus = { window: "w2", frame: movedWin, field: null };
+          return {
+            ok: true,
+            display: 2,
+            bounds: movedWin,
+            display_bounds: display2,
+          };
+        }
+        return { displays: [], windows: [] };
+      }
+      if (op !== "inference") return true;
+      turn++;
+      if (turn === 1) {
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "m1",
+                      type: "function",
+                      function: {
+                        name: "desktop",
+                        arguments: JSON.stringify({
+                          steps: [
+                            { action: "move_window", app: "Google Chrome", display: 2, place: "full" },
+                          ],
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      if (turn === 2) {
+        // Click inside the moved window on display 2 (should pass lock containment after re-anchor!)
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "m2",
+                      type: "function",
+                      function: {
+                        name: "desktop",
+                        arguments: JSON.stringify({
+                          steps: [{ action: "click", x: 500, y: 500 }],
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return {
+        status: 200,
+        json: {
+          choices: [
+            {
+              finish_reason: "stop",
+              message: { role: "assistant", content: "Moved to display 2." },
+            },
+          ],
+        },
+      };
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(out.text, "Moved to display 2.");
+  assert.equal(winCalls.length, 1);
+  assert.equal(winCalls[0].do, "move");
+  assert.equal(winCalls[0].display, 2);
 });

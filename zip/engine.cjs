@@ -8,7 +8,9 @@ const { question, visible, keyNames } = require("../app/controls/question");
 const { controlMap, hit, hints } = require("../app/controls/map");
 const ChatCompletions = require("../app/chat-completions");
 const { setTimeout: pause } = require("node:timers/promises");
-const { runAutonomous, makeChromeBridge } = require("./agent.cjs");
+const { runAutonomous, createSteering } = require("./agent.cjs");
+const { buildSystemPrompt, agentTools } = require("./prompt.cjs");
+const lock = require("./lock.cjs");
 const local = new LocalCommands();
 const annotations = new Set(["box", "line", "label"]);
 
@@ -238,6 +240,7 @@ const allowed = (steps) => {
       throw Error("Invalid text");
   }
 };
+const GAME_RX = /\b(?:games?|high ?score|reaction (?:time )?test|aim trainer|flappy|crossy ?road|wordle|2048|chimp test|human ?benchmark|rhythm|typing test|number memory|verbal memory|sequence memory|minesweeper|solitaire|lichess|geoguessr)\b/i;
 const commandText = (text) =>
   text.trimStart().replace(/^(?:hey[, ]+)?zip[, ]+/i, "");
 function inspect(text, commands = local) {
@@ -428,6 +431,7 @@ async function runJob(
   };
   const target = job.target;
   const bounds = target?.bounds;
+  const windowLock = lock.createLock(target);
   let marks = [],
     controls = [],
     applied = 0,
@@ -480,6 +484,57 @@ async function runJob(
     if (!native.permitted()) throw Error("Accessibility access is required.");
     return focus();
   }
+  // The chosen window is the only one Zip may touch. If it is no longer the
+  // focused window, or it moved, nothing else is sent: stop and say so.
+  function verifyLock() {
+    if (!windowLock.locked) return true;
+    if (typeof native.focus !== "function") return true;
+    let now = null;
+    try {
+      now = native.focus();
+      // A busy app can transiently hit the 40ms AX timeout; retry once before
+      // declaring the locked window lost.
+      if (now == null && windowLock.anchor?.window != null) {
+        now = native.focus();
+      }
+    } catch {}
+    const pid = native.front?.()?.pid;
+    // Zip's own panel is often in front just before the first action raises
+    // the chosen app. That is "not raised yet", not "window lost".
+    if (!windowLock.anchor && pid === (job.hostPid ?? process.ppid))
+      return true;
+    if (lock.adopt(windowLock, now, pid)) return true;
+    const lost = Error(
+      "Paused · Zip is locked to the window you chose, and that window is no longer in front. Nothing was sent. Bring it back and ask again.",
+    );
+    lost.lockLost = true;
+    throw lost;
+  }
+  // After an explicit, lawful window change (opening an app, switching tabs
+  // outside a game, or moving/raising a window), re-anchor to the new front window.
+  function reanchorLock() {
+    if (!windowLock.locked) return;
+    let now = null;
+    try {
+      now = typeof native.focus === "function" ? native.focus() : null;
+    } catch {}
+    const pid = native.front?.()?.pid;
+    if (pid === (job.hostPid ?? process.ppid)) return;
+    windowLock.anchor = null;
+    if (now && typeof now === "object" && now.window != null) {
+      windowLock.anchor = {
+        window: now.window,
+        frame: now.frame ? { ...now.frame } : null,
+        pid: pid == null ? null : Number(pid),
+      };
+    } else if (pid != null) {
+      windowLock.anchor = {
+        window: null,
+        frame: null,
+        pid: Number(pid),
+      };
+    }
+  }
   async function review(s, item) {
     const app = { id: target?.bundle || "", name: target?.name || "" };
     const q = explain(s, app, item);
@@ -492,6 +547,14 @@ async function runJob(
   }
   async function act(batch, manual = false) {
     allowed(batch);
+    // Nothing that leaves the chosen window, or closes something, goes out.
+    const refusal = lock.review(batch, {
+      game: GAME_RX.test(String(job.text || "")),
+      // Desktop keys go to whatever is in front (typically the browser), so
+      // the playing-mode tab rules apply there too.
+      browser: true,
+    });
+    if (refusal) throw Error(refusal);
     const smart = job.trust === "smart";
     // Validate the whole batch before input. Strict mode keeps Zip's original
     // one-action rule; smart mode may chain at most three low-risk steps.
@@ -506,11 +569,13 @@ async function runJob(
       if (a === "open") {
         if (!manual && !target?.display) throw Error("Select a window first.");
         await review(s);
+        verifyLock();
         emit("progress", {
           text: "Opening " + s.text + "…",
           step: applied + 1,
         });
         await runner.act([s], { signal });
+        reanchorLock();
         applied++;
         done.push(a);
         continue;
@@ -548,6 +613,7 @@ async function runJob(
         if (!native.permitted())
           throw Error("Accessibility access is required.");
         await host("activate", { step: s, fast: true });
+        verifyLock();
         await host("pointer", {
           ...s,
           label: item?.name || describeStep(s, item),
@@ -565,6 +631,7 @@ async function runJob(
       // its HUD overlaps this target point before input.
       await host("activate", { step: s });
       const initial = confirmTarget();
+      verifyLock();
       // Show the current keyboard or scroll destination in the review, even
       // if the attachment was added several minutes ago. Point clicks remain
       // bound to the image where the person selected the label.
@@ -582,6 +649,7 @@ async function runJob(
       if (willReview) {
         await review(s, item);
         await host("activate", { step: s });
+        verifyLock();
       } else if (s.x != null && (a.includes("click") || a === "scroll")) {
         emit("pulse", {
           x: s.x,
@@ -594,6 +662,7 @@ async function runJob(
         originalStrokes = driver.strokes();
       const fresh = () => {
         const f = confirmTarget();
+        verifyLock();
         if (
           initial.window !== f.window ||
           driver.clicks() !== originalClicks ||
@@ -688,6 +757,9 @@ async function runJob(
       confirmTarget,
       review,
       target,
+      verifyLock,
+      reanchorLock,
+      windowLock,
     });
   }
   if (!target) throw Error("Select a window with + first.");
@@ -852,6 +924,13 @@ function serve() {
       cancel();
       return;
     }
+    // What the person says while a task runs.
+    if (m.op === "steer" || m.op === "hold") {
+      if (current?.id !== m.id) return;
+      if (m.op === "steer") current.steering.push(m.text);
+      else current.steering.hold(m.on === true);
+      return;
+    }
     if (m.op === "reset") {
       cancel();
       local.reset();
@@ -859,24 +938,13 @@ function serve() {
     }
     if (typeof m.id !== "string") return;
     const id = m.id;
-    if (m.op === "chrome") {
-      const bridge = makeChromeBridge();
-      const act = m.action;
-      Promise.resolve()
-        .then(() => {
-          if (act === "list_tabs") return bridge.listTabs();
-          if (act === "switch_tab")
-            return bridge.switchTab({ ...m, focus: m.focus === true });
-          if (act === "open_url")
-            return bridge.openUrl({ ...m, focus: m.focus === true });
-          if (act === "close_tab") return bridge.closeTab(m);
-          if (act === "focus") return bridge.focusChrome(m.window || 1);
-          if (act === "read_page") return bridge.readPage();
-          if (act === "eval_js") return bridge.evalJs(m.code);
-          throw Error("Unknown chrome action");
-        })
-        .then((value) => send({ id, op: "result", value }))
-        .catch((e) => send({ id, op: "error", text: String(e?.message || e) }));
+    if (m.op === "prefix") {
+      send({
+        id,
+        op: "result",
+        system: buildSystemPrompt(true),
+        tools: agentTools(),
+      });
       return;
     }
     if (typeof m.text !== "string") return;
@@ -894,14 +962,22 @@ function serve() {
       return;
     }
     const c = new AbortController();
+    c.id = id;
+    c.steering = createSteering();
+    m.steering = c.steering;
     current = c;
     function host(op, payload) {
-      return new Promise((resolve, reject) => {
+      const seq = ++serial;
+      const reply = new Promise((resolve, reject) => {
         if (current !== c) return reject(Error("Cancelled"));
-        const seq = ++serial;
         pending.set(seq, { id, resolve, reject });
         send({ id, op, seq, ...payload });
       });
+      // Nobody needs the answer any more, so the Mac app can stop working on it.
+      reply.drop = () => {
+        if (pending.delete(seq)) send({ id, op: "drop", seq });
+      };
+      return reply;
     }
     let input;
     try {

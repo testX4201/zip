@@ -5,6 +5,14 @@ let read;
 function mac() {
   const ffi = require("koffi");
   ffi.load("/System/Library/Frameworks/AppKit.framework/AppKit");
+  const cf = ffi.load(
+    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+  );
+  const runMode = cf.func("int CFRunLoopRunInMode(void *, double, bool)");
+  const cfStr = cf.func(
+    "void *CFStringCreateWithCString(void *, const char *, uint32_t)",
+  );
+  const defaultMode = cfStr(null, "kCFRunLoopDefaultMode", 0x08000100);
   const lib = ffi.load("/usr/lib/libobjc.A.dylib");
   const find = lib.func("void *objc_getClass(const char *)");
   const name = lib.func("void *sel_registerName(const char *)");
@@ -19,6 +27,9 @@ function mac() {
     return (value && text(value, name("UTF8String"))) || "";
   };
   return () => {
+    // Headless Node has no AppKit run loop, so drain pending NSWorkspace
+    // notifications before reading frontmostApplication.
+    runMode(defaultMode, 0.002, false);
     const app = send(workspace, name("frontmostApplication"));
     const id = string(app, "bundleIdentifier");
     return id

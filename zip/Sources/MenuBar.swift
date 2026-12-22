@@ -23,7 +23,7 @@ import SwiftUI
   let session: Session
   let panel = ZipPanel(
     contentRect: CGRect(x: 0, y: 0, width: 330, height: 48),
-    styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: false)
+    styleMask: [.borderless, .fullSizeContentView, .nonactivatingPanel], backing: .buffered, defer: false)
   private(set) var item: NSStatusItem?
   private var observers = Set<AnyCancellable>()
   private var layoutSize = CGSize(width: 330, height: 48)
@@ -36,6 +36,10 @@ import SwiftUI
   private var showingFirstTime = true
   private var focusedApp: NSRunningApplication?
   private var hudOffsetSide: Int = 0
+  private var lastHUDScreenID: CGDirectDisplayID?
+  private var tookKeysAt = -Double.infinity
+  private var resignedAt = -Double.infinity
+  private var clickAway: Any?
   init(session: Session) {
     self.session = session
     super.init()
@@ -93,6 +97,8 @@ import SwiftUI
     session.enterHUD = { [weak self] target in
       guard let self else { return }
       let wasHUD = self.session.hudActive
+      if !wasHUD { self.handBack() }
+      if self.session.steering { return }
       self.panel.becomesKeyOnlyIfNeeded = true
       self.session.hudActive = true
       let oldSide = self.hudOffsetSide
@@ -129,7 +135,10 @@ import SwiftUI
       }
       self.panel.ignoresMouseEvents = false
       if self.panel.alphaValue < 0.99 { self.panel.alphaValue = 1 }
-      if !wasHUD || nextSide != oldSide || !self.panel.isVisible {
+      let nextScreenID = self.hudScreen()?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+      let screenMoved = nextScreenID != self.lastHUDScreenID
+      self.lastHUDScreenID = nextScreenID
+      if !wasHUD || nextSide != oldSide || screenMoved || !self.panel.isVisible {
         self.layout()
         self.panel.orderFrontRegardless()
       }
@@ -138,11 +147,28 @@ import SwiftUI
       guard let self else { return }
       let wasHUD = self.session.hudActive
       self.hudOffsetSide = 0
+      self.lastHUDScreenID = nil
       self.panel.becomesKeyOnlyIfNeeded = false
       self.panel.ignoresMouseEvents = false
       self.panel.alphaValue = 1
       self.session.hudActive = false
       if wasHUD { self.layout() }
+    }
+    session.takeKeys = { [weak self] on in
+      guard let self else { return }
+      self.panel.becomesKeyOnlyIfNeeded = !on
+      if on {
+        self.tookKeysAt = ProcessInfo.processInfo.systemUptime
+        self.panel.ignoresMouseEvents = false
+        self.panel.alphaValue = 1
+        self.panel.makeKeyAndOrderFront(nil)
+      } else if self.panel.isKeyWindow {
+        // A panel only lets go of the keyboard when it leaves the screen, so take it off and put
+        // it straight back. The app underneath gets its own window and field back.
+        self.panel.orderOut(nil)
+        self.panel.orderFrontRegardless()
+        self.handBack()
+      }
     }
     let host = NSHostingView(
       rootView: ZipSurface(session) { [weak self] size in
@@ -159,10 +185,19 @@ import SwiftUI
     NotificationCenter.default.addObserver(
       self, selector: #selector(emergencyStop), name: .zipEmergencyStop, object: nil)
     Publishers.CombineLatest4(
-      session.$listening, session.$working, session.$approval, session.live.$waiting
+      session.$listening.combineLatest(session.talk.$phase).map { $0 || $1 != .off }, session.$working,
+      session.$approval, session.live.$waiting
     )
     .receive(on: RunLoop.main).sink { [weak self] _ in self?.updateIcon() }.store(in: &observers)
     updateIcon()
+  }
+  /// Gives the keyboard back to the app the person was in, so they can go on working.
+  private func handBack() {
+    guard NSApp.isActive, let prior = focusedApp, !prior.isTerminated,
+      Bundle.main.bundleIdentifier != "dev.zip.test"
+    else { return }
+    NSApp.yieldActivation(to: prior)
+    _ = prior.activate(options: [])
   }
   func uninstall() {
     anchoring?.cancel()
@@ -193,13 +228,14 @@ import SwiftUI
   }()
   private func updateIcon() {
     guard let button = item?.button else { return }
-    let symbol = session.approval != nil ? "hand.raised.fill" : session.listening ? "waveform" : nil
+    let symbol = session.approval != nil
+      ? "hand.raised.fill" : session.listening || session.talk.active ? "waveform" : nil
     button.image =
       symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: "Zip") } ?? wing
     let state =
       session.approval != nil
       ? "Review action"
-      : session.listening
+      : session.listening || session.talk.active
         ? "Listening" : session.working || session.live.waiting ? "Working" : "Ask Zip"
     button.toolTip = state + (session.hotkey.enabled ? "  ⌥⇧Space" : "")
   }
@@ -225,6 +261,13 @@ import SwiftUI
     return rect
   }
   private func hudScreen() -> NSScreen? {
+    if session.hudActive, let pt = session.hudDisplayPoint {
+      let mainH = NSScreen.screens.first?.frame.height ?? 0
+      let appKitPt = CGPoint(x: pt.x, y: mainH - pt.y)
+      if let match = NSScreen.screens.first(where: { $0.frame.contains(appKitPt) }) {
+        return match
+      }
+    }
     let rect = anchor ?? buttonRect()
     return rect.flatMap { r in
       NSScreen.screens.first { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }
@@ -313,8 +356,10 @@ import SwiftUI
       NSApp.activate(ignoringOtherApps: true)
       panel.makeKeyAndOrderFront(nil)
       session.focusTick += 1
+      Access.shared.refresh()
       if Bundle.main.bundleIdentifier != "dev.zip.test" {
         Provider.prewarm()
+        session.warmUp()
       }
       if let returned, ProcessInfo.processInfo.systemUptime - returned.at < 0.45 {
         focusGuard = Task { @MainActor [weak self] in
@@ -330,9 +375,27 @@ import SwiftUI
       }
     } else {
       panel.orderFrontRegardless()
+      closeOnClickAway()
+    }
+  }
+  /// An answer shown without taking the keyboard goes away with the next click somewhere else.
+  private func closeOnClickAway() {
+    if let clickAway { NSEvent.removeMonitor(clickAway) }
+    clickAway = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
+      [weak self] _ in
+      Task { @MainActor in
+        guard let self else { return }
+        guard self.panel.isVisible, !self.session.working, !self.session.talk.active, !self.session.pinned, !self.menuOpen,
+          !self.session.prefs, self.session.approval == nil, !self.panel.isKeyWindow
+        else { return }
+        self.dismiss()
+      }
     }
   }
   func dismiss(returnFocus: Bool = false) {
+    if let clickAway { NSEvent.removeMonitor(clickAway) }
+    clickAway = nil
+    session.talk.end()
     pendingDismiss?.cancel()
     focusGuard?.cancel()
     if session.approval != nil || session.listening || session.working || session.live.waiting
@@ -350,17 +413,30 @@ import SwiftUI
     focusedApp = nil
   }
   func windowDidResignKey(_ notification: Notification) {
+    resignedAt = ProcessInfo.processInfo.systemUptime
+    if session.steering, resignedAt - tookKeysAt < 0.6 {
+      // Something Zip had already started brought another window forward. Keep the keyboard.
+      Task { @MainActor [weak self] in
+        guard let self, self.session.steering else { return }
+        self.panel.makeKeyAndOrderFront(nil)
+      }
+      return
+    }
     pendingDismiss?.cancel()
     pendingDismiss = Task { @MainActor [weak self] in
       do { try await Task.sleep(for: .milliseconds(135)) } catch { return }
       guard let self, self.panel.isVisible, !self.panel.isKeyWindow, !self.session.pinned,
         !self.menuOpen, !self.session.choosing, !self.session.prefs, self.session.approval == nil,
-        !self.session.working, NSApp.modalWindow == nil
+        !self.session.working, !self.session.talk.active, NSApp.modalWindow == nil
       else { return }
       self.dismiss()
     }
   }
   func escape() {
+    if session.steering {
+      session.cancelSteering()
+      return
+    }
     if session.speculative.checkpoint != nil {
       session.undoSpeculative()
       return
@@ -387,6 +463,7 @@ import SwiftUI
     dismiss(returnFocus: true)
   }
   @objc func shortcut() {
+    if steer() { return }
     if session.working || session.listening || session.live.waiting || session.live.committed
       || session.choosing
     {
@@ -396,14 +473,29 @@ import SwiftUI
     }
     toggle()
   }
+  /// While a task runs, the shortcut and the menu bar icon open the box for changing it. Pressed
+  /// again with nothing typed, they close it and the task goes on.
+  private func steer() -> Bool {
+    guard session.canSteer else { return false }
+    if session.steering && session.steerText.isEmpty && panel.isKeyWindow {
+      session.cancelSteering()
+      return true
+    }
+    if !session.hudActive { session.enterHUD?(nil) }
+    session.beginSteering()
+    return true
+  }
   func toggle() {
+    if steer() { return }
     if session.working && !panel.isVisible {
       // While a guarded action owns the target, reopening must interrupt it.
       session.stop()
       show()
       return
     }
-    if panel.isVisible && (panel.isKeyWindow || !session.pinned) {
+    // Clicking the menu bar icon takes the keyboard away from the panel a moment before this runs.
+    let had = panel.isKeyWindow || ProcessInfo.processInfo.systemUptime - resignedAt < 0.4
+    if panel.isVisible && had {
       dismiss(returnFocus: true)
     } else {
       show()
@@ -442,7 +534,7 @@ import SwiftUI
       entry(m, "New conversation", #selector(fresh), "n")
       m.addItem(.separator())
       entry(
-        m, session.isConnected ? "Fireworks settings…" : "Connect Fireworks…",
+        m, session.isConnected ? "Settings…" : "Connect Fireworks…",
         #selector(connection), ",")
     }
     m.addItem(.separator())
@@ -459,7 +551,7 @@ import SwiftUI
       bar.addItem(root)
     }
     entry(app, "New conversation", #selector(fresh), "n")
-    entry(app, "Connect Fireworks…", #selector(connection), ",")
+    entry(app, "Settings…", #selector(connection), ",")
     entry(app, "Choose Window…", #selector(choose), "o").keyEquivalentModifierMask = [
       .shift, .command,
     ]
@@ -485,7 +577,9 @@ import SwiftUI
   }
   @objc private func emergencyStop() {
     guard session.working || session.listening || session.live.waiting || session.approval != nil
+      || session.talk.active
     else { return }
+    session.talk.end()
     session.stop()
     session.info = "Stopped (Esc × 2)."
     show()

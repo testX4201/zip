@@ -6,5 +6,6 @@ cp Resources/Orbit.jpg Checks.app/Contents/Resources/
 cp Info.plist Checks.app/Contents/Info.plist
 plutil -replace CFBundleIdentifier -string dev.zip.test Checks.app/Contents/Info.plist
 bash embed.sh Checks.app
-bash swift.sh Sources/{MenuBar,Compact,Automation,Engine,Provider,Probe,Connect,Sight,Speculative,Voice,Session,Live,Screen}.swift Tests/Checks.swift Tests/MenuBarChecks.swift -o Checks.app/Contents/MacOS/Zip
+# Everything except the app's own entry point.
+bash swift.sh $(ls Sources/*.swift | grep -v ZipApp.swift) Tests/Checks.swift Tests/MenuBarChecks.swift -o Checks.app/Contents/MacOS/Zip
 Checks.app/Contents/MacOS/Zip "$@"

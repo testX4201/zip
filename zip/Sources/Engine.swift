@@ -30,9 +30,11 @@ struct Approval: Identifiable {
   private var handlers: [String: Handler] = [:]
   private var events: [String: Event] = [:]
   private var open: [String: CheckedContinuation<Packet, Error>] = [:]
-  private var handling: [String: Task<Void, Never>] = [:]
+  private var handling: [String: [Int: Task<Void, Never>]] = [:]
   private var generation = UUID()
   private var running: String?
+  /// Timing hook for the live end-to-end runner (Tests/LiveRun.swift). Nil in the app.
+  static var trace: ((_ op: String, _ start: Double, _ end: Double, _ message: Packet, _ value: Any?) -> Void)?
   private func connect() throws {
     if process?.isRunning == true { return }
     if process != nil { lost(generation) }
@@ -44,9 +46,9 @@ struct Approval: Identifiable {
     let root = Bundle.main.bundleURL.appendingPathComponent("Contents")
     let base = root.appendingPathComponent("Resources/Engine")
     p.executableURL = root.appendingPathComponent("Helpers/ZipEngine")
-    p.arguments = [
-      "--no-warnings", "--jitless", base.appendingPathComponent("zip/engine.cjs").path,
-    ]
+    // Not --jitless: it removes WebAssembly, which Node’s fetch needs, so every web search
+    // came back empty. The helper keeps the entitlements it was signed with.
+    p.arguments = ["--no-warnings", base.appendingPathComponent("zip/engine.cjs").path]
     p.environment = [
       "HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
       "TMPDIR": NSTemporaryDirectory(),
@@ -102,7 +104,7 @@ struct Approval: Identifiable {
     if running == id { running = nil }
     handlers[id] = nil
     events[id] = nil
-    handling[id]?.cancel()
+    handling[id]?.values.forEach { $0.cancel() }
     handling[id] = nil
     open.removeValue(forKey: id)?.resume(with: result)
   }
@@ -111,18 +113,25 @@ struct Approval: Identifiable {
     switch m["op"] as? String {
     case "result": finish(id, .success(m))
     case "error": finish(id, .failure(JobError(m["text"] as? String ?? "Stopped.")))
-    case "progress", "pulse", "cursor", "caption", "memory":
+    case "drop":
+      if let seq = m["seq"] as? Int { handling[id]?.removeValue(forKey: seq)?.cancel() }
+    case "progress", "pulse", "cursor", "caption", "memory", "steered":
       guard let notify = events[id] else { return }
       Task { @MainActor in notify(m) }
     default:
       guard let handle = handlers[id], let seq = m["seq"] as? Int, running == id else { return }
-      handling[id] = Task { @MainActor in
+      handling[id, default: [:]][seq] = Task { @MainActor in
+        let began = ProcessInfo.processInfo.systemUptime
         do {
           let value = try await handle(m)
+          Self.trace?(
+            m["op"] as? String ?? "", began, ProcessInfo.processInfo.systemUptime, m, value)
           guard self.running == id && !Task.isCancelled else { return }
+          self.handling[id]?[seq] = nil
           self.send(["op": "reply", "id": id, "seq": seq, "value": value])
         } catch {
-          guard self.running == id else { return }
+          // Dropped on purpose: the task goes on without this answer.
+          guard self.running == id, self.handling[id]?[seq] != nil else { return }
           self.send(["op": "cancel"])
           self.finish(id, .failure(error))
         }
@@ -160,27 +169,33 @@ struct Approval: Identifiable {
   func inspect(_ text: String) async throws -> Packet {
     try await request(["op": "inspect", "text": text])
   }
-  func chrome(_ action: String, args: Packet = [:]) async throws -> Any {
-    var packet = args
-    packet["op"] = "chrome"
-    packet["action"] = action
-    let reply = try await request(packet)
-    return reply["value"] ?? true
-  }
   func run(
     _ text: String, model: Model?, shot: Snapshot?, point: LabelBox?, trust: String = "strict",
     thinking: String = "auto", memory: [String: String] = [:], history: [[String: String]] = [],
-    fallbackTarget: CaptureTarget? = nil, initialFrame: String? = nil,
-    onEvent: Event? = nil, handler: @escaping Handler
+    fallbackTarget: CaptureTarget? = nil, front: NSRunningApplication? = nil,
+    attachment: Snapshot? = nil, onEvent: Event? = nil, handler: @escaping Handler
   ) async throws -> Packet {
     var packet: Packet = [
       "op": "start", "text": text, "trust": trust, "thinking": thinking,
       "hostPid": Int(ProcessInfo.processInfo.processIdentifier),
-      "nativePointer": true,
+      "nativePointer": true, "browserLink": true,
     ]
-    if let initialFrame, !initialFrame.isEmpty { packet["initialFrame"] = initialFrame }
+    if let front {
+      packet["front"] = [
+        "name": front.localizedName ?? "", "bundle": front.bundleIdentifier ?? "",
+        "pid": Int(front.processIdentifier),
+      ]
+    }
+    if let attachment {
+      packet["attachment"] = [
+        "name": attachment.name,
+        "image": "data:image/jpeg;base64," + attachment.jpeg.base64EncodedString(),
+      ]
+    }
+    if trust == "auto" { packet["browsers"] = BrowserLink.running().map(\.name) }
     if !memory.isEmpty { packet["memory"] = memory }
     if !history.isEmpty { packet["history"] = history }
+    packet["displays"] = CaptureTarget.displays().map { CaptureTarget.packet($0.bounds) }
     if let model { packet["model"] = model.rawValue }
     if let p = point { packet["point"] = ["x": 1000 * p.rect.midX, "y": 1000 * p.rect.midY] }
     if let target = shot?.source ?? fallbackTarget {
@@ -196,6 +211,14 @@ struct Approval: Identifiable {
     }
     return try await request(packet, handler: handler, onEvent: onEvent)
   }
+  /// Adds an instruction to the running task. Typed text, dictation and live voice all use this.
+  func steer(_ text: String) {
+    if let id = running { send(["op": "steer", "id": id, "text": text]) }
+  }
+  /// Keeps the running task at its next step while someone is saying what to change.
+  func hold(_ on: Bool) {
+    if let id = running { send(["op": "hold", "id": id, "on": on]) }
+  }
   func stop(_ reset: Bool = false) {
     if let id = running {
       send(["op": "cancel"])
@@ -206,6 +229,33 @@ struct Approval: Identifiable {
 }
 
 extension CaptureTarget {
+  static func displays() -> [(id: CGDirectDisplayID, bounds: CGRect)] {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 8)
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(8, &ids, &count) == .success else { return [] }
+    return ids.prefix(Int(count)).map { ($0, CGDisplayBounds($0)) }
+  }
+  static func packet(_ r: CGRect) -> Packet {
+    ["x": r.minX, "y": r.minY, "width": r.width, "height": r.height]
+  }
+  /// The display with this point, or the one that shows most of the front app's window.
+  @MainActor static func display(at point: CGPoint?) -> CaptureTarget? {
+    let all = displays()
+    if let point, let d = all.first(where: { $0.bounds.contains(point) }) {
+      return CaptureTarget(filter: nil, id: 0, pid: 0, bounds: d.bounds, isDisplay: true, displayID: d.id)
+    }
+    guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+      front != ProcessInfo.processInfo.processIdentifier,
+      let box = pageWindowBounds(forPID: front)
+    else { return nil }
+    func shared(_ r: CGRect) -> CGFloat {
+      let both = r.intersection(box)
+      return both.isNull ? 0 : both.width * both.height
+    }
+    guard let d = all.max(by: { shared($0.bounds) < shared($1.bounds) }), shared(d.bounds) > 0
+    else { return nil }
+    return CaptureTarget(filter: nil, id: 0, pid: front, bounds: d.bounds, isDisplay: true, displayID: d.id)
+  }
   @MainActor static func clickThroughWindowIDs(from windows: [NSWindow]) -> Set<CGWindowID> {
     Set(
       windows
@@ -245,6 +295,48 @@ extension CaptureTarget {
     return best.map { ($0.id, $0.bounds) }
   }
 
+  /// The frontmost window of an app that is big enough to hold a page. Chrome in full screen
+  /// also lists its toolbar strips, and those must not be taken for the page.
+  static func selectPageWindow(forPID pid: pid_t, from windows: [Packet]) -> CGRect? {
+    guard let largest = selectBestWindow(forPID: pid, from: windows)?.bounds else { return nil }
+    let enough = largest.width * largest.height * 0.45
+    for row in windows {
+      guard let one = selectBestWindow(forPID: pid, from: [row])?.bounds else { continue }
+      if one.width * one.height >= enough { return one }
+    }
+    return largest
+  }
+  static func focusedWindowBounds(forPID pid: pid_t) -> CGRect? {
+    guard pid > 0, AXIsProcessTrusted() else { return nil }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.05)
+    var winRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+      let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID()
+    else { return nil }
+    let win = winRef as! AXUIElement
+    var posRef: CFTypeRef?
+    var sizeRef: CFTypeRef?
+    var pos = CGPoint.zero
+    var size = CGSize.zero
+    guard AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
+      AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeRef) == .success,
+      let posRef, let sizeRef,
+      CFGetTypeID(posRef) == AXValueGetTypeID(), CFGetTypeID(sizeRef) == AXValueGetTypeID(),
+      AXValueGetValue(posRef as! AXValue, .cgPoint, &pos),
+      AXValueGetValue(sizeRef as! AXValue, .cgSize, &size),
+      size.width >= 120, size.height >= 80
+    else { return nil }
+    return CGRect(origin: pos, size: size)
+  }
+  @MainActor static func pageWindowBounds(forPID pid: pid_t) -> CGRect? {
+    if let focused = focusedWindowBounds(forPID: pid) { return focused }
+    guard
+      let rows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [Packet]
+    else { return nil }
+    return selectPageWindow(forPID: pid, from: rows)
+  }
   @MainActor static func largestWindowBounds(forBundleID bundleID: String) -> CGRect? {
     let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
     guard !apps.isEmpty,
@@ -311,6 +403,34 @@ extension CaptureTarget {
     return true
   }
 
+  static func raiseExactWindow(forPID pid: pid_t, matching bounds: CGRect) {
+    guard pid > 0, AXIsProcessTrusted() else { return }
+    let axApp = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axApp, 0.15)
+    var listRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &listRef) == .success,
+      let wins = listRef as? [AXUIElement]
+    else { return }
+    for w in wins {
+      var posRef: CFTypeRef?, szRef: CFTypeRef?
+      var pos = CGPoint.zero, sz = CGSize.zero
+      guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &posRef) == .success,
+        AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &szRef) == .success,
+        let posRef, let szRef,
+        CFGetTypeID(posRef) == AXValueGetTypeID(), CFGetTypeID(szRef) == AXValueGetTypeID(),
+        AXValueGetValue(posRef as! AXValue, .cgPoint, &pos),
+        AXValueGetValue(szRef as! AXValue, .cgSize, &sz)
+      else { continue }
+      let same = abs(pos.x - bounds.minX) <= 4 && abs(sz.width - bounds.width) <= 4
+        && abs((pos.y + sz.height) - bounds.maxY) <= 4 && abs(pos.y - bounds.minY) <= 180
+      if same {
+        AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+        AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+        return
+      }
+    }
+  }
+
   @MainActor func activateWindow(fast: Bool = false) async throws {
     try check()
     guard AXIsProcessTrusted() else {
@@ -328,7 +448,10 @@ extension CaptureTarget {
         let stepMs = fast ? 15 : 45
         for _ in 0..<(fast ? 18 : 10) {
           try await Task.sleep(for: .milliseconds(stepMs))
-          if NSWorkspace.shared.frontmostApplication?.processIdentifier != own { return }
+          if NSWorkspace.shared.frontmostApplication?.processIdentifier != own {
+            if fast { try await Task.sleep(for: .milliseconds(20)) }
+            return
+          }
         }
         NSApp.deactivate()
         for _ in 0..<8 {
@@ -342,14 +465,20 @@ extension CaptureTarget {
     guard let app = NSRunningApplication(processIdentifier: pid),
       pid != ProcessInfo.processInfo.processIdentifier
     else { throw SightError.moved }
-    if fast && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return }
+    if fast && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+      Self.raiseExactWindow(forPID: pid, matching: bounds)
+      try await Task.sleep(for: .milliseconds(20))
+      return
+    }
     NSApp.yieldActivation(to: app)
     _ = app.activate(options: [])
+    Self.raiseExactWindow(forPID: pid, matching: bounds)
     for _ in 0..<18 {
       try await Task.sleep(for: .milliseconds(fast ? 20 : 45))
       try check()
       if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-        if !fast { try await Task.sleep(for: .milliseconds(85)) }
+        Self.raiseExactWindow(forPID: pid, matching: bounds)
+        try await Task.sleep(for: .milliseconds(fast ? 20 : 85))
         return
       }
     }
@@ -400,6 +529,405 @@ extension CaptureTarget {
     }
   }
 }
+
+/// Lists, focuses (across Spaces), and moves/resizes macOS windows across displays.
+@MainActor enum WindowManager {
+  private static func displayIndex(for rect: CGRect, in displays: [(id: CGDirectDisplayID, bounds: CGRect)]) -> Int {
+    let center = CGPoint(x: rect.midX, y: rect.midY)
+    if let i = displays.firstIndex(where: { $0.bounds.contains(center) }) { return i + 1 }
+    var best = 1
+    var bestArea: CGFloat = -1
+    for (i, d) in displays.enumerated() {
+      let inter = d.bounds.intersection(rect)
+      let area = inter.isNull ? 0 : inter.width * inter.height
+      if area > bestArea {
+        bestArea = area
+        best = i + 1
+      }
+    }
+    return best
+  }
+
+  private static func axFrame(_ win: AXUIElement) -> CGRect? {
+    var posRef: CFTypeRef?, szRef: CFTypeRef?
+    var pos = CGPoint.zero, sz = CGSize.zero
+    guard AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
+      AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &szRef) == .success,
+      let posRef, let szRef,
+      CFGetTypeID(posRef) == AXValueGetTypeID(), CFGetTypeID(szRef) == AXValueGetTypeID(),
+      AXValueGetValue(posRef as! AXValue, .cgPoint, &pos),
+      AXValueGetValue(szRef as! AXValue, .cgSize, &sz)
+    else { return nil }
+    return CGRect(origin: pos, size: sz)
+  }
+
+  private static func axTitle(_ win: AXUIElement) -> String {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &ref) == .success,
+      let s = ref as? String
+    else { return "" }
+    return s
+  }
+
+  private static func setAXPoint(_ win: AXUIElement, _ point: CGPoint) {
+    var p = point
+    if let v = AXValueCreate(.cgPoint, &p) {
+      AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, v)
+    }
+  }
+
+  private static func setAXSize(_ win: AXUIElement, _ size: CGSize) {
+    var s = size
+    if let v = AXValueCreate(.cgSize, &s) {
+      AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, v)
+    }
+  }
+
+  /// Lists all app windows across every display and Space (including off-Space windows).
+  static func list() -> Packet {
+    let own = ProcessInfo.processInfo.processIdentifier
+    let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let focusedBounds = frontPID.flatMap { CaptureTarget.focusedWindowBounds(forPID: $0) }
+    let displays = CaptureTarget.displays()
+    let mainID = CGMainDisplayID()
+    let rows =
+      CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [Packet] ?? []
+    var windows: [Packet] = []
+    for row in rows {
+      guard (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+        let ownerPID = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+        ownerPID != own,
+        let wid = (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+        let box = row[kCGWindowBounds as String] as? NSDictionary,
+        let rect = CGRect(dictionaryRepresentation: box),
+        rect.width >= 120, rect.height >= 80
+      else { continue }
+      let owner = row[kCGWindowOwnerName as String] as? String ?? ""
+      if owner.isEmpty || owner == "Window Server" || owner == "Dock" || owner == "Control Center" {
+        continue
+      }
+      let title = row[kCGWindowName as String] as? String ?? ""
+      let onScreen = row[kCGWindowIsOnscreen as String] as? Bool ?? false
+      let disp = displayIndex(for: rect, in: displays)
+      let isFocused =
+        ownerPID == frontPID
+        && focusedBounds.map {
+          abs($0.minX - rect.minX) <= 3 && abs($0.width - rect.width) <= 3
+            && abs($0.maxY - rect.maxY) <= 3
+        } ?? false
+      windows.append([
+        "id": Int(wid),
+        "pid": Int(ownerPID),
+        "app": owner,
+        "title": String(title.prefix(120)),
+        "display": disp,
+        "on_screen": onScreen,
+        "focused": isFocused,
+        "bounds": CaptureTarget.packet(rect),
+      ])
+      if windows.count >= 40 { break }
+    }
+    let displayPackets: [Packet] = displays.enumerated().map { idx, d in
+      [
+        "display": idx + 1,
+        "main": d.id == mainID,
+        "bounds": CaptureTarget.packet(d.bounds),
+        "aspect": ((d.bounds.width / max(1, d.bounds.height)) * 100).rounded() / 100,
+      ]
+    }
+    return ["displays": displayPackets, "windows": windows]
+  }
+
+  private static func findAXWindow(
+    pid: pid_t, matching bounds: CGRect?, title: String?
+  ) -> AXUIElement? {
+    guard AXIsProcessTrusted() else { return nil }
+    let axApp = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axApp, 0.2)
+    var listRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &listRef) == .success,
+      let wins = listRef as? [AXUIElement], !wins.isEmpty
+    else { return nil }
+    if let bounds {
+      if let exact = wins.first(where: { w in
+        guard let f = axFrame(w) else { return false }
+        return abs(f.minX - bounds.minX) <= 6 && abs(f.width - bounds.width) <= 6
+          && abs(f.maxY - bounds.maxY) <= 6
+      }) {
+        return exact
+      }
+    }
+    if let title, !title.isEmpty {
+      let low = title.lowercased()
+      if let byTitle = wins.first(where: { axTitle($0).lowercased().contains(low) }) {
+        return byTitle
+      }
+    }
+    var focusedRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+      let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID()
+    {
+      return (focusedRef as! AXUIElement)
+    }
+    return wins.first
+  }
+
+  private static func matchWindow(_ m: Packet) -> (pid: pid_t, app: String, title: String, bounds: CGRect, id: Int)? {
+    let snapshot = list()
+    let rows = snapshot["windows"] as? [Packet] ?? []
+    let wantID = (m["window_id"] as? NSNumber)?.intValue ?? (m["id"] as? NSNumber)?.intValue
+    let wantApp = (m["app"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let wantTitle = (m["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let wantDisp = (m["display"] as? NSNumber)?.intValue
+
+    func parse(_ r: Packet) -> (pid: pid_t, app: String, title: String, bounds: CGRect, id: Int)? {
+      guard let p = (r["pid"] as? NSNumber)?.int32Value,
+        let wid = (r["id"] as? NSNumber)?.intValue,
+        let b = r["bounds"] as? Packet,
+        let x = (b["x"] as? NSNumber)?.doubleValue,
+        let y = (b["y"] as? NSNumber)?.doubleValue,
+        let w = (b["width"] as? NSNumber)?.doubleValue,
+        let h = (b["height"] as? NSNumber)?.doubleValue
+      else { return nil }
+      return (p, r["app"] as? String ?? "", r["title"] as? String ?? "", CGRect(x: x, y: y, width: w, height: h), wid)
+    }
+
+    if let wantID, let hit = rows.first(where: { ($0["id"] as? NSNumber)?.intValue == wantID }) {
+      return parse(hit)
+    }
+    if wantApp.isEmpty && wantTitle.isEmpty {
+      if let wantDisp, m["do"] as? String == "focus",
+        let onDisp = rows.first(where: { ($0["display"] as? NSNumber)?.intValue == wantDisp && $0["on_screen"] as? Bool == true })
+          ?? rows.first(where: { ($0["display"] as? NSNumber)?.intValue == wantDisp })
+      {
+        return parse(onDisp)
+      }
+      if let focused = rows.first(where: { $0["focused"] as? Bool == true }) {
+        return parse(focused)
+      }
+      if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+        let first = rows.first(where: { ($0["pid"] as? NSNumber)?.int32Value == front })
+      {
+        return parse(first)
+      }
+      return rows.first.flatMap(parse)
+    }
+    let filtered = rows.filter { r in
+      let a = (r["app"] as? String ?? "").lowercased()
+      let t = (r["title"] as? String ?? "").lowercased()
+      let d = (r["display"] as? NSNumber)?.intValue
+      if !wantApp.isEmpty && !a.contains(wantApp) { return false }
+      if !wantTitle.isEmpty && !t.contains(wantTitle) { return false }
+      if let wantDisp, m["do"] as? String == "focus", d != wantDisp { return false }
+      return true
+    }
+    // Prefer on-screen matches if multiple exist; otherwise take off-Space window so Space switches to it.
+    if let best = filtered.first(where: { $0["on_screen"] as? Bool == true }) ?? filtered.first {
+      return parse(best)
+    }
+    // Fall back to a running application match even if CGWindowList didn't list a title yet.
+    if !wantApp.isEmpty,
+      let app = NSWorkspace.shared.runningApplications.first(where: {
+        ($0.localizedName ?? "").lowercased().contains(wantApp)
+          || ($0.bundleIdentifier ?? "").lowercased().contains(wantApp)
+      })
+    {
+      let b = CaptureTarget.focusedWindowBounds(forPID: app.processIdentifier) ?? .zero
+      return (app.processIdentifier, app.localizedName ?? wantApp, wantTitle, b, 0)
+    }
+    return nil
+  }
+
+  /// Raises an exact window (switching Spaces automatically if it lives on another Space).
+  static func focus(_ m: Packet) async -> Packet {
+    guard AXIsProcessTrusted() else { return ["ok": false, "error": SightError.denied.localizedDescription] }
+    guard let target = matchWindow(m) else {
+      return ["ok": false, "error": "No matching window found. Call desktop(list_windows) to see open windows."]
+    }
+    guard let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else {
+      return ["ok": false, "error": "That application is no longer running."]
+    }
+    NSApp.yieldActivation(to: app)
+    _ = app.activate(options: [])
+    if let axWin = findAXWindow(pid: target.pid, matching: target.bounds.width > 0 ? target.bounds : nil, title: target.title) {
+      AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+      AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+      AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+    }
+    for _ in 0..<16 {
+      try? await Task.sleep(for: .milliseconds(25))
+      if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid { break }
+    }
+    // Raise once more after activation settles (needed when macOS transitions Spaces).
+    if let axWin = findAXWindow(pid: target.pid, matching: target.bounds.width > 0 ? target.bounds : nil, title: target.title) {
+      AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+      AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+      try? await Task.sleep(for: .milliseconds(45))
+    }
+    let finalBounds = CaptureTarget.focusedWindowBounds(forPID: target.pid) ?? target.bounds
+    let displays = CaptureTarget.displays()
+    let disp = displayIndex(for: finalBounds, in: displays)
+    let dispBounds = disp >= 1 && disp <= displays.count ? displays[disp - 1].bounds : CGDisplayBounds(CGMainDisplayID())
+    return [
+      "ok": true,
+      "id": target.id,
+      "pid": Int(target.pid),
+      "app": target.app,
+      "title": target.title,
+      "display": disp,
+      "bounds": CaptureTarget.packet(finalBounds),
+      "display_bounds": CaptureTarget.packet(dispBounds),
+    ]
+  }
+
+  /// Moves and/or resizes a window, including moving it between displays.
+  static func move(_ m: Packet) async -> Packet {
+    guard AXIsProcessTrusted() else { return ["ok": false, "error": SightError.denied.localizedDescription] }
+    guard let target = matchWindow(m) else {
+      return ["ok": false, "error": "No matching window found to move."]
+    }
+    let displays = CaptureTarget.displays()
+    guard !displays.isEmpty else { return ["ok": false, "error": "No displays available."] }
+    let currentDisp = displayIndex(for: target.bounds, in: displays)
+    let destDisp: Int
+    if let n = (m["display"] as? NSNumber)?.intValue, n >= 1, n <= displays.count {
+      destDisp = n
+    } else if let dir = (m["display"] as? String)?.lowercased(),
+      dir == "next" || dir == "other" || dir == "second"
+    {
+      if dir == "second" && displays.count >= 2 {
+        destDisp = 2
+      } else {
+        destDisp = (currentDisp % displays.count) + 1
+      }
+    } else if let dir = (m["display"] as? String)?.lowercased(), dir == "main" || dir == "primary" {
+      destDisp = 1
+    } else {
+      destDisp = currentDisp
+    }
+    let destBounds = displays[destDisp - 1].bounds
+    // Leave menu-bar margin at the top of the destination display.
+    let topPad: CGFloat = 32
+    let usable = CGRect(
+      x: destBounds.minX, y: destBounds.minY + topPad,
+      width: destBounds.width, height: max(200, destBounds.height - topPad))
+
+    let place = (m["place"] as? String ?? "").lowercased()
+    var wantFrame: CGRect
+    if let x = (m["x"] as? NSNumber)?.doubleValue,
+      let y = (m["y"] as? NSNumber)?.doubleValue,
+      let w = (m["w"] as? NSNumber)?.doubleValue ?? (m["width"] as? NSNumber)?.doubleValue,
+      let h = (m["h"] as? NSNumber)?.doubleValue ?? (m["height"] as? NSNumber)?.doubleValue,
+      w > 80, h > 80
+    {
+      wantFrame = CGRect(x: x, y: y, width: w, height: h)
+    } else {
+      switch place {
+      case "full", "maximize", "fill":
+        wantFrame = usable
+      case "left":
+        wantFrame = CGRect(x: usable.minX, y: usable.minY, width: floor(usable.width / 2), height: usable.height)
+      case "right":
+        let half = floor(usable.width / 2)
+        wantFrame = CGRect(x: usable.minX + half, y: usable.minY, width: usable.width - half, height: usable.height)
+      case "center":
+        let w = min(target.bounds.width > 120 ? target.bounds.width : usable.width * 0.75, usable.width - 40)
+        let h = min(target.bounds.height > 120 ? target.bounds.height : usable.height * 0.8, usable.height - 40)
+        wantFrame = CGRect(x: usable.midX - w / 2, y: usable.midY - h / 2, width: w, height: h)
+      default:
+        let w = min(target.bounds.width > 120 ? target.bounds.width : usable.width * 0.8, usable.width - 20)
+        let h = min(target.bounds.height > 120 ? target.bounds.height : usable.height * 0.85, usable.height - 20)
+        wantFrame = CGRect(x: usable.midX - w / 2, y: usable.midY - h / 2, width: w, height: h)
+      }
+    }
+
+    if let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated {
+      NSApp.yieldActivation(to: app)
+      _ = app.activate(options: [])
+    }
+    var foundAX = findAXWindow(pid: target.pid, matching: target.bounds.width > 0 ? target.bounds : nil, title: target.title)
+    if foundAX == nil {
+      try? await Task.sleep(for: .milliseconds(80))
+      foundAX = findAXWindow(pid: target.pid, matching: target.bounds.width > 0 ? target.bounds : nil, title: target.title)
+    }
+    guard let axWin = foundAX else {
+      return ["ok": false, "error": "Could not access that window via Accessibility."]
+    }
+    AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+    // Two-pass AX move+resize handles moving across displays with different sizes/DPIs cleanly.
+    if wantFrame.width < target.bounds.width || wantFrame.height < target.bounds.height {
+      setAXSize(axWin, wantFrame.size)
+    }
+    setAXPoint(axWin, wantFrame.origin)
+    try? await Task.sleep(for: .milliseconds(35))
+    setAXSize(axWin, wantFrame.size)
+    setAXPoint(axWin, wantFrame.origin)
+    AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+    AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+    try? await Task.sleep(for: .milliseconds(60))
+    let actual = axFrame(axWin) ?? wantFrame
+    let actualDisp = displayIndex(for: actual, in: displays)
+    let actualDispBounds = actualDisp >= 1 && actualDisp <= displays.count ? displays[actualDisp - 1].bounds : destBounds
+    return [
+      "ok": true,
+      "id": target.id,
+      "pid": Int(target.pid),
+      "app": target.app,
+      "title": target.title,
+      "display": actualDisp,
+      "bounds": CaptureTarget.packet(actual),
+      "display_bounds": CaptureTarget.packet(actualDispBounds),
+    ]
+  }
+
+  /// Switches macOS Spaces left or right and observes activeSpaceDidChangeNotification.
+  static func switchSpace(direction: String) async -> Packet {
+    guard AXIsProcessTrusted() else { return ["ok": false, "error": SightError.denied.localizedDescription] }
+    let dir = direction.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+    let keyCode: CGKeyCode
+    switch dir {
+    case "left", "prev", "previous": keyCode = 123
+    case "right", "next": keyCode = 124
+    default: return ["ok": false, "error": "switch_space direction must be 'left' or 'right'."]
+    }
+    var changed = false
+    let observer = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+    ) { _ in changed = true }
+    defer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+
+    let source = CGEventSource(stateID: .hidSystemState)
+    if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+      let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
+    {
+      down.flags = .maskControl
+      up.flags = .maskControl
+      ZipSyntheticInput.tag(down)
+      ZipSyntheticInput.tag(up)
+      down.post(tap: .cghidEventTap)
+      try? await Task.sleep(for: .milliseconds(35))
+      up.post(tap: .cghidEventTap)
+    }
+    for _ in 0..<24 {
+      try? await Task.sleep(for: .milliseconds(25))
+      if changed { break }
+    }
+    try? await Task.sleep(for: .milliseconds(120))
+    let front = NSWorkspace.shared.frontmostApplication
+    let fBounds = front.flatMap { CaptureTarget.focusedWindowBounds(forPID: $0.processIdentifier) }
+    let displays = CaptureTarget.displays()
+    let disp = fBounds.map { displayIndex(for: $0, in: displays) } ?? 1
+    let dispBounds = disp >= 1 && disp <= displays.count ? displays[disp - 1].bounds : CGDisplayBounds(CGMainDisplayID())
+    return [
+      "ok": true,
+      "switched": changed,
+      "direction": dir,
+      "front_app": front?.localizedName ?? "",
+      "display": disp,
+      "display_bounds": CaptureTarget.packet(dispBounds),
+    ]
+  }
+}
 extension Snapshot {
   func fingerprint(_ region: Packet) throws -> String {
     guard let x = region["x"] as? Double, let y = region["y"] as? Double,
@@ -428,51 +956,152 @@ extension Snapshot {
 // the allowed tool schemas, never a destination, credential or HTTP header.
 extension Provider {
   private static let allowedTools: Set<String> = [
-    "desktop", "browser", "shell", "vision", "memory", "reflex", "caption", "reason", "web_search",
+    "desktop", "browser", "shell", "vision", "memory", "live", "caption", "reason", "web_search",
+    "paste_diagram",
   ]
-  static func desktop(_ body: Packet, key: String, model: Model, session: URLSession) async throws
-    -> Packet
-  {
+  /// Puts the pieces of a streamed answer back together.
+  private struct Assembly {
+    var text = ""
+    var thought = ""
+    var calls: [Int: (id: String, name: String, arguments: String)] = [:]
+    var finish: String?
+    var usage: Packet?
+    mutating func add(_ chunk: Packet) throws {
+      if chunk["error"] != nil { throw Problem.interrupted }
+      if let u = chunk["usage"] as? Packet { usage = u }
+      guard let choice = (chunk["choices"] as? [Packet])?.first else { return }
+      if let reason = choice["finish_reason"] as? String { finish = reason }
+      guard let delta = choice["delta"] as? Packet else { return }
+      if let piece = delta["content"] as? String { text += piece }
+      if let piece = delta["reasoning_content"] as? String { thought += piece }
+      for call in delta["tool_calls"] as? [Packet] ?? [] {
+        let index = (call["index"] as? NSNumber)?.intValue ?? calls.count
+        var known = calls[index] ?? ("", "", "")
+        if let id = call["id"] as? String, !id.isEmpty { known.id = id }
+        let function = call["function"] as? Packet
+        known.name += function?["name"] as? String ?? ""
+        known.arguments += function?["arguments"] as? String ?? ""
+        calls[index] = known
+      }
+    }
+    var reply: Packet {
+      var message: Packet = ["role": "assistant", "content": text.isEmpty && !calls.isEmpty ? NSNull() : text]
+      if !thought.isEmpty { message["reasoning_content"] = thought }
+      if !calls.isEmpty {
+        message["tool_calls"] = calls.sorted { $0.key < $1.key }.map { index, call in
+          [
+            "id": call.id.isEmpty ? "call_\(index)" : call.id, "type": "function",
+            "function": ["name": call.name, "arguments": call.arguments],
+          ] as Packet
+        }
+      }
+      var out: Packet = [
+        "choices": [["message": message, "finish_reason": finish ?? "stop"] as Packet]
+      ]
+      if let usage { out["usage"] = usage }
+      return out
+    }
+  }
+  private static func passing(_ error: Error) -> Bool {
+    guard let e = error as? URLError else { return false }
+    return [
+      .timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed,
+      .secureConnectionFailed, .cannotFindHost,
+    ].contains(e.code)
+  }
+  /// One model turn. Asking has no side effects, so a dropped connection or a busy server is
+  /// tried again instead of ending the person's task. `update` gets the answer as it grows.
+  static func desktop(
+    _ body: Packet, key: String, model: Model, session: URLSession,
+    update: (@MainActor (String) -> Void)? = nil
+  ) async throws -> Packet {
     guard body["model"] as? String == model.rawValue, !key.isEmpty,
       let messages = body["messages"] as? [Packet]
     else { throw Problem.malformed }
     let tools = body["tools"] as? [Packet]
     if let tools {
-      guard !tools.isEmpty, tools.count <= allowedTools.count,
+      guard !tools.isEmpty,
         tools.allSatisfy({
-          let name = ($0["function"] as? Packet)?["name"] as? String ?? ""
-          return allowedTools.contains(name)
+          allowedTools.contains(($0["function"] as? Packet)?["name"] as? String ?? "")
         })
       else { throw Problem.malformed }
     }
-    let requestedEffort = body["reasoning_effort"] as? String
-    let requestedMaxTokens = min(12288, max(16, body["max_tokens"] as? Int ?? 900))
-    let attempts: [String?] =
-      requestedEffort != nil ? [requestedEffort, nil] : ["none", nil]
-    for (idx, effort) in attempts.enumerated() {
+    var effort: String? = body["reasoning_effort"] as? String ?? "none"
+    var data: Packet = [
+      "model": model.rawValue, "messages": messages,
+      "max_tokens": min(12288, max(1, body["max_tokens"] as? Int ?? 900)),
+      "stream": true, "stream_options": ["include_usage": true], "prompt_cache_key": cacheKey,
+    ]
+    if let tools { data["tools"] = tools }
+    if let temp = body["temperature"] as? Double { data["temperature"] = temp }
+    var attempt = 0
+    while true {
       try Task.checkCancellation()
+      data["reasoning_effort"] = effort
       var req = URLRequest(url: endpoint)
       req.httpMethod = "POST"
       req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-      var data: Packet = [
-        "model": model.rawValue, "messages": messages, "max_tokens": requestedMaxTokens,
-        "stream": false,
-      ]
-      if let tools { data["tools"] = tools }
-      if let effort { data["reasoning_effort"] = effort }
-      if let temp = body["temperature"] as? Double { data["temperature"] = temp }
+      req.timeoutInterval = effort == "none" ? 14 : 60
       req.httpBody = try JSONSerialization.data(
         withJSONObject: data, options: [.withoutEscapingSlashes])
-      let (reply, res) = try await session.data(for: req)
-      let status = (res as? HTTPURLResponse)?.statusCode ?? 0
-      if status == 400 && idx == 0 && effort != nil { continue }
-      guard status == 200 else { throw Problem.http(status) }
-      guard reply.count <= 2 * 1024 * 1024,
-        let object = try JSONSerialization.jsonObject(with: reply) as? Packet
-      else { throw Problem.malformed }
-      return ["status": status, "json": object]
+      var wait = 0.25 * pow(3, Double(attempt))
+      do {
+        let (bytes, res) = try await session.bytes(for: req)
+        let http = res as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        if status == 400 && effort != nil {
+          // Some models don't take a reasoning setting.
+          effort = nil
+          continue
+        }
+        guard status == 200 else {
+          guard attempt < 2, [408, 409, 425, 429, 500, 502, 503, 504].contains(status) else {
+            throw Problem.http(status)
+          }
+          if let s = http?.value(forHTTPHeaderField: "Retry-After"), let after = Double(s) {
+            wait = min(4, max(wait, after))
+          }
+          attempt += 1
+          try await Task.sleep(for: .seconds(wait))
+          continue
+        }
+        if http?.mimeType != "text/event-stream" {
+          var whole = Data()
+          for try await byte in bytes {
+            whole.append(byte)
+            guard whole.count <= 2 * 1024 * 1024 else { throw Problem.malformed }
+          }
+          guard let object = try JSONSerialization.jsonObject(with: whole) as? Packet else {
+            throw Problem.malformed
+          }
+          return ["status": status, "json": object]
+        }
+        var answer = Assembly()
+        var done = false
+        for try await line in bytes.lines {
+          guard line.hasPrefix("data:") else { continue }
+          let text = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+          if text == "[DONE]" {
+            done = true
+            break
+          }
+          guard let chunk = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? Packet
+          else { throw Problem.interrupted }
+          let before = answer.text.count
+          try answer.add(chunk)
+          if let update, answer.calls.isEmpty, answer.text.count > before { await update(answer.text) }
+        }
+        guard done || answer.finish != nil else { throw Problem.interrupted }
+        return ["status": status, "json": answer.reply]
+      } catch {
+        try Task.checkCancellation()
+        var again = passing(error)
+        if case Problem.interrupted = error { again = true }
+        guard again, attempt < 2 else { throw error }
+        attempt += 1
+        try await Task.sleep(for: .seconds(wait))
+      }
     }
-    throw Problem.empty
   }
 }

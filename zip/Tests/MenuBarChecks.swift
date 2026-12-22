@@ -66,6 +66,18 @@ extension Checks {
     try await capture("home")
     let base = panel.frame
     precondition(panel.isVisible && base.width == 330 && base.height <= 64)
+    // With Fireworks connected and Gemini Live active, the compact prompt bar must keep its
+    // placeholder on a single vertically centred line (48pt height, never wrapped to 2 lines).
+    let prevConnected = s.isConnected
+    let prevGemini = s.hasGemini
+    s.isConnected = true
+    s.hasGemini = true
+    try await wait(200)
+    try await capture("home-gemini")
+    precondition(panel.isVisible && panel.frame.width == 330 && panel.frame.height <= 52)
+    s.isConnected = prevConnected
+    s.hasGemini = prevGemini
+    try await wait(160)
     guard let editor = panel.firstResponder as? NSTextView else { fatalError("No prompt focus") }
     for _ in 0..<20 {
       if s.input == "label Hello from Zip" { break }
@@ -228,10 +240,32 @@ extension Checks {
     precondition(
       panel.isVisible && panel.frame.width == 268 && panel.frame.height <= 46
         && panel.frame.maxY == base.maxY)
-    s.steer()
+    // Changing a task while it runs, without stopping it.
+    s.agentTask = true
+    s.engineTurn = UUID()
+    controller.shortcut()
     try await wait()
-    precondition(!s.working && !s.hudActive && s.info == "Redirect Zip…")
-    precondition(panel.firstResponder is NSTextView)
+    precondition(s.steering && s.working && s.hudActive && InputGate.closed)
+    precondition(panel.isKeyWindow && panel.firstResponder is NSTextView)
+    s.steerText = "use the second one"
+    try await capture("hud-steer")
+    s.sendSteering()
+    try await wait()
+    precondition(s.working && !s.steering && !InputGate.closed && s.steerText.isEmpty)
+    precondition(s.unheard == ["use the second one"])
+    controller.shortcut()
+    try await wait()
+    s.steerText = "no, use AIza" + String(repeating: "x", count: 35)
+    s.sendSteering()
+    precondition(s.steering && !s.steerNote.isEmpty && s.unheard.count == 1)
+    controller.escape()
+    try await wait()
+    precondition(s.working && !s.steering && !InputGate.closed)
+    controller.shortcut()
+    s.steerText = "half a thought"
+    s.stop()
+    try await wait()
+    precondition(!s.working && !s.steering && !InputGate.closed && s.input == "half a thought")
     s.clear()
     s.working = true
     NotificationCenter.default.post(name: .zipEmergencyStop, object: nil)

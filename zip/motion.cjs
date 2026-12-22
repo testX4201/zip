@@ -1005,6 +1005,7 @@ function createMotionSession({
   delay = defaultSleep,
   now = () => performance.now(),
   pointerTolerance = 16,
+  verifyLock = null,
 }) {
   const heldButtons = new Set();
   const heldKeys = [];
@@ -1052,6 +1053,7 @@ function createMotionSession({
 
   const checkTakeover = async () => {
     cancelled();
+    if (typeof verifyLock === "function") verifyLock();
     if (typeof front === "function" && hostPid != null) {
       const f = front();
       if (f?.pid === hostPid) throw Error("Paused · Zip was frontmost.");

@@ -1,22 +1,31 @@
 import Foundation
 import Security
 
-enum Vault {
-  static let base: [String: Any] = [
-    kSecClass as String: kSecClassGenericPassword,
-    kSecAttrAccount as String: "Fireworks", kSecAttrService as String: "dev.zip.mac.fireworks",
-  ]
-  static func store(_ key: String) -> Bool {
+/// Keys live in the macOS Keychain, one item for each service.
+struct Vault {
+  let account: String
+  let service: String
+  static let fireworks = Vault(account: "Fireworks", service: "dev.zip.mac.fireworks")
+  static let gemini = Vault(account: "Gemini", service: "dev.zip.mac.gemini")
+  private var base: [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrAccount as String: account, kSecAttrService as String: service,
+    ]
+  }
+  /// Looks for the item without opening it, so macOS has nothing to ask the person about.
+  var isSaved: Bool { SecItemCopyMatching(base as CFDictionary, nil) == errSecSuccess }
+  func store(_ key: String) -> Bool {
     let a = [kSecValueData as String: Data(key.utf8)]
     let r = SecItemUpdate(base as CFDictionary, a as CFDictionary)
     if r == errSecItemNotFound {
       var q = base.merging(a) { _, b in b }
-      q[kSecAttrLabel as String] = "Zip · Fireworks API key"
+      q[kSecAttrLabel as String] = "Zip · \(account) API key"
       return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
     }
     return r == errSecSuccess
   }
-  static func read() -> String? {
+  func read() -> String? {
     var q = base
     q[kSecReturnData as String] = true
     q[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -25,7 +34,7 @@ enum Vault {
     else { return nil }
     return String(data: d, encoding: .utf8)
   }
-  static func forget() -> Bool {
+  func forget() -> Bool {
     let r = SecItemDelete(base as CFDictionary)
     return r == errSecSuccess || r == errSecItemNotFound
   }
@@ -140,6 +149,15 @@ struct EventStream {
 }
 struct Provider {
   static let endpoint = URL(string: "https://api.fireworks.ai/inference/v1/chat/completions")!
+  /// The same for every request from this Mac. Fireworks then sends them to the machine that
+  /// already has Zip's instructions in memory, instead of reading them again.
+  static let cacheKey: String = {
+    let name = "dev.zip.cacheKey"
+    if let saved = ZipPreferences.store.string(forKey: name) { return saved }
+    let made = "zip-" + UUID().uuidString.lowercased()
+    ZipPreferences.store.set(made, forKey: name)
+    return made
+  }()
   private static var lastPrewarm: TimeInterval = 0
   static let remote: URLSession = {
     let c = URLSessionConfiguration.ephemeral
@@ -184,7 +202,7 @@ struct Provider {
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
     var body: [String: Any] = [
-      "model": model.rawValue, "max_tokens": limit, "stream": true,
+      "model": model.rawValue, "max_tokens": limit, "stream": true, "prompt_cache_key": cacheKey,
       "messages": [["role": "system", "content": system], ["role": "user", "content": content]],
     ]
     if noThinking { body["reasoning_effort"] = "none" }
