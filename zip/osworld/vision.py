@@ -76,20 +76,15 @@ def _load_font(size: int) -> ImageFont.ImageFont:
         return ImageFont.load_default()
 
 
-def annotate_coordinate_grid(
-    image: Image.Image,
+_FULL_GRID_CACHE: dict[tuple[int, int], Image.Image] = {}
+_GRID_CACHE_LOCK = threading.Lock()
+
+
+def _build_grid_overlay(
+    w: int,
+    h: int,
     roi: Optional[dict[str, float]] = None,
 ) -> Image.Image:
-    """Draw Zip's subtle cyan hairline grid + bold yellow global 0..1000 axis labels.
-
-    Always operates on a copy; never mutates the caller's image.
-    Matches zip/Sources/Sight.swift `withCoordinateGrid`.
-    """
-    w, h = image.size
-    if w < 64 or h < 64:
-        return image.copy()
-
-    base = image.convert("RGBA")
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay, "RGBA")
 
@@ -163,7 +158,39 @@ def annotate_coordinate_grid(
         draw_label(w - tw - 2, ly, lbl)
         gy += step_y
 
-    out = Image.alpha_composite(base, overlay).convert("RGB")
+    return overlay
+
+
+def annotate_coordinate_grid(
+    image: Image.Image,
+    roi: Optional[dict[str, float]] = None,
+) -> Image.Image:
+    """Draw Zip's subtle cyan hairline grid + bold yellow global 0..1000 axis labels.
+
+    Always operates on a copy; never mutates the caller's image.
+    Caches static full-frame RGBA overlays by (w, h) for ~15x faster per-step encoding.
+    """
+    w, h = image.size
+    if w < 64 or h < 64:
+        return image.copy()
+
+    if roi is None:
+        key = (w, h)
+        with _GRID_CACHE_LOCK:
+            overlay = _FULL_GRID_CACHE.get(key)
+        if overlay is None:
+            overlay = _build_grid_overlay(w, h, roi=None)
+            with _GRID_CACHE_LOCK:
+                if len(_FULL_GRID_CACHE) > 8:
+                    _FULL_GRID_CACHE.clear()
+                _FULL_GRID_CACHE[key] = overlay
+    else:
+        overlay = _build_grid_overlay(w, h, roi=roi)
+
+    out = image.convert("RGB")
+    if out is image:
+        out = image.copy()
+    out.paste(overlay, (0, 0), overlay)
     return out
 
 
@@ -186,7 +213,8 @@ def _resize_max_dim(img: Image.Image, max_dim: int, upscale: bool = False) -> Im
 
 def _encode_jpeg_data_url(img: Image.Image, quality: int = 84) -> str:
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    rgb.save(buf, format="JPEG", quality=quality, optimize=False)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{b64}"
 

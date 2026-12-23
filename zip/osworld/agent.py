@@ -149,8 +149,8 @@ class ZipOSWorldAgent:
         max_tokens: int = 4096,
         temperature: float = 0.0,
         max_internal_subturns: int = 6,
-        keep_full_images: int = 4,
-        prune_trigger_images: int = 10,
+        keep_full_images: int = 2,
+        prune_trigger_images: int = 6,
         compact_at_messages: int = 480,
         compact_keep_recent: int = 210,
         max_steps: int = 500,
@@ -158,7 +158,7 @@ class ZipOSWorldAgent:
         enable_llm_compaction: bool = True,
         enable_ocr_digests: bool = False,
         enable_verify_before_done: bool = True,
-        milestone_interval: int = 20,
+        milestone_interval: int = 15,
         ocr_backend: str = "auto",
         full_max_dim: int = 1920,
         roi_max_dim: int = 1280,
@@ -339,8 +339,8 @@ class ZipOSWorldAgent:
                     ],
                 },
             ],
-            "max_tokens": 1024,
-            "reasoning_effort": "medium",
+            "max_tokens": 2048,
+            "reasoning_effort": "high",
             "stream": False,
         }
 
@@ -461,19 +461,25 @@ class ZipOSWorldAgent:
         treadmill_turn: bool = False,
         budget_turn: bool = False,
         major_screen_change: bool = False,
+        after_compaction: bool = False,
     ) -> str:
         if force_none:
             return "none"
-        if self._error_streak >= 2 or self._stagnant_streak >= 2 or treadmill_turn or budget_turn:
+        if (
+            self._error_streak >= 1
+            or self._stagnant_streak >= 1
+            or verifying_done
+            or treadmill_turn
+            or budget_turn
+        ):
             return "high"
         if (
-            self.step_count == 0
+            self.step_count <= 2
             or milestone_turn
             or major_screen_change
             or just_used_roi
-            or verifying_done
+            or after_compaction
             or self._had_error
-            or self._stagnant_streak >= 1
         ):
             return "medium"
         return self.base_reasoning_effort
@@ -716,7 +722,7 @@ class ZipOSWorldAgent:
             self._launch_macro_planner(instruction, data_url)
         else:
             diff_ratio = frame_diff_ratio(self._prev_png, cur_png)
-            major_screen_change = diff_ratio >= 0.35
+            major_screen_change = diff_ratio >= 0.25
             stagnation_note, stagnation_roi = self._build_stagnation_feedback(cur_png, diff_ratio)
             macro_plan = self._collect_macro_plan(timeout_s=0.05)
             self._trace(
@@ -756,16 +762,33 @@ class ZipOSWorldAgent:
                     "(2) If you have been exploring/re-reading files or rewriting scripts repeatedly, STOP reading, store all extracted facts in memory(set), "
                     "call reason(effort='high') if constraint solving is needed, and execute the actual target changes now."
                 )
-            if self.max_steps >= 20 and self.step_count in (
-                int(self.max_steps * 0.50),
-                int(self.max_steps * 0.75),
-            ):
-                budget_turn = True
+            if self.max_steps >= 20:
                 rem = self.max_steps - self.step_count
-                note_parts.append(
-                    f"[Budget check — {rem} steps remaining out of {self.max_steps}] "
-                    "Prioritize completing, saving, and visually verifying all required target edits/exports/calendar updates before the step budget runs out."
-                )
+                step_50 = int(self.max_steps * 0.50)
+                step_75 = int(self.max_steps * 0.75)
+                step_90 = int(self.max_steps * 0.90)
+                step_crit = self.max_steps - 15 if self.max_steps >= 40 else -1
+                if self.step_count in (step_50, step_75):
+                    budget_turn = True
+                    note_parts.append(
+                        f"[Budget check — {rem} steps remaining out of {self.max_steps}] "
+                        "Prioritize completing, saving, and visually verifying all required target edits/exports/calendar updates before the step budget runs out. "
+                        "Write completed deliverables directly to their exact requested target filenames/paths rather than leaving work in temporary copies."
+                    )
+                elif self.step_count == step_90 and step_90 != step_crit:
+                    budget_turn = True
+                    note_parts.append(
+                        f"[Final-stretch budget check — {rem} steps remaining out of {self.max_steps}] "
+                        "Stop exploratory edits and visual perfectionism loops. Immediately write/move every finished deliverable directly to its exact requested target filename/path, "
+                        "verify required output files exist and are non-empty, save open applications (ctrl+s), and plan to finish cleanly."
+                    )
+                elif step_crit > 0 and self.step_count == step_crit:
+                    budget_turn = True
+                    note_parts.append(
+                        f"[CRITICAL DEADLINE — only {rem} steps remaining out of {self.max_steps}] "
+                        "Do NOT start new exploratory scripts or multi-step visual previews. Write/commit ALL completed work to the exact required target filenames/locations NOW, "
+                        "save open apps, run one quick verification, and call finish(status='done') — never leave completed work stranded in temporary/draft files."
+                    )
             if self.memory and (
                 self._memory_dirty
                 or is_milestone
@@ -794,14 +817,15 @@ class ZipOSWorldAgent:
         self.step_count += 1
 
         # Long-horizon compaction & hysteresis batch image pruning (preserving host OCR screen digests!)
-        if compact_trajectory(
+        did_compact = compact_trajectory(
             self.messages,
             self.memory,
             max_messages=self.compact_at_messages,
             keep_recent=self.compact_keep_recent,
             summarizer_fn=self._summarize_evicted_slice if self.enable_llm_compaction else None,
             digest_fn=self._get_msg_digest if self.enable_ocr_digests else None,
-        ):
+        )
+        if did_compact:
             self.stats["compactions"] += 1
             self._memory_dirty = True
         prune_old_images(
@@ -815,6 +839,7 @@ class ZipOSWorldAgent:
         just_used_roi = False
         verifying_done = False
         force_none = False
+        after_compaction = did_compact
         milestone_turn = (
             self.milestone_interval > 0
             and self.step_count > 1
@@ -832,6 +857,7 @@ class ZipOSWorldAgent:
                 treadmill_turn=treadmill_turn,
                 budget_turn=budget_turn,
                 major_screen_change=major_screen_change,
+                after_compaction=after_compaction,
             )
             just_used_roi = False
             verifying_done = False
@@ -840,12 +866,18 @@ class ZipOSWorldAgent:
             treadmill_turn = False
             budget_turn = False
             major_screen_change = False
+            after_compaction = False
 
+            eff_max_tokens = (
+                max(self.max_tokens, 12288)
+                if effort == "high"
+                else (max(self.max_tokens, 8192) if effort == "medium" else max(self.max_tokens, 6144))
+            )
             body: dict[str, Any] = {
                 "model": self.model,
                 "messages": self.messages,
                 "tools": self._tools,
-                "max_tokens": self.max_tokens if effort != "high" else max(self.max_tokens, 8192),
+                "max_tokens": eff_max_tokens,
                 "reasoning_effort": effort,
                 "stream": False,
             }
@@ -1059,10 +1091,12 @@ class ZipOSWorldAgent:
                                 "role": "tool",
                                 "tool_call_id": tc_id,
                                 "content": (
-                                    "[Final verification check] Before emitting DONE, inspect the current screenshot carefully: "
-                                    "(1) Are ALL requirements, filenames, formatting, and details in the instruction visibly satisfied? "
-                                    "(2) Are all edited files explicitly saved (no unsaved `*` marker or open Save dialog)? "
-                                    "If anything is missing, perform the desktop action now; otherwise call finish(status='done') again."
+                                    "[Final verification check] Before emitting DONE, audit every single requirement in the original Instruction: "
+                                    "(1) Are ALL sub-parts, counts, exact values, formatting, and edge cases verified against actual observed output? "
+                                    "(2) Did you use the exact requested native method/filter/formula/app feature (NOT a pixel-only workaround or hardcoded substitute)? "
+                                    "(3) Do all required output files exist at their EXACT requested target paths/filenames (NOT left in draft/filled/tmp copies), non-empty, and explicitly saved (no `*` marker or open Save dialog)? "
+                                    "(4) If you edited images, slides, PDFs, or spreadsheets, have you visually verified the full rendered result covers the intended canvas/layout cleanly? "
+                                    "If ANYTHING is missing or uncertain, perform the corrective desktop action now; otherwise call finish(status='done') again."
                                 ),
                             }
                         )

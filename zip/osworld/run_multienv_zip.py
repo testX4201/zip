@@ -79,10 +79,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--enable_recording", action="store_true", default=False)
     parser.add_argument("--save_model_eval_raw_info", action="store_true", default=True)
 
-    # Docker resource tuning (4G / 2 vCPU lets 4-6 parallel VMs fly on 16 vCPU / 32-64 GB RAM)
-    parser.add_argument("--docker_ram_size", type=str, default="4G")
-    parser.add_argument("--docker_cpu_cores", type=str, default="2")
-    parser.add_argument("--docker_disk_size", type=str, default="32G")
+    # Docker resource tuning (6G / 4 vCPU / >=48G disk avoids guest OOM, ext4 remount-ro, and screenshot timeouts)
+    parser.add_argument("--docker_ram_size", type=str, default="6G")
+    parser.add_argument("--docker_cpu_cores", type=str, default="4")
+    parser.add_argument("--docker_disk_size", type=str, default="48G")
 
     # Task selection
     parser.add_argument("--eval_version", choices=["v1", "v2"], default="v2")
@@ -311,22 +311,156 @@ def _write_diagnostic_report(
     return report_path
 
 
+def _parse_gb(val: str) -> int:
+    s = str(val or "").strip().upper().rstrip("B")
+    if s.endswith("G"):
+        s = s[:-1]
+    try:
+        return int(float(s))
+    except ValueError:
+        return 0
+
+
+class _ResilientEnvWrapper:
+    """Transparent proxy around DesktopEnv that retries transient `screenshot=None` timeouts.
+
+    Heavy guest compute (video decode, ML training, large LibreOffice exports) can briefly starve
+    the guest VM's HTTP screenshot endpoint (`read timeout=10`), causing OSWorld's
+    `lib_run_single.py` to crash fatally with `TypeError: a bytes-like object is required, not
+    'NoneType'`. Retrying `_get_obs()` with short backoff recovers cleanly without modifying
+    OSWorld-V2 or leaking any non-GUI observations.
+    """
+
+    def __init__(
+        self,
+        env: Any,
+        *,
+        logger: logging.Logger,
+        max_retries: int = 6,
+        retry_sleep_s: float = 3.0,
+    ) -> None:
+        self._env = env
+        self._logger = logger
+        self._max_retries = max_retries
+        self._retry_sleep_s = retry_sleep_s
+        self._last_good_screenshot: bytes | None = None
+
+    def _ensure_screenshot(self, obs: Any, phase: str) -> Any:
+        if not isinstance(obs, dict):
+            return obs
+        if isinstance(obs.get("screenshot"), (bytes, bytearray)) and obs["screenshot"]:
+            self._last_good_screenshot = bytes(obs["screenshot"])
+            return obs
+        for attempt in range(1, self._max_retries + 1):
+            self._logger.warning(
+                "Transient missing screenshot on %s (attempt %d/%d); retrying _get_obs in %.1fs...",
+                phase,
+                attempt,
+                self._max_retries,
+                self._retry_sleep_s,
+            )
+            time.sleep(self._retry_sleep_s)
+            try:
+                refreshed = self._env._get_obs()
+            except Exception as exc:
+                self._logger.warning("Retry _get_obs failed (%s)", exc)
+                continue
+            if isinstance(refreshed, dict) and isinstance(refreshed.get("screenshot"), (bytes, bytearray)) and refreshed["screenshot"]:
+                self._last_good_screenshot = bytes(refreshed["screenshot"])
+                return refreshed
+        if self._last_good_screenshot is not None:
+            self._logger.error(
+                "Screenshot remained None after %d retries on %s; reusing last valid frame to avoid fatal crash.",
+                self._max_retries,
+                phase,
+            )
+            patched = dict(obs)
+            patched["screenshot"] = self._last_good_screenshot
+            return patched
+        return obs
+
+    def reset(self, *args: Any, **kwargs: Any) -> Any:
+        self._last_good_screenshot = None
+        obs = self._env.reset(*args, **kwargs)
+        return self._ensure_screenshot(obs, "reset")
+
+    def step(self, *args: Any, **kwargs: Any) -> Any:
+        out = self._env.step(*args, **kwargs)
+        if isinstance(out, tuple) and len(out) >= 1:
+            obs = self._ensure_screenshot(out[0], "step")
+            return (obs, *out[1:])
+        return out
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._env, name)
+
+
 def _install_docker_resource_patch(args: argparse.Namespace) -> None:
-    """Apply RAM/CPU/disk overrides before DesktopEnv.__init__ starts the Docker VM."""
+    """Apply RAM/CPU/disk overrides before DesktopEnv.__init__ starts the Docker VM.
+
+    Never shrinks DISK_SIZE below any per-task or provider minimum already configured,
+    and ensures OSWorld-V2's native `prepare_volume`/`finalize_volume` actually expand
+    the guest ext4 root partition when `--docker_disk_size > 32G` so heavy ML/video/venv
+    tasks never hit `0 avail -> ext4 remount-ro`.
+    """
     from desktop_env.providers.docker.provider import DockerProvider
 
     if getattr(DockerProvider.__init__, "_zip_patched", False):
         return
     orig_init = DockerProvider.__init__
+    req_disk = _parse_gb(args.docker_disk_size)
 
     def _patched_init(self: Any, region: str) -> None:
         orig_init(self, region)
         self.environment["RAM_SIZE"] = args.docker_ram_size
         self.environment["CPU_CORES"] = args.docker_cpu_cores
-        self.environment["DISK_SIZE"] = args.docker_disk_size
+        cur_disk = _parse_gb(self.environment.get("DISK_SIZE", "32G"))
+        if req_disk > cur_disk:
+            self.environment["DISK_SIZE"] = f"{req_disk}G"
 
     _patched_init._zip_patched = True  # type: ignore[attr-defined]
     DockerProvider.__init__ = _patched_init  # type: ignore[method-assign]
+
+    if req_disk > 32:
+        orig_prepare = getattr(DockerProvider, "prepare_volume", None)
+        if callable(orig_prepare) and not getattr(orig_prepare, "_zip_patched", False):
+            def _patched_prepare(self: Any, path_to_vm: str, volume_size: Any, os_type: str) -> Any:
+                eff = volume_size
+                try:
+                    cur = int(volume_size) if volume_size is not None else 0
+                except (TypeError, ValueError):
+                    cur = 0
+                if cur < req_disk:
+                    eff = req_disk
+                return orig_prepare(self, path_to_vm, eff, os_type)
+
+            _patched_prepare._zip_patched = True  # type: ignore[attr-defined]
+            DockerProvider.prepare_volume = _patched_prepare  # type: ignore[method-assign]
+
+        orig_finalize = getattr(DockerProvider, "finalize_volume", None)
+        if callable(orig_finalize) and not getattr(orig_finalize, "_zip_patched", False):
+            def _patched_finalize(
+                self: Any,
+                path_to_vm: str,
+                volume_size: Any,
+                os_type: str,
+                controller: Any,
+                setup_controller: Any,
+                client_password: str,
+            ) -> Any:
+                eff = volume_size
+                try:
+                    cur = int(volume_size) if volume_size is not None else 0
+                except (TypeError, ValueError):
+                    cur = 0
+                if cur < req_disk:
+                    eff = req_disk
+                return orig_finalize(
+                    self, path_to_vm, eff, os_type, controller, setup_controller, client_password
+                )
+
+            _patched_finalize._zip_patched = True  # type: ignore[attr-defined]
+            DockerProvider.finalize_volume = _patched_finalize  # type: ignore[method-assign]
 
 
 def _worker_loop(
@@ -357,7 +491,7 @@ def _worker_loop(
         elif args.provider_name == "docker":
             _install_docker_resource_patch(args)
 
-        env = DesktopEnv(
+        raw_env = DesktopEnv(
             path_to_vm=args.path_to_vm,
             action_space="pyautogui",
             provider_name=args.provider_name,
@@ -372,7 +506,8 @@ def _worker_loop(
             force_disable_vnc=not args.enable_vnc,
             force_disable_recording=not args.enable_recording,
         )
-        active_environments.append(env)
+        env = _ResilientEnvWrapper(raw_env, logger=worker_log)
+        active_environments.append(raw_env)
 
         agent = ZipOSWorldAgent(
             model=args.model,

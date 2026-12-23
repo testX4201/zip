@@ -709,6 +709,146 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertIn("[Treadmill guard]", last_user)
         self.assertIn("Step 3/100", last_user)
 
+    def test_window_launch_and_focus_chords_auto_settle_before_typing(self) -> None:
+        cmds, _ = compile_desktop_steps(
+            [
+                {"action": "press", "text": "ctrl+alt+t"},
+                {"action": "type", "text": "ls", "submit": True},
+            ]
+        )
+        self.assertEqual(len(cmds), 1)
+        self.assertIn("pyautogui.hotkey('ctrl', 'alt', 't'); time.sleep(0.800);", cmds[0])
+
+        cmds2, _ = compile_desktop_steps(
+            [
+                {"action": "press", "text": "alt+tab"},
+                {"action": "type", "text": "hello"},
+            ]
+        )
+        self.assertIn("pyautogui.hotkey('alt', 'tab'); time.sleep(0.250);", cmds2[0])
+
+        # Explicit wait after chord must not add a duplicate auto-settle
+        cmds3, _ = compile_desktop_steps(
+            [
+                {"action": "press", "text": "ctrl+alt+t"},
+                {"action": "wait", "ms": 1200},
+                {"action": "type", "text": "ls"},
+            ]
+        )
+        self.assertNotIn("time.sleep(0.800)", cmds3[0])
+        self.assertIn("time.sleep(1.200)", cmds3[0])
+
+    def test_final_stretch_and_critical_deadline_budget_checks(self) -> None:
+        efforts: list[str] = []
+
+        def fake_client(body: dict[str, Any]) -> dict[str, Any]:
+            efforts.append(body.get("reasoning_effort", ""))
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"tc_{len(efforts)}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "Working on form.",
+                                                "steps": [{"action": "press", "text": "tab"}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            max_steps=200,
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_client,
+            ocr_engine=_FakeOCR([]),
+        )
+        png_a = _make_png(640, 360, bg=(20, 20, 20))
+        png_b = _make_png(640, 360, bg=(20, 20, 20), box=(100, 100, 400, 300))
+        png_c = _make_png(640, 360, bg=(80, 40, 20), box=(50, 50, 550, 320))
+        agent.predict("Fill forms", {"screenshot": png_a})
+        # Jump directly to step 180 (90% of 200 -> 20 steps left)
+        agent.step_count = 180
+        agent.predict("Fill forms", {"screenshot": png_b})
+        self.assertEqual(efforts[-1], "high")
+        user_90 = [m for m in agent.messages if m["role"] == "user"][-1]["content"][0]["text"]
+        self.assertIn("[Final-stretch budget check", user_90)
+        self.assertIn("20 steps remaining", user_90)
+
+        # Jump directly to step 185 (200 - 15 -> 15 steps left)
+        agent.step_count = 185
+        agent.predict("Fill forms", {"screenshot": png_c})
+        self.assertEqual(efforts[-1], "high")
+        user_crit = [m for m in agent.messages if m["role"] == "user"][-1]["content"][0]["text"]
+        self.assertIn("[CRITICAL DEADLINE", user_crit)
+        self.assertIn("15 steps remaining", user_crit)
+
+    def test_v8_turbo_clipboard_paste_and_resilient_env_wrapper(self) -> None:
+        # Short single-line ASCII uses zero-delay xdotool (no clipboard churn)
+        short_cmds, _ = compile_desktop_steps([{"action": "type", "text": "ls -la", "submit": True}])
+        self.assertEqual(len(short_cmds), 1)
+        compile(short_cmds[0], "<short_type>", "exec")
+        self.assertTrue(short_cmds[0].startswith("pyautogui.PAUSE = 0.01;"))
+        self.assertIn("--delay', '0'", short_cmds[0])
+        self.assertNotIn("getwindowclassname", short_cmds[0])
+
+        # Long/multiline script uses instant X11 clipboard paste with terminal Ctrl+Shift+V routing
+        long_cmds, _ = compile_desktop_steps(
+            [{"action": "type", "text": "cat > /tmp/run.py <<'EOF'\nprint('hi')\nEOF", "submit": True}]
+        )
+        compile(long_cmds[0], "<long_paste>", "exec")
+        self.assertIn("getwindowclassname", long_cmds[0])
+        self.assertIn("pyautogui.hotkey('ctrl', 'shift', 'v')", long_cmds[0])
+        self.assertIn("pyautogui.hotkey('ctrl', 'v')", long_cmds[0])
+        self.assertIn("pyautogui.press('enter')", long_cmds[0])
+
+        # _ResilientEnvWrapper recovers from transient screenshot=None timeouts
+        good_png = _make_png(64, 36)
+
+        class _FlakyEnv:
+            def __init__(self) -> None:
+                self.retries = 0
+
+            def reset(self) -> dict[str, Any]:
+                return {"screenshot": good_png}
+
+            def step(self, _act: str) -> tuple[dict[str, Any], float, bool, dict[str, Any]]:
+                return {"screenshot": None}, 0.0, False, {}
+
+            def _get_obs(self) -> dict[str, Any]:
+                self.retries += 1
+                if self.retries < 2:
+                    return {"screenshot": None}
+                return {"screenshot": good_png}
+
+        flaky = _FlakyEnv()
+        import logging
+
+        wrapped = runner_mod._ResilientEnvWrapper(
+            flaky, logger=logging.getLogger("test.resilient"), max_retries=4, retry_sleep_s=0.01
+        )
+        obs0 = wrapped.reset()
+        self.assertEqual(obs0["screenshot"], good_png)
+        obs1, _, _, _ = wrapped.step("pyautogui.press('enter')")
+        self.assertEqual(obs1["screenshot"], good_png)
+        self.assertEqual(flaky.retries, 2)
+
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             meta_path = os.path.join(tmp, "meta.json")

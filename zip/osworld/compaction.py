@@ -215,6 +215,8 @@ def _summarize_message(msg: dict[str, Any]) -> str:
             or "Background macro plan" in txt
             or "Milestone check" in txt
             or "Budget check" in txt
+            or "Final-stretch budget check" in txt
+            or "CRITICAL DEADLINE" in txt
             or "Treadmill guard" in txt
         ):
             return "NOTE: " + txt[:360]
