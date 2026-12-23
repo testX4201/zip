@@ -464,7 +464,7 @@ def _compile_type_text(text: str) -> str:
     # Instant X11 clipboard paste with Ubuntu-compatible terminal detection (xprop WM_CLASS + /proc/<pid>/comm)
     # Detect terminal BEFORE loading clipboard so multiline heredocs pasted into Bash always end with '\n'
     # and scale post-paste settle with length so GNOME Terminal finishes echoing 1-3KB scripts before Enter.
-    paste_settle = min(0.75, 0.16 + len(text) / 4000.0)
+    paste_settle = min(0.65, 0.12 + len(text) / 4500.0)
     return (
         f"_txt = {text!r}; "
         "_sp = __import__('subprocess'); _sh = __import__('shutil'); _os = __import__('os'); "
@@ -868,7 +868,7 @@ _ADAPTIVE_WAIT_RUNTIME: str = (
     "            rem = max_s - (_t.monotonic() - t0)\n"
     "            if rem <= 0.02:\n"
     "                break\n"
-    "            _t.sleep(min(0.18, rem))\n"
+    "            _t.sleep(min(0.12, rem))\n"
     "            f2 = _snap()\n"
     "            if f2 is None:\n"
     "                break\n"
@@ -1077,11 +1077,11 @@ def compile_desktop_steps(
 
     if use_adaptive:
         if wait_kind == "gui_launch":
-            min_diff, settle_diff, init_s = 180, 16, 0.35
+            min_diff, settle_diff, init_s = 180, 16, 0.28
         elif wait_kind == "ui_click":
-            min_diff, settle_diff, init_s = 24, 8, 0.22
+            min_diff, settle_diff, init_s = 24, 8, 0.16
         else:
-            min_diff, settle_diff, init_s = 12, 6, 0.16
+            min_diff, settle_diff, init_s = 12, 6, 0.10
         commands.append(
             f"_zw['wait']({adaptive_wait_sec:.3f}, {min_diff}, {settle_diff}, {init_s:.2f})"
         )

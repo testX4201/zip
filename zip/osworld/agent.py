@@ -215,6 +215,7 @@ class ZipOSWorldAgent:
         milestone_interval: int = 30,
         ocr_backend: str = "auto",
         full_max_dim: int = 1920,
+        full_jpeg_quality: int = 76,
         roi_max_dim: int = 1280,
         timeout_s: float = 120.0,
         client_fn: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
@@ -247,6 +248,7 @@ class ZipOSWorldAgent:
         self.enable_verify_before_done = bool(enable_verify_before_done)
         self.milestone_interval = max(0, int(milestone_interval))
         self.full_max_dim = int(full_max_dim)
+        self.full_jpeg_quality = max(45, min(95, int(full_jpeg_quality)))
         self.roi_max_dim = int(roi_max_dim)
         self.timeout_s = float(timeout_s)
         self._client_fn = client_fn
@@ -769,7 +771,9 @@ class ZipOSWorldAgent:
         cur_png = bytes(cur_png)
         cur_img = open_screenshot_bytes(cur_png)
 
-        data_url, (sw, sh) = encode_full_frame(cur_img, max_dim=self.full_max_dim, quality=76, grid=True)
+        data_url, (sw, sh) = encode_full_frame(
+            cur_img, max_dim=self.full_max_dim, quality=self.full_jpeg_quality, grid=True
+        )
         self.screen_width, self.screen_height = sw, sh
         self._last_image_url = data_url
 

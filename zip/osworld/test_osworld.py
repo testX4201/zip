@@ -1052,7 +1052,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertEqual(len(cmd_shell), 1)
         compile(cmd_shell[0], "<v10_shell_adaptive>", "exec")
         self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.press('enter')", cmd_shell[0])
-        self.assertIn("_zw['wait'](3.000, 12, 6, 0.16)", cmd_shell[0])
+        self.assertIn("_zw['wait'](3.000, 12, 6, 0.10)", cmd_shell[0])
 
         # 2. Chained wait after GUI app launch uses stricter window threshold (min_diff=180)
         cmd_gui, _ = compile_desktop_steps(
@@ -1062,7 +1062,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
             ]
         )
         compile(cmd_gui[0], "<v10_gui_adaptive>", "exec")
-        self.assertIn("_zw['wait'](4.000, 180, 16, 0.35)", cmd_gui[0])
+        self.assertIn("_zw['wait'](4.000, 180, 16, 0.28)", cmd_gui[0])
 
         # 3. Chained wait after UI click uses ui_click threshold (min_diff=24) and snaps before click
         cmd_click, _ = compile_desktop_steps(
@@ -1073,7 +1073,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
         )
         compile(cmd_click[0], "<v10_click_adaptive>", "exec")
         self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.click(", cmd_click[0])
-        self.assertIn("_zw['wait'](2.500, 24, 8, 0.22)", cmd_click[0])
+        self.assertIn("_zw['wait'](2.500, 24, 8, 0.16)", cmd_click[0])
 
         # 4. Standalone long wait supports up to 60s (clamped at 60.0s, not 15.0s!)
         long_wait, _ = compile_desktop_steps([{"action": "wait", "ms": 45000}])
@@ -1184,15 +1184,15 @@ class TestAgentEndToEndMock(unittest.TestCase):
         )
         compile(heredoc_cmds[0], "<v10p1_heredoc>", "exec")
         self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.press('enter')", heredoc_cmds[0])
-        self.assertIn("_zw['wait'](3.500, 12, 6, 0.16)", heredoc_cmds[0])
+        self.assertIn("_zw['wait'](3.500, 12, 6, 0.10)", heredoc_cmds[0])
 
         # 2. Single-line python command auto-attaches 2.5s adaptive wait; fast shell cmd gets 1.5s; tiny cell value gets none
         py_cmds, _ = compile_desktop_steps([{"action": "type", "text": "python3 /tmp/check.py", "submit": True}])
         compile(py_cmds[0], "<v10p1_py>", "exec")
-        self.assertIn("_zw['wait'](2.500, 12, 6, 0.16)", py_cmds[0])
+        self.assertIn("_zw['wait'](2.500, 12, 6, 0.10)", py_cmds[0])
 
         ls_cmds, _ = compile_desktop_steps([{"action": "type", "text": "ls -la", "submit": True}])
-        self.assertIn("_zw['wait'](1.500, 12, 6, 0.16)", ls_cmds[0])
+        self.assertIn("_zw['wait'](1.500, 12, 6, 0.10)", ls_cmds[0])
 
         cell_cmds, _ = compile_desktop_steps([{"action": "type", "text": "42", "submit": True}])
         self.assertNotIn("_zw['wait']", cell_cmds[0])
@@ -1227,6 +1227,63 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertEqual(obs2["screenshot"], good_png)
         with self.assertRaises(RuntimeError):
             wrapped.step("pyautogui.press('enter')")
+
+    def test_v11_full_max_dim_and_jpeg_quality_cli_flags(self) -> None:
+        args = runner_mod.parse_args(["--full_max_dim", "1440", "--jpeg_quality", "72"])
+        self.assertEqual(args.full_max_dim, 1440)
+        self.assertEqual(args.jpeg_quality, 72)
+
+        seen_sizes: list[tuple[int, int]] = []
+
+        def fake_client(body: dict[str, Any]) -> dict[str, Any]:
+            for p in body["messages"][-1]["content"]:
+                if isinstance(p, dict) and p.get("type") == "image_url":
+                    du = p["image_url"]["url"]
+                    im = Image.open(io.BytesIO(base64.b64decode(du.split(",", 1)[1])))
+                    seen_sizes.append(im.size)
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "v11_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "",
+                                                "note": "Done",
+                                                "steps": [{"action": "press", "text": "enter"}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            full_max_dim=1440,
+            full_jpeg_quality=72,
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_client,
+            ocr_engine=_FakeOCR([]),
+        )
+        agent.predict("Quick test", {"screenshot": _make_png(1920, 1080)})
+        self.assertEqual(seen_sizes, [(1440, 810)])
+        self.assertEqual((agent.screen_width, agent.screen_height), (1920, 1080))
+        self.assertIn("NEVER kill or close the pre-launched Chrome", SYSTEM_PROMPT_LINUX_GUI)
+        self.assertIn("Output ZERO prose before tool calls", SYSTEM_PROMPT_LINUX_GUI)
 
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
