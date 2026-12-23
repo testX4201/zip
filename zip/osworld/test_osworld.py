@@ -800,20 +800,22 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertIn("15 steps remaining", user_crit)
 
     def test_v8_turbo_clipboard_paste_and_resilient_env_wrapper(self) -> None:
-        # Short single-line ASCII uses zero-delay xdotool (no clipboard churn)
+        # Tiny single-line ASCII (<= 12 chars) uses xdotool --delay 2 (no clipboard churn)
         short_cmds, _ = compile_desktop_steps([{"action": "type", "text": "ls -la", "submit": True}])
         self.assertEqual(len(short_cmds), 1)
         compile(short_cmds[0], "<short_type>", "exec")
         self.assertTrue(short_cmds[0].startswith("pyautogui.PAUSE = 0.01;"))
-        self.assertIn("--delay', '0'", short_cmds[0])
-        self.assertNotIn("getwindowclassname", short_cmds[0])
+        self.assertIn("--delay', '2'", short_cmds[0])
+        self.assertNotIn("WM_CLASS", short_cmds[0])
 
-        # Long/multiline script uses instant X11 clipboard paste with terminal Ctrl+Shift+V routing
+        # Normal/long/multiline script uses instant X11 clipboard paste with Ubuntu WM_CLASS + /proc/comm terminal routing
         long_cmds, _ = compile_desktop_steps(
             [{"action": "type", "text": "cat > /tmp/run.py <<'EOF'\nprint('hi')\nEOF", "submit": True}]
         )
         compile(long_cmds[0], "<long_paste>", "exec")
-        self.assertIn("getwindowclassname", long_cmds[0])
+        self.assertNotIn("getwindowclassname", long_cmds[0])
+        self.assertIn("WM_CLASS", long_cmds[0])
+        self.assertIn("/proc/", long_cmds[0])
         self.assertIn("pyautogui.hotkey('ctrl', 'shift', 'v')", long_cmds[0])
         self.assertIn("pyautogui.hotkey('ctrl', 'v')", long_cmds[0])
         self.assertIn("pyautogui.press('enter')", long_cmds[0])

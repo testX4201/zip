@@ -491,7 +491,9 @@ def _worker_loop(
         elif args.provider_name == "docker":
             _install_docker_resource_patch(args)
 
-        raw_env = DesktopEnv(
+        import inspect
+
+        env_kwargs: dict[str, Any] = dict(
             path_to_vm=args.path_to_vm,
             action_space="pyautogui",
             provider_name=args.provider_name,
@@ -506,6 +508,11 @@ def _worker_loop(
             force_disable_vnc=not args.enable_vnc,
             force_disable_recording=not args.enable_recording,
         )
+        req_disk = _parse_gb(args.docker_disk_size)
+        if req_disk > 32 and "volume_size" in inspect.signature(DesktopEnv.__init__).parameters:
+            env_kwargs["volume_size"] = req_disk
+
+        raw_env = DesktopEnv(**env_kwargs)
         env = _ResilientEnvWrapper(raw_env, logger=worker_log)
         active_environments.append(raw_env)
 

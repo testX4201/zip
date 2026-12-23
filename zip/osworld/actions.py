@@ -409,19 +409,21 @@ def _compile_pyautogui_ascii_line(line: str) -> list[str]:
 def _compile_type_text(text: str) -> str:
     """Compile text typing fast, losslessly, and without hanging on Linux X11 (Terminal & GUI apps).
 
-    - Short single-line ASCII (<= 48 chars, no newlines/tabs): uses `xdotool type --clearmodifiers
-      --delay 0 -- <text>` (~12ms, zero clipboard side-effects, works identically in terminals,
+    - Tiny single-line ASCII (<= 12 chars, no newlines/tabs): uses `xdotool type --clearmodifiers
+      --delay 2 -- <text>` (~25ms, zero clipboard side-effects, works identically in terminals,
       browsers, password prompts, and dialogs).
-    - Long (> 48 chars), multiline, or Unicode text: uses instant X11 clipboard paste (`xclip` or
-      `xsel` with DEVNULL so OSWorld's `/execute` pipe never hangs) and automatically selects
-      `Ctrl+Shift+V` when a terminal emulator is focused vs `Ctrl+V` for GUI apps (~40ms even for
-      a 40-line script — 100x+ faster than keystroke-by-keystroke typing and prevents open heredocs).
-    - Falls back cleanly to zero-delay `xdotool type` per line, then `<`-safe `pyautogui.write`.
+    - Normal/long (> 12 chars), multiline, or Unicode text: uses instant X11 clipboard paste
+      (`xclip` or `xsel` with DEVNULL so OSWorld's `/execute` pipe never hangs) and detects
+      focused terminal emulators cleanly via `xprop -id <wid> WM_CLASS` + `/proc/<pid>/comm`
+      (Ubuntu 22.04 xdotool lacks `getwindowclassname`), routing `Ctrl+Shift+V` to terminals
+      and `Ctrl+V` to GUI apps (~80ms even for a 40-line script — 100x+ faster than keystroke
+      typing and prevents open heredocs or bash `^M` quoted-insert glitches).
+    - Falls back cleanly to `xdotool type --delay 2` per line, then `<`-safe `pyautogui.write`.
     """
     if not text:
         return "time.sleep(0.01)"
     is_ascii = all(32 <= ord(ch) <= 126 or ch in ("\n", "\t") for ch in text)
-    use_paste = (not is_ascii) or ("\n" in text) or ("\t" in text) or (len(text) > 48)
+    use_paste = (not is_ascii) or ("\n" in text) or ("\t" in text) or (len(text) > 12)
 
     fallback_exprs: list[str] = []
     if is_ascii:
@@ -445,7 +447,7 @@ def _compile_type_text(text: str) -> str:
 
     # Pure-expression runner (no top-level `import` statements, safe inside `;`-joined compound bursts)
     xdotool_lines_expr = (
-        "([(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '0', '--', _ln], "
+        "([(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '2', '--', _ln], "
         "stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=25, check=False) if _ln else None, "
         "(time.sleep(0.02), pyautogui.press('enter')) if _i + 1 < len(_txt.split('\\n')) else None) "
         "for _i, _ln in enumerate(_txt.split('\\n'))])"
@@ -456,20 +458,25 @@ def _compile_type_text(text: str) -> str:
             f"_txt = {text!r}; "
             "_sp = __import__('subprocess'); _sh = __import__('shutil'); "
             "_xd = _sh.which('xdotool'); "
-            f"(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '0', '--', _txt], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=15, check=False) if _xd else {fallback_tuple})"
+            f"(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '2', '--', _txt], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=15, check=False) if _xd else {fallback_tuple})"
         )
 
-    # Instant X11 clipboard paste with automatic terminal (Ctrl+Shift+V) vs GUI (Ctrl+V) routing
+    # Instant X11 clipboard paste with Ubuntu-compatible terminal detection (xprop WM_CLASS + /proc/<pid>/comm)
     return (
         f"_txt = {text!r}; "
-        "_sp = __import__('subprocess'); _sh = __import__('shutil'); "
-        "_xd = _sh.which('xdotool'); _xc = _sh.which('xclip'); _xs = _sh.which('xsel'); "
+        "_sp = __import__('subprocess'); _sh = __import__('shutil'); _os = __import__('os'); "
+        "_xd = _sh.which('xdotool'); _xp = _sh.which('xprop'); _xc = _sh.which('xclip'); _xs = _sh.which('xsel'); "
         "_cb_ok = ("
         "(_sp.run([_xc, '-selection', 'clipboard'], input=_txt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=3, check=False).returncode == 0) if _xc "
         "else ((_sp.run([_xs, '--clipboard', '--input'], input=_txt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=3, check=False).returncode == 0) if _xs else False)"
         "); "
-        "_wcls = (_sp.run([_xd, 'getactivewindow', 'getwindowclassname'], capture_output=True, text=True, timeout=2, check=False).stdout.strip().lower() if (_cb_ok and _xd) else ''); "
-        "_is_term = any(_k in _wcls for _k in ('terminal', 'xterm', 'urxvt', 'konsole', 'tilix', 'alacritty', 'kitty', 'terminator', 'wezterm')); "
+        "_wid = (_sp.run([_xd, 'getactivewindow'], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if (_cb_ok and _xd) else ''); "
+        "_wcls = (_sp.run([_xp, '-id', _wid, 'WM_CLASS'], capture_output=True, text=True, timeout=2, check=False).stdout.lower() if (_wid and _xp) else ''); "
+        "_wpid = (_sp.run([_xd, 'getwindowpid', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if (_wid and _xd) else ''); "
+        "_wcomm = (open(f'/proc/{_wpid}/comm', 'r').read().strip().lower() if (_wpid.isdigit() and _os.path.exists(f'/proc/{_wpid}/comm')) else ''); "
+        "_wname = (_sp.run([_xd, 'getwindowname', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.lower() if (_wid and _xd and not _wcls and not _wcomm) else ''); "
+        "_wsig = _wcls + ' ' + _wcomm + ' ' + _wname; "
+        "_is_term = any(_k in _wsig for _k in ('terminal', 'xterm', 'urxvt', 'konsole', 'tilix', 'alacritty', 'kitty', 'terminator', 'wezterm')); "
         "((pyautogui.hotkey('ctrl', 'shift', 'v') if _is_term else pyautogui.hotkey('ctrl', 'v')), time.sleep(0.08)) "
         f"if _cb_ok else ({xdotool_lines_expr} if _xd else {fallback_tuple})"
     )
