@@ -399,6 +399,7 @@ def _worker_loop(
             trace_file = os.path.join(example_result_dir, "zip_trace.jsonl")
             if os.path.exists(trace_file):
                 os.remove(trace_file)
+            agent.reset(runtime_logger=worker_log)
             agent.trace_path = trace_file
             t0 = time.perf_counter()
 
