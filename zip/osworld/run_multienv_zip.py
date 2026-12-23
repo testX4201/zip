@@ -117,14 +117,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model", type=str, default="")
     parser.add_argument(
         "--base_reasoning_effort",
-        choices=["none", "low", "medium", "high"],
-        default="low",
+        choices=["smart", "none", "low", "medium", "high"],
+        default="smart",
     )
     parser.add_argument("--max_tokens", type=int, default=4096)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--ocr_backend", choices=["auto", "rapidocr", "tesseract", "none"], default="auto")
-    parser.add_argument("--full_max_dim", type=int, default=1920)
-    parser.add_argument("--jpeg_quality", type=int, default=76)
+    parser.add_argument("--full_max_dim", type=int, default=1440)
+    parser.add_argument("--jpeg_quality", type=int, default=74)
+    parser.add_argument("--enable_delta_vision", action="store_true", default=False)
+    parser.add_argument("--enable_speculative_branching", action="store_true", default=False)
     parser.add_argument("--disable_macro_planner", action="store_true", default=False)
     parser.add_argument("--disable_verify_before_done", action="store_true", default=False)
 
@@ -543,6 +545,8 @@ def _worker_loop(
             max_steps=args.max_steps,
             enable_macro_planner=not args.disable_macro_planner,
             enable_verify_before_done=not args.disable_verify_before_done,
+            enable_delta_vision=args.enable_delta_vision,
+            enable_speculative_branching=args.enable_speculative_branching,
             ocr_backend=args.ocr_backend,
             full_max_dim=args.full_max_dim,
             full_jpeg_quality=args.jpeg_quality,

@@ -210,7 +210,7 @@ class ZipOSWorldAgent:
         base_url: str = DEFAULT_FIREWORKS_BASE_URL,
         screen_width: int = 1920,
         screen_height: int = 1080,
-        base_reasoning_effort: str = "low",
+        base_reasoning_effort: str = "smart",
         max_tokens: int = 4096,
         temperature: float = 0.0,
         max_internal_subturns: int = 6,
@@ -223,8 +223,8 @@ class ZipOSWorldAgent:
         enable_llm_compaction: bool = True,
         enable_ocr_digests: bool = False,
         enable_verify_before_done: bool = True,
-        enable_delta_vision: bool = True,
-        enable_speculative_branching: bool = True,
+        enable_delta_vision: bool = False,
+        enable_speculative_branching: bool = False,
         milestone_interval: int = 30,
         ocr_backend: str = "auto",
         full_max_dim: int = 1920,
@@ -310,6 +310,7 @@ class ZipOSWorldAgent:
         self._last_image_url: Optional[str] = None
         self._last_action_mutated: bool = False
         self._last_action_mechanical: bool = False
+        self._last_action_analytical: bool = False
         self._requested_next_effort: Optional[str] = None
         self._last_click_pt: Optional[tuple[float, float]] = None
         self._recent_clicks: list[tuple[float, float]] = []
@@ -685,6 +686,7 @@ class ZipOSWorldAgent:
         major_screen_change: bool = False,
         after_compaction: bool = False,
         mechanical_reflex: bool = False,
+        analytical_turn: bool = False,
         requested_effort: Optional[str] = None,
     ) -> str:
         if force_none:
@@ -708,11 +710,17 @@ class ZipOSWorldAgent:
             or (just_used_roi and self._stagnant_streak >= 1)
         ):
             return "medium"
-        if just_used_roi and self.base_reasoning_effort == "none":
+        if just_used_roi and self.base_reasoning_effort in ("none", "smart"):
             return "low"
         if requested_effort in ("none", "low", "medium"):
             return requested_effort
         if mechanical_reflex and self._stagnant_streak == 0 and self._error_streak == 0:
+            return "none"
+        # Smart Dual-Process mode (v13): System-1 'none' (~1.3s) on UI/nav/clicks,
+        # automatic 'low' (~2.1s) on initial recon & analytical script/data output turns!
+        if self.base_reasoning_effort == "smart":
+            if self.step_count in (2, 3) or analytical_turn:
+                return "low"
             return "none"
         # Protect Turn 1 (step_count == 2, first turn after Turn-0 macro/init) when base='none'
         if self.base_reasoning_effort == "none" and self.step_count == 2:
@@ -945,6 +953,7 @@ class ZipOSWorldAgent:
         budget_turn = False
         major_screen_change = False
         mechanical_reflex = False
+        analytical_turn = False
         requested_effort = self._requested_next_effort
         self._requested_next_effort = None
         if not self.messages:
@@ -981,6 +990,7 @@ class ZipOSWorldAgent:
             )
             major_screen_change = diff_ratio >= 0.45
             mechanical_reflex = bool(self._last_action_mechanical)
+            analytical_turn = bool(self._last_action_analytical)
             stagnation_note, stagnation_roi = self._build_stagnation_feedback(cur_png, cur_img, diff_ratio)
             macro_plan = self._collect_macro_plan(timeout_s=0.05)
             self._trace(
@@ -1165,6 +1175,7 @@ class ZipOSWorldAgent:
                 major_screen_change=major_screen_change,
                 after_compaction=after_compaction,
                 mechanical_reflex=mechanical_reflex,
+                analytical_turn=analytical_turn,
                 requested_effort=requested_effort,
             )
             just_used_roi = False
@@ -1176,6 +1187,7 @@ class ZipOSWorldAgent:
             major_screen_change = False
             after_compaction = False
             mechanical_reflex = False
+            analytical_turn = False
             requested_effort = None
 
             eff_max_tokens = (
@@ -1333,6 +1345,17 @@ class ZipOSWorldAgent:
                             return raw_k in _NAV_KEYS
                         return False
                     self._last_action_mechanical = all(_is_mechanical_step(s) for s in steps)
+                    # Analytical turn trigger for v13 'smart' dual-process routing:
+                    # submitting a non-trivial script/command (>14 chars or multiline) means the
+                    # NEXT screenshot will contain computed data/errors worth 'low' reasoning.
+                    def _is_analytical_step(s: Any) -> bool:
+                        if not isinstance(s, dict):
+                            return False
+                        if str(s.get("action", "")).lower() != "type" or s.get("submit") is not True:
+                            return False
+                        txt = str(s.get("text") or "").strip()
+                        return ("\n" in txt) or (len(txt) >= 14)
+                    self._last_action_analytical = any(_is_analytical_step(s) for s in steps)
                     req_eff = str(args.get("next_effort") or "").strip().lower()
                     self._requested_next_effort = req_eff if req_eff in ("none", "low", "medium") else None
                     click_step = next(

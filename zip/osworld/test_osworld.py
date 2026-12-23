@@ -825,6 +825,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
         agent_eff = ZipOSWorldAgent(
             model="test-model",
             api_key="test-key",
+            base_reasoning_effort="low",
             enable_macro_planner=False,
             enable_ocr_digests=False,
             ocr_engine=_FakeOCR([]),
@@ -1282,7 +1283,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
         agent.predict("Quick test", {"screenshot": _make_png(1920, 1080)})
         self.assertEqual(seen_sizes, [(1440, 810)])
         self.assertEqual((agent.screen_width, agent.screen_height), (1920, 1080))
-        self.assertIn("NEVER kill or close the pre-launched Chrome", SYSTEM_PROMPT_LINUX_GUI)
+        self.assertIn("NEVER kill, close, or restart the pre-launched Chrome", SYSTEM_PROMPT_LINUX_GUI)
         self.assertIn("Output ZERO prose before tool calls", SYSTEM_PROMPT_LINUX_GUI)
 
     def test_v12_delta_vision_guarded_chaining_and_speculative_branching(self) -> None:
@@ -1441,6 +1442,69 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertEqual(agent.stats["speculative_hits"], 1)
         self.assertIn("[Speculative hit]", resp2)
         self.assertIn("pyautogui.hotkey('alt', 'f4')", acts2[0])
+
+    def test_v13_smart_dual_process_routing_and_safe_defaults(self) -> None:
+        # 1. Verify v13 safe defaults (smart effort, 1440p, delta & spec opt-in off by default)
+        args = runner_mod.parse_args([])
+        self.assertEqual(args.base_reasoning_effort, "smart")
+        self.assertEqual(args.full_max_dim, 1440)
+        self.assertFalse(args.enable_delta_vision)
+        self.assertFalse(args.enable_speculative_branching)
+
+        # 2. Verify 'smart' mode: Turn 0 -> medium, Turn 1-2 -> low, pure UI clicks -> none,
+        #    submitting a non-trivial script/command -> next turn gets 'low', pre-DONE -> high!
+        effs: list[str] = []
+        plan = [
+            [{"action": "click", "x": 100, "y": 100}],                                         # step 1 (Turn 0) -> medium
+            [{"action": "click", "x": 200, "y": 200}],                                         # step 2 (Turn 1) -> low
+            [{"action": "click", "x": 300, "y": 300}],                                         # step 3 (Turn 2) -> low
+            [{"action": "type", "text": "python3 /tmp/calc.py", "submit": True}],              # step 4 (after click) -> none
+            [{"action": "click", "x": 400, "y": 400}],                                         # step 5 (after python3 submit!) -> low
+            [{"action": "press", "text": "pagedown"}],                                         # step 6 (after click) -> none
+        ]
+
+        def fake_smart(body: dict[str, Any]) -> dict[str, Any]:
+            idx = len(effs)
+            effs.append(body.get("reasoning_effort", ""))
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"s_{idx}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {"current_screen_facts": "", "note": f"s{idx}", "steps": plan[idx]}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            base_reasoning_effort="smart",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_smart,
+            ocr_engine=_FakeOCR([]),
+        )
+        self.assertFalse(agent.enable_delta_vision)
+        self.assertFalse(agent.enable_speculative_branching)
+        for i in range(len(plan)):
+            png = _make_png(640, 360, bg=(10 + i * 35, 25, 40), box=(i * 70, 20, i * 70 + 100, 140))
+            agent.predict("Solve task", {"screenshot": png})
+        self.assertEqual(effs, ["medium", "low", "low", "none", "low", "none"])
 
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
