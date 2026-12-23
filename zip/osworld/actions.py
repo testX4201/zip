@@ -467,7 +467,12 @@ def _compile_type_text(text: str) -> str:
     # Instant X11 clipboard paste with Ubuntu-compatible terminal detection (xprop WM_CLASS + /proc/<pid>/comm)
     # Detect terminal BEFORE loading clipboard so multiline heredocs pasted into Bash always end with '\n'
     # and scale post-paste settle with length so GNOME Terminal finishes echoing 1-3KB scripts before Enter.
-    paste_settle = min(0.65, 0.12 + len(text) / 4500.0)
+    # Give multiline heredoc bracketed-pastes a slightly wider settle cushion so GNOME Terminal
+    # finishes echoing EOF before Enter submits, while keeping single-line pastes ultra-fast.
+    if "\n" in text:
+        paste_settle = min(0.85, 0.18 + len(text) / 3200.0)
+    else:
+        paste_settle = min(0.65, 0.12 + len(text) / 4500.0)
     return (
         f"_txt = {text!r}; "
         "_sp = __import__('subprocess'); _sh = __import__('shutil'); _os = __import__('os'); "

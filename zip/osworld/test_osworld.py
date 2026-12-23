@@ -1452,24 +1452,29 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertFalse(args.enable_delta_vision)
         self.assertFalse(args.enable_speculative_branching)
 
-        # 2. Verify v14 'smart' mode: Turn 0 -> medium, Turn 1-2 -> low, pure UI clicks -> none,
-        #    GUI filename / preview '&' / simple shell 'cp'/'ls' -> none,
-        #    actual analytical script ('python3 ...') -> next turn gets 'low'!
+        # 2. Verify v15 'smart' mode: Turn 0 -> medium, Turn 1-2 -> low, small-diff GUI clicks/filenames/previews -> none,
+        #    actual analytical script ('python3 ...') -> next turn ALWAYS gets 'low' even if next_effort='none'!,
+        #    large new GUI screen transition (>=12% diff, non-mechanical) -> 'low', mechanical pagedown -> 'none'!
         effs: list[str] = []
         plan = [
-            [{"action": "click", "x": 100, "y": 100}],                                         # step 1 (Turn 0) -> medium
-            [{"action": "click", "x": 200, "y": 200}],                                         # step 2 (Turn 1) -> low
-            [{"action": "click", "x": 300, "y": 300}],                                         # step 3 (Turn 2) -> low
-            [{"action": "type", "text": "Reimbursement_Checklist_Completed.docx", "submit": True}],  # step 4 (after click) -> none
-            [{"action": "type", "text": "eog /tmp/out.png >/dev/null 2>&1 &", "submit": True}],      # step 5 (after filename submit!) -> none
-            [{"action": "type", "text": "python3 /tmp/calc.py", "submit": True}],                    # step 6 (after preview '&') -> none
-            [{"action": "click", "x": 400, "y": 400}],                                               # step 7 (after python3 submit!) -> low
-            [{"action": "press", "text": "pagedown"}],                                               # step 8 (after click) -> none
+            ({"steps": [{"action": "click", "x": 100, "y": 100}]}),                                                         # s1 (Turn 0) -> medium
+            ({"steps": [{"action": "click", "x": 200, "y": 200}]}),                                                         # s2 (Turn 1) -> low
+            ({"steps": [{"action": "click", "x": 300, "y": 300}]}),                                                         # s3 (Turn 2) -> low
+            ({"steps": [{"action": "type", "text": "Reimbursement_Checklist_Completed.docx", "submit": True}]}),             # s4 (small diff) -> none
+            ({"steps": [{"action": "type", "text": "eog /tmp/out.png >/dev/null 2>&1 &", "submit": True}]}),                 # s5 (small diff after filename) -> none
+            ({"steps": [{"action": "type", "text": "python3 /tmp/calc.py", "submit": True}], "next_effort": "none"}),        # s6 (small diff after preview '&') -> none
+            ({"steps": [{"action": "click", "x": 400, "y": 400}]}),                                                         # s7 (after python3 submit, EVEN WITH next_effort='none'!) -> low
+            ({"steps": [{"action": "press", "text": "pagedown"}]}),                                                         # s8 (big new screen transition diff>=0.12 after click!) -> low
+            ({"steps": [{"action": "click", "x": 500, "y": 500}]}),                                                         # s9 (after pagedown mechanical reflex, even with big diff!) -> none
         ]
 
         def fake_smart(body: dict[str, Any]) -> dict[str, Any]:
             idx = len(effs)
             effs.append(body.get("reasoning_effort", ""))
+            spec = plan[idx]
+            payload: dict[str, Any] = {"current_screen_facts": "", "note": f"s{idx}", "steps": spec["steps"]}
+            if "next_effort" in spec:
+                payload["next_effort"] = spec["next_effort"]
             return {
                 "choices": [
                     {
@@ -1483,9 +1488,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
                                     "type": "function",
                                     "function": {
                                         "name": "desktop",
-                                        "arguments": json.dumps(
-                                            {"current_screen_facts": "", "note": f"s{idx}", "steps": plan[idx]}
-                                        ),
+                                        "arguments": json.dumps(payload),
                                     },
                                 }
                             ],
@@ -1507,10 +1510,63 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertEqual(agent.compact_keep_recent, 200)
         self.assertFalse(agent.enable_delta_vision)
         self.assertFalse(agent.enable_speculative_branching)
+        # Frames 0..6 change only a small box (<12% diff); frames 7 & 8 flip full background (>=12% diff)
         for i in range(len(plan)):
-            png = _make_png(640, 360, bg=(10 + i * 35, 25, 40), box=(i * 70, 20, i * 70 + 100, 140))
-            agent.predict("Solve task", {"screenshot": png})
-        self.assertEqual(effs, ["medium", "low", "low", "none", "none", "none", "low", "none"])
+            if i < 7:
+                png = _make_png(640, 360, bg=(20, 25, 40), box=(i * 40, 20, i * 40 + 60, 80))
+            elif i == 7:
+                png = _make_png(640, 360, bg=(200, 210, 220), box=(10, 10, 80, 80))
+            else:
+                png = _make_png(640, 360, bg=(30, 120, 40), box=(10, 10, 80, 80))
+            agent.predict("Save exactly to /home/user/Desktop/form-8843.pdf", {"screenshot": png})
+        self.assertEqual(effs, ["medium", "low", "low", "none", "none", "none", "low", "low", "none"])
+
+        # 3. Verify Pre-DONE verification gate embeds verbatim original instruction to prevent output-contract mismatches
+        finish_calls = [0]
+        seen_tool_texts: list[str] = []
+
+        def fake_finish(body: dict[str, Any]) -> dict[str, Any]:
+            for m in body.get("messages", []):
+                if m.get("role") == "tool" and "ORIGINAL INSTRUCTION" in str(m.get("content", "")):
+                    seen_tool_texts.append(str(m["content"]))
+            finish_calls[0] += 1
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"fin_{finish_calls[0]}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "finish",
+                                        "arguments": json.dumps({"status": "done", "summary": "Done"}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent_fin = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_finish,
+            ocr_engine=_FakeOCR([]),
+        )
+        _, acts = agent_fin.predict(
+            "Modify /home/user/Desktop/form-8843.pdf in place without renaming.",
+            {"screenshot": _make_png(320, 180)},
+        )
+        self.assertEqual(acts, ["DONE"])
+        self.assertTrue(seen_tool_texts)
+        self.assertIn("/home/user/Desktop/form-8843.pdf", seen_tool_texts[0])
 
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

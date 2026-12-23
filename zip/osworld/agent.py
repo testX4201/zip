@@ -684,6 +684,7 @@ class ZipOSWorldAgent:
         treadmill_turn: bool = False,
         budget_turn: bool = False,
         major_screen_change: bool = False,
+        screen_transition: bool = False,
         after_compaction: bool = False,
         mechanical_reflex: bool = False,
         analytical_turn: bool = False,
@@ -712,15 +713,29 @@ class ZipOSWorldAgent:
             return "medium"
         if just_used_roi and self.base_reasoning_effort in ("none", "smart"):
             return "low"
-        if requested_effort in ("none", "low", "medium"):
+        # Honor upward effort requests immediately
+        if requested_effort in ("low", "medium"):
             return requested_effort
-        if mechanical_reflex and self._stagnant_streak == 0 and self._error_streak == 0:
-            return "none"
-        # Smart Dual-Process mode (v13): System-1 'none' (~1.3s) on UI/nav/clicks,
-        # automatic 'low' (~2.1s) on initial recon & analytical script/data output turns!
+        # Smart Dual-Process mode (v15): NEVER let a casual next_effort='none' override
+        # initial recon (Turn 1-2) or analytical script/data output turns; keep mechanical
+        # reflexes, explicit non-analytical next_effort='none', and small incremental UI
+        # steps (<12% diff) at System-1 'none', while meaningful new UI screens/dialogs
+        # (>=12% diff) get 'low' reasoning (+0.4s) so pure-GUI tasks never starve.
         if self.base_reasoning_effort == "smart":
-            if self.step_count in (2, 3) or analytical_turn:
+            if analytical_turn:
                 return "low"
+            if mechanical_reflex and self._stagnant_streak == 0 and self._error_streak == 0:
+                return "none"
+            if self.step_count in (2, 3):
+                return "low"
+            if requested_effort == "none":
+                return "none"
+            if screen_transition:
+                return "low"
+            return "none"
+        if requested_effort == "none":
+            return "none"
+        if mechanical_reflex and self._stagnant_streak == 0 and self._error_streak == 0:
             return "none"
         # Protect Turn 1 (step_count == 2, first turn after Turn-0 macro/init) when base='none'
         if self.base_reasoning_effort == "none" and self.step_count == 2:
@@ -952,6 +967,7 @@ class ZipOSWorldAgent:
         had_treadmill = False
         budget_turn = False
         major_screen_change = False
+        screen_transition = False
         mechanical_reflex = False
         analytical_turn = False
         requested_effort = self._requested_next_effort
@@ -989,6 +1005,7 @@ class ZipOSWorldAgent:
                 else frame_diff_ratio(self._prev_img if self._prev_img is not None else self._prev_png, cur_img)
             )
             major_screen_change = diff_ratio >= 0.45
+            screen_transition = diff_ratio >= 0.12
             mechanical_reflex = bool(self._last_action_mechanical)
             analytical_turn = bool(self._last_action_analytical)
             stagnation_note, stagnation_roi = self._build_stagnation_feedback(cur_png, cur_img, diff_ratio)
@@ -1055,8 +1072,9 @@ class ZipOSWorldAgent:
                     budget_turn = True
                     note_parts.append(
                         f"[CRITICAL DEADLINE — only {rem} steps remaining out of {self.max_steps}] "
-                        "Do NOT start new exploratory scripts or multi-step visual previews. Write/commit ALL completed work to the exact required target filenames/locations NOW, "
-                        "save open apps, run one quick verification, and call finish(status='done') — never leave completed work stranded in temporary/draft files."
+                        "Do NOT start new exploratory scripts or multi-step visual previews. Write/commit ALL completed work to the EXACT required target filenames/paths named in the original Instruction NOW "
+                        "(if you created filled_*/draft_*/*_v2 copies, overwrite the EXACT requested target files so originals are NOT left blank!), "
+                        "save open apps, run one quick verification, and call finish(status='done')."
                     )
             if self.memory and (
                 self._memory_dirty
@@ -1173,6 +1191,7 @@ class ZipOSWorldAgent:
                 treadmill_turn=treadmill_turn,
                 budget_turn=budget_turn,
                 major_screen_change=major_screen_change,
+                screen_transition=screen_transition,
                 after_compaction=after_compaction,
                 mechanical_reflex=mechanical_reflex,
                 analytical_turn=analytical_turn,
@@ -1185,6 +1204,7 @@ class ZipOSWorldAgent:
             treadmill_turn = False
             budget_turn = False
             major_screen_change = False
+            screen_transition = False
             after_compaction = False
             mechanical_reflex = False
             analytical_turn = False
@@ -1462,17 +1482,19 @@ class ZipOSWorldAgent:
                     ):
                         self._done_verified_step = self.step_count
                         verifying_done = True
+                        orig_req = (self.instruction or "").strip()[:1500]
                         self.messages.append(
                             {
                                 "role": "tool",
                                 "tool_call_id": tc_id,
                                 "content": (
-                                    "[Final verification check] Before emitting DONE, audit every single requirement in the original Instruction: "
-                                    "(1) Are ALL sub-parts, counts, exact values, formatting, and edge cases verified against actual observed output? "
-                                    "(2) Did you use the exact requested native method/filter/formula/app feature (NOT a pixel-only workaround or hardcoded substitute)? "
-                                    "(3) Do all required output files exist at their EXACT requested target paths/filenames (NOT left in draft/filled/tmp copies), non-empty, and explicitly saved (no `*` marker or open Save dialog)? "
-                                    "(4) If you edited images, slides, PDFs, or spreadsheets, have you visually verified the full rendered result covers the intended canvas/layout cleanly? "
-                                    "If ANYTHING is missing or uncertain, perform the corrective desktop action now; otherwise call finish(status='done') again."
+                                    "[Final verification check] Before emitting DONE, compare what actually exists on disk/screen right now word-for-word against the ORIGINAL INSTRUCTION below:\n"
+                                    f"--- ORIGINAL INSTRUCTION ---\n{orig_req}\n--- END ORIGINAL INSTRUCTION ---\n"
+                                    "(1) EXACT TARGET PATHS & IN-PLACE CONTRACT: Check EVERY filename/path required above. If you saved work into temporary/renamed copies (e.g. filled_*, draft_*, *_v2, *_completed, /tmp/*) while leaving original target files unmodified/blank, STOP and overwrite/save the EXACT requested target files now!\n"
+                                    "(2) COMPLETENESS & PRECISION: Are ALL sub-parts, counts, exact values, formulas, formatting, and edge cases verified against actual observed output?\n"
+                                    "(3) NATIVE METHOD & CLEAN SAVE: Did you use the exact requested native method/app feature (no pixel-only workaround), and are all modified files non-empty and explicitly saved (no `*` marker or open Save dialog)?\n"
+                                    "(4) VISUAL CHECK: For images, slides, PDFs, or spreadsheets, is the final rendered result visually verified?\n"
+                                    "If ANYTHING is missing, misnamed, or uncertain, perform the corrective desktop action now; otherwise call finish(status='done') again."
                                 ),
                             }
                         )
