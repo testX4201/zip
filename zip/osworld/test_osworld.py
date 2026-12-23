@@ -1568,6 +1568,31 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertTrue(seen_tool_texts)
         self.assertIn("/home/user/Desktop/form-8843.pdf", seen_tool_texts[0])
 
+        # 4. Verify QuotaExhaustedError fail-fast on HTTP 429 usage_limit_reached (zero retry storm!)
+        from osworld.agent import QuotaExhaustedError, _post_chat_completions
+
+        calls = [0]
+
+        class _FakeResp:
+            status_code = 429
+            text = '{"error":{"code":"usage_limit_reached","message":"Your Nexus plan rolling 5-hour usage cap has been reached."}}'
+
+        class _FakeSess:
+            def post(self, *_a: Any, **_kw: Any) -> Any:
+                calls[0] += 1
+                return _FakeResp()
+
+        with self.assertRaises(QuotaExhaustedError):
+            _post_chat_completions(
+                endpoint="https://example.invalid/v1/chat/completions",
+                api_key="test",
+                body={"model": "m", "messages": []},
+                max_retries=4,
+                session=_FakeSess(),
+            )
+        self.assertEqual(calls[0], 1)
+        self.assertEqual(agent.prune_trigger_images, 5)
+
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             meta_path = os.path.join(tmp, "meta.json")

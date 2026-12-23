@@ -36,6 +36,7 @@ from osworld.agent import (  # noqa: E402
     DEFAULT_DEEPSEEK_BASE_URL,
     DEFAULT_FIREWORKS_BASE_URL,
     DEFAULT_FIREWORKS_MODEL,
+    QuotaExhaustedError,
     ZipOSWorldAgent,
 )
 
@@ -563,9 +564,13 @@ def _worker_loop(
             trace_file = os.path.join(example_result_dir, "zip_trace.jsonl")
             if os.path.exists(trace_file):
                 os.remove(trace_file)
+            stale_err = os.path.join(example_result_dir, "error.txt")
+            if os.path.exists(stale_err):
+                os.remove(stale_err)
             agent.reset(runtime_logger=worker_log)
             agent.trace_path = trace_file
             t0 = time.perf_counter()
+            quota_hit = False
 
             try:
                 config_file = resolve_task_json_path(
@@ -598,6 +603,23 @@ def _worker_loop(
                     example_result_dir,
                     shared_scores,
                 )
+            except QuotaExhaustedError as exc:
+                quota_hit = True
+                worker_log.error(
+                    "[%s] Stopping worker cleanly on API usage cap during %s/%s (queued tasks preserved for resume): %s",
+                    current_process().name,
+                    domain,
+                    example_id,
+                    exc,
+                )
+                with open(os.path.join(example_result_dir, "error.txt"), "w", encoding="utf-8") as f:
+                    f.write(f"{exc}\n")
+                # Drain remaining queue items cleanly so sibling workers also exit instead of thrashing 429s
+                while True:
+                    try:
+                        task_queue.get_nowait()
+                    except Exception:
+                        break
             except Exception as exc:
                 import traceback
 
@@ -612,14 +634,17 @@ def _worker_loop(
                 with open(os.path.join(example_result_dir, "error.txt"), "w", encoding="utf-8") as f:
                     f.write(f"{exc}\n\n{traceback.format_exc()}")
             finally:
-                usage = agent.usage_summary()
-                usage["wall_seconds"] = round(time.perf_counter() - t0, 2)
-                with open(
-                    os.path.join(example_result_dir, "zip_usage.json"),
-                    "w",
-                    encoding="utf-8",
-                ) as f:
-                    json.dump(usage, f, indent=2)
+                if not quota_hit:
+                    usage = agent.usage_summary()
+                    usage["wall_seconds"] = round(time.perf_counter() - t0, 2)
+                    with open(
+                        os.path.join(example_result_dir, "zip_usage.json"),
+                        "w",
+                        encoding="utf-8",
+                    ) as f:
+                        json.dump(usage, f, indent=2)
+            if quota_hit:
+                break
     finally:
         if env is not None:
             try:

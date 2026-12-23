@@ -82,6 +82,23 @@ class LLMAPIError(RuntimeError):
     """Raised when the chat completions endpoint fails after retries."""
 
 
+class QuotaExhaustedError(LLMAPIError):
+    """Raised immediately on hard rolling usage-cap / quota HTTP 429s so queues fail-fast cleanly."""
+
+
+def _is_hard_quota_429(err_body: str) -> bool:
+    low = (err_body or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "usage_limit_reached",
+            "usage cap has been reached",
+            "insufficient_quota",
+            "rolling 5-hour",
+        )
+    )
+
+
 def _resolve_chat_endpoint(base_url: str) -> str:
     clean = base_url.rstrip("/")
     if clean.endswith("/chat/completions"):
@@ -136,6 +153,8 @@ def _post_chat_completions(
                     if logger:
                         logger.warning("API rejected reasoning_effort; retrying without it.")
                     continue
+                if resp.status_code == 429 and _is_hard_quota_429(err_body):
+                    raise QuotaExhaustedError(f"HTTP 429 quota exhausted from {endpoint}: {err_body}")
                 last_err = LLMAPIError(f"HTTP {resp.status_code} from {endpoint}: {err_body}")
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
                     backoff = min(20.0, 1.5 * (2**attempt))
@@ -178,6 +197,8 @@ def _post_chat_completions(
                 if logger:
                     logger.warning("API rejected reasoning_effort; retrying without it.")
                 continue
+            if exc.code == 429 and _is_hard_quota_429(err_body):
+                raise QuotaExhaustedError(f"HTTP 429 quota exhausted from {endpoint}: {err_body}") from exc
             last_err = LLMAPIError(f"HTTP {exc.code} from {endpoint}: {err_body}")
             if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
                 backoff = min(20.0, 1.5 * (2**attempt))
@@ -215,7 +236,7 @@ class ZipOSWorldAgent:
         temperature: float = 0.0,
         max_internal_subturns: int = 6,
         keep_full_images: int = 2,
-        prune_trigger_images: int = 8,
+        prune_trigger_images: int = 5,
         compact_at_messages: int = 440,
         compact_keep_recent: int = 200,
         max_steps: int = 500,
