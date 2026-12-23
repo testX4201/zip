@@ -378,24 +378,53 @@ class ZipOSWorldAgent:
                 parts.append(a)
         return ", ".join(parts)
 
-    def _build_stagnation_feedback(self, cur_png: bytes, diff_ratio: float) -> str:
+    def _build_stagnation_feedback(
+        self, cur_png: bytes, diff_ratio: float
+    ) -> tuple[str, Optional[dict[str, Any]]]:
         notes: list[str] = []
+        stagnation_roi: Optional[dict[str, Any]] = None
+
+        # Clear click-loop memory when the screen genuinely transitioned (e.g. new window/page)
+        if diff_ratio >= 0.20:
+            self._recent_clicks.clear()
+
         if self._last_action_mutated and diff_ratio < 0.0035:
             self._stagnant_streak += 1
             self.stats["stagnation_events"] += 1
             self._had_error = True
             notes.append(
                 f"[Stagnation detected] Screen barely changed after your previous action (diff={diff_ratio:.4f}). "
-                "Do NOT repeat the same click blindly — call vision(action='roi', ...) around your target to check exact yellow axis coordinates, "
-                "or try a keyboard shortcut / alternate UI control."
+                "Do NOT repeat the same click blindly — inspect the zoomed red-crosshair ROI below (showing where your last click landed) "
+                "or use keyboard shortcuts / an alternate UI control."
             )
             if self._last_click_pt is not None:
                 cx, cy = self._last_click_pt
-                rx = max(0, min(560, int(round(cx - 220))))
-                ry = max(0, min(560, int(round(cy - 220))))
+                rx = max(0, min(700, int(round(cx - 150))))
+                ry = max(0, min(700, int(round(cy - 150))))
+                roi_box = {"x": rx, "y": ry, "w": 300, "h": 300}
+                try:
+                    roi_res = crop_roi_with_grid(
+                        cur_png,
+                        roi_box,
+                        max_dim=896,
+                        mark_point=(cx, cy),
+                    )
+                    stagnation_roi = {
+                        "data_url": roi_res["data_url"],
+                        "note": (
+                            f"Auto-zoom around your missed click ({int(round(cx))}, {int(round(cy))}) marked by a RED crosshair. "
+                            + roi_res["note"]
+                        ),
+                    }
+                    self.stats["roi_calls"] += 1
+                except Exception:
+                    stagnation_roi = None
+
+                ocr_rx = max(0, min(560, int(round(cx - 220))))
+                ocr_ry = max(0, min(560, int(round(cy - 220))))
                 labels = self._ocr.recognize(
                     cur_png,
-                    roi={"x": rx, "y": ry, "w": 440, "h": 440},
+                    roi={"x": ocr_rx, "y": ocr_ry, "w": 440, "h": 440},
                     near=(cx, cy),
                     limit=24,
                 )
@@ -417,11 +446,11 @@ class ZipOSWorldAgent:
             if near_hits >= 2:
                 self._had_error = True
                 notes.append(
-                    f"[Loop guard] You clicked near ({int(round(cx))}, {int(round(cy))}) {near_hits + 1} times recently. "
-                    "Zoom in with vision(action='roi') or change strategy."
+                    f"[Loop guard] You clicked near ({int(round(cx))}, {int(round(cy))}) {near_hits + 1} times recently on the same screen. "
+                    "Use the exact coordinates from the zoomed ROI/OCR or try a keyboard shortcut instead."
                 )
 
-        return "\n".join(notes)
+        return "\n".join(notes), stagnation_roi
 
     def _execute_host_tool(
         self,
@@ -536,12 +565,12 @@ class ZipOSWorldAgent:
             if self.task_current_date:
                 header_lines.insert(0, f"Current date: {self.task_current_date}")
             header_lines.append(f"Screen resolution: {sw}x{sh} (use 0..1000 global coordinates from yellow ticks).")
-            header_lines.append(SCREEN_NOTE)
             self.messages.append(
                 {
                     "role": "user",
                     "content": [
                         {"type": "text", "text": "\n\n".join(header_lines)},
+                        {"type": "text", "text": SCREEN_NOTE},
                         {"type": "image_url", "image_url": {"url": data_url}},
                     ],
                 }
@@ -549,7 +578,7 @@ class ZipOSWorldAgent:
             self._launch_macro_planner(instruction, data_url)
         else:
             diff_ratio = frame_diff_ratio(self._prev_png, cur_png)
-            stagnation_note = self._build_stagnation_feedback(cur_png, diff_ratio)
+            stagnation_note, stagnation_roi = self._build_stagnation_feedback(cur_png, diff_ratio)
             macro_plan = self._collect_macro_plan(timeout_s=0.05)
             self._trace(
                 "obs",
@@ -559,6 +588,7 @@ class ZipOSWorldAgent:
                     "stagnant_streak": self._stagnant_streak,
                     "error_streak": self._error_streak,
                     "has_stagnation_note": bool(stagnation_note),
+                    "has_stagnation_roi": bool(stagnation_roi),
                     "has_macro_plan": bool(macro_plan),
                     "has_user_response": bool(user_response),
                 },
@@ -575,16 +605,14 @@ class ZipOSWorldAgent:
                 note_parts.append(
                     f"[Memory reminder] {json.dumps(self.memory, ensure_ascii=False)[:800]}"
                 )
-            note_parts.append(SCREEN_NOTE)
-            self.messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "\n\n".join(note_parts)},
-                        {"type": "image_url", "image_url": {"url": data_url}},
-                    ],
-                }
-            )
+            content_parts: list[dict[str, Any]] = [
+                {"type": "text", "text": "\n\n".join(note_parts) + "\n\n" + SCREEN_NOTE},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ]
+            if stagnation_roi is not None:
+                content_parts.append({"type": "text", "text": stagnation_roi["note"]})
+                content_parts.append({"type": "image_url", "image_url": {"url": stagnation_roi["data_url"]}})
+            self.messages.append({"role": "user", "content": content_parts})
 
         self._prev_png = cur_png
         self.step_count += 1
@@ -625,7 +653,9 @@ class ZipOSWorldAgent:
             if self.temperature > 0.0:
                 body["temperature"] = self.temperature
 
+            t_api = time.perf_counter()
             resp = self._call_llm(body)
+            api_ms = int(round((time.perf_counter() - t_api) * 1000))
             choice = (resp.get("choices") or [{}])[0]
             msg = choice.get("message") or {}
             finish_reason = choice.get("finish_reason")
@@ -865,6 +895,7 @@ class ZipOSWorldAgent:
                     {
                         "subturn": subturn,
                         "effort": effort,
+                        "api_ms": api_ms,
                         "finish_reason": finish_reason,
                         "tool_names": [str((tc.get("function") or {}).get("name", "")) for tc in tool_calls],
                         "actions": emitted_actions,

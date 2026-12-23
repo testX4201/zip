@@ -20,6 +20,7 @@ if _ZIP_PARENT not in sys.path:
 
 from osworld import (  # noqa: E402
     ROI_NOTE_PREFIX,
+    SCREEN_NOTE,
     SYSTEM_PROMPT_LINUX_GUI,
     ActionCompilationError,
     HostOCR,
@@ -105,13 +106,29 @@ class TestActions(unittest.TestCase):
         c = cmds_ascii[0]
         self.assertIn("pyautogui.click(x=384, y=324)", c)
         self.assertIn("pyautogui.hotkey('ctrl', 'a')", c)
-        self.assertIn("pyautogui.write('hello', interval=0.01)", c)
+        self.assertIn("pyautogui.write('hello', interval=0.002)", c)
         self.assertIn("pyautogui.press('enter')", c)
-        self.assertIn("pyautogui.write('world', interval=0.01)", c)
+        self.assertIn("pyautogui.write('world', interval=0.002)", c)
 
         cmds_uni = compile_desktop_step({"action": "type", "text": "café — 東京"})
         self.assertIn("xclip", cmds_uni[0])
+        self.assertNotIn("import subprocess", cmds_uni[0])
         self.assertIn("pyautogui.hotkey('ctrl', 'v')", cmds_uni[0])
+
+    def test_compound_batch_single_env_step_and_trailing_wait_trim(self) -> None:
+        cmds, _ = compile_desktop_steps(
+            [
+                {"action": "click", "x": 200, "y": 300},
+                {"action": "wait", "ms": 200},
+                {"action": "type", "text": "abc", "submit": True},
+                {"action": "wait", "ms": 400},  # redundant trailing <=500ms wait trimmed
+            ]
+        )
+        self.assertEqual(len(cmds), 1)
+        self.assertIn("pyautogui.click(x=384, y=324", cmds[0])
+        self.assertIn("time.sleep(0.200)", cmds[0])
+        self.assertIn("pyautogui.write('abc', interval=0.002)", cmds[0])
+        self.assertNotIn("time.sleep(0.400)", cmds[0])
 
     def test_drag_draw_and_mash_dedupe(self) -> None:
         drag_cmds = compile_desktop_step({"action": "drag", "x": 100, "y": 200, "x2": 500, "y2": 600})
@@ -180,7 +197,7 @@ class TestVisionAndCompaction(unittest.TestCase):
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "Instruction: Complete 100 steps."},
+                    {"type": "text", "text": "Instruction: Complete 100 steps.\n\n" + SCREEN_NOTE},
                     {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAA"}},
                 ],
             },
@@ -232,6 +249,9 @@ class TestVisionAndCompaction(unittest.TestCase):
                 self.assertIn(m["tool_call_id"], valid_ids)
 
         prune_old_images(messages, keep_full=2)
+        # Regression check for Batch 1 Bug #1: messages[1] MUST retain the verbatim Instruction even when SCREEN_NOTE was present!
+        msg1_text = " ".join(p.get("text", "") for p in messages[1]["content"] if isinstance(p, dict))
+        self.assertIn("Instruction: Complete 100 steps.", msg1_text)
         remaining_imgs = sum(
             sum(1 for p in m["content"] if isinstance(p, dict) and p.get("type") == "image_url")
             for m in messages
@@ -391,12 +411,12 @@ class TestAgentEndToEndMock(unittest.TestCase):
         png_a = _make_png(1920, 1080, bg=(25, 25, 25))
         png_b = _make_png(1920, 1080, bg=(25, 25, 25), box=(200, 200, 1400, 800))
 
-        # Step 1: internal ROI + memory -> emits desktop burst in 1 OSWorld step
+        # Step 1: internal ROI + memory -> emits ONE compound desktop command in 1 OSWorld step!
         resp1, acts1 = agent.predict("Save hello to save.txt", {"screenshot": png_a})
         self.assertIn("Click input", resp1)
-        self.assertEqual(len(acts1), 2)
+        self.assertEqual(len(acts1), 1)
         self.assertIn("pyautogui.click(x=192, y=54", acts1[0])
-        self.assertIn("pyautogui.write('hello'", acts1[1])
+        self.assertIn("pyautogui.write('hello'", acts1[0])
         self.assertEqual(agent.memory.get("target"), "save.txt")
         self.assertEqual(agent.stats["roi_calls"], 1)
         # Verify task_current_date was injected into Turn 0
@@ -405,15 +425,16 @@ class TestAgentEndToEndMock(unittest.TestCase):
         tool_names = {t["function"]["name"] for t in build_gui_tools()}
         self.assertEqual(tool_names, {"desktop", "vision", "memory", "reason", "finish", "ask_user"})
 
-        # Step 2: identical screenshot triggers stagnation + OCR injection + medium reasoning, emits ask_user
+        # Step 2: identical screenshot triggers stagnation + auto-ROI red crosshair + OCR injection
         resp2, acts2 = agent.predict("Save hello to save.txt", {"screenshot": png_a})
         self.assertEqual(acts2, [])
         self.assertEqual(resp2, "Which folder should I export to?")
         self.assertEqual(agent.stats["stagnation_events"], 1)
-        # Check stagnation + OCR made it into the prompt sent to LLM
-        last_user_before_ask = [m for m in calls[2]["messages"] if m["role"] == "user"][-1]["content"][0]["text"]
-        self.assertIn("Stagnation detected", last_user_before_ask)
-        self.assertIn("File", last_user_before_ask)
+        self.assertEqual(agent.stats["roi_calls"], 2)
+        last_user_msg = [m for m in calls[2]["messages"] if m["role"] == "user"][-1]["content"]
+        self.assertIn("Stagnation detected", last_user_msg[0]["text"])
+        self.assertIn("File", last_user_msg[0]["text"])
+        self.assertTrue(any("RED crosshair" in str(p.get("text", "")) for p in last_user_msg if isinstance(p, dict)))
 
         # Step 3: changed screenshot + user_response -> verify gate fires once -> emits ["DONE"]
         resp3, acts3 = agent.predict(
@@ -422,6 +443,11 @@ class TestAgentEndToEndMock(unittest.TestCase):
         )
         self.assertEqual(acts3, ["DONE"])
         self.assertIn("Verified saved", resp3)
+        # CRITICAL REGRESSION CHECK: Original instruction in messages[1] MUST NEVER be wiped by prune_old_images!
+        init_texts = " ".join(
+            p.get("text", "") for p in agent.messages[1]["content"] if isinstance(p, dict)
+        )
+        self.assertIn("Save hello to save.txt", init_texts)
         usage = agent.usage_summary()
         self.assertEqual(usage["env_steps"], 3)
         self.assertGreater(usage["cache_hit_rate"], 0.0)

@@ -393,11 +393,11 @@ def _wrap_modifiers(cmd: str, modifiers: Any) -> str:
 
 
 def _compile_type_text(text: str) -> str:
-    """Compile text typing safely for both ASCII and non-ASCII/multiline strings on Linux X11."""
+    """Compile text typing safely and fast for ASCII and non-ASCII/multiline strings on Linux X11."""
     if not text:
         return "time.sleep(0.01)"
     is_ascii = all(32 <= ord(ch) <= 126 or ch in ("\n", "\t") for ch in text)
-    if is_ascii and len(text) <= 240:
+    if is_ascii and len(text) <= 400:
         # Split on newlines and tabs so pyautogui.write doesn't stumble on Enter/Tab in X11 apps
         lines = text.split("\n")
         parts: list[str] = []
@@ -410,21 +410,20 @@ def _compile_type_text(text: str) -> str:
                     if s_idx > 0:
                         parts.append("pyautogui.press('tab')")
                     if seg:
-                        parts.append(f"pyautogui.write({seg!r}, interval=0.01)")
+                        parts.append(f"pyautogui.write({seg!r}, interval=0.002)")
             elif line:
-                parts.append(f"pyautogui.write({line!r}, interval=0.01)")
+                parts.append(f"pyautogui.write({line!r}, interval=0.002)")
         return "; ".join(parts) if parts else "time.sleep(0.01)"
 
-    # Non-ASCII or very long text: copy into X11 clipboard via xclip/xsel and press Ctrl+V
-    # (pure X11 GUI paste, matching standard OSWorld GUI-only agents, with pyautogui fallback)
+    # Non-ASCII or very long text: expression-safe X11 clipboard paste (no `import` statements,
+    # so it composes cleanly inside a single compound `;`-joined pyautogui batch).
     return (
-        "import subprocess as _sp, shutil as _sh; "
         f"_txt = {text!r}; "
-        "_ok = False; "
+        "_sp = __import__('subprocess'); _sh = __import__('shutil'); "
         "_xc = _sh.which('xclip'); _xs = _sh.which('xsel'); "
         "_ok = (_sp.run([_xc, '-selection', 'clipboard'], input=_txt.encode('utf-8'), check=False).returncode == 0) if _xc "
         "else ((_sp.run([_xs, '--clipboard', '--input'], input=_txt.encode('utf-8'), check=False).returncode == 0) if _xs else False); "
-        "pyautogui.hotkey('ctrl', 'v') if _ok else pyautogui.write(_txt.encode('ascii', 'ignore').decode('ascii'), interval=0.008)"
+        "pyautogui.hotkey('ctrl', 'v') if _ok else pyautogui.write(_txt.encode('ascii', 'ignore').decode('ascii'), interval=0.002)"
     )
 
 
@@ -740,8 +739,13 @@ def compile_desktop_steps(
     *,
     width: int = 1920,
     height: int = 1080,
+    compound: bool = True,
 ) -> tuple[list[str], bool]:
     """Validate and compile 1..12 Zip desktop steps into OSWorld pyautogui commands.
+
+    When `compound=True` (default), joins the entire batch into ONE compound semicolon-separated
+    Python command string so OSWorld executes the whole burst in ONE `env.step()` HTTP/screenshot
+    round-trip (~3-4x faster wall time and half the step budget).
 
     Returns (commands, deduped_mash).
     """
@@ -775,7 +779,23 @@ def compile_desktop_steps(
             deduped.append(s)
         cleaned = deduped
 
+    # Drop redundant tiny trailing wait (<= 500ms) when preceded by real GUI actions
+    # because OSWorld's post-action sleep + screenshot capture already provides settle time.
+    if (
+        len(cleaned) >= 2
+        and isinstance(cleaned[-1], dict)
+        and str(cleaned[-1].get("action", "")).lower() == "wait"
+    ):
+        raw_ms = cleaned[-1].get("ms", cleaned[-1].get("duration_ms", 1000))
+        try:
+            if float(raw_ms) <= 500.0:
+                cleaned = cleaned[:-1]
+        except (TypeError, ValueError):
+            pass
+
     commands: list[str] = []
     for step in cleaned:
         commands.extend(compile_desktop_step(step, width=width, height=height))
+    if compound and len(commands) > 1:
+        return ["; ".join(commands)], deduped_mash
     return commands, deduped_mash

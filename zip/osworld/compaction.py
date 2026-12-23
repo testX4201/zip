@@ -46,7 +46,8 @@ def prune_old_images(
     cap_imgs = max(max_images, newest_img_count)
     removed = 0
 
-    for msg in reversed(messages):
+    for idx in range(len(messages) - 1, -1, -1):
+        msg = messages[idx]
         content = msg.get("content")
         if not isinstance(content, list):
             continue
@@ -59,15 +60,21 @@ def prune_old_images(
             continue
         kept_parts = [p for p in content if not (isinstance(p, dict) and p.get("type") == "image_url")]
         removed += cnt
-        if not kept_parts or (
+        # NEVER overwrite messages[1] (original task instruction) or any message carrying real
+        # instruction/user/macro/stagnation text! Only replace pure boilerplate image-caption parts.
+        if idx <= 1:
+            msg["content"] = kept_parts if kept_parts else [{"type": "text", "text": "[initial screenshot omitted]"}]
+            continue
+        only_boilerplate = not kept_parts or (
             len(kept_parts) == 1
             and isinstance(kept_parts[0], dict)
             and isinstance(kept_parts[0].get("text"), str)
             and (
-                SCREEN_NOTE in kept_parts[0]["text"]
-                or ROI_NOTE_PREFIX in kept_parts[0]["text"]
+                kept_parts[0]["text"].strip() == SCREEN_NOTE
+                or kept_parts[0]["text"].strip().startswith(ROI_NOTE_PREFIX)
             )
-        ):
+        )
+        if only_boilerplate:
             msg["content"] = [{"type": "text", "text": "[earlier screenshot omitted]"}]
         else:
             msg["content"] = kept_parts

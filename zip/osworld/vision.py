@@ -224,8 +224,13 @@ def crop_roi_with_grid(
     max_dim: int = 1152,
     quality: int = 88,
     grid: bool = True,
+    mark_point: Optional[tuple[float, float]] = None,
 ) -> dict[str, Any]:
-    """Crop a 0..1000 ROI from the raw screenshot, upscale crisply, and draw GLOBAL ticks."""
+    """Crop a 0..1000 ROI from the raw screenshot, upscale crisply, and draw GLOBAL ticks.
+
+    If `mark_point=(gx, gy)` is given (in global 0..1000 coordinates), draws a crisp red
+    crosshair showing where the previous click landed so stagnation misses self-correct in 1 step.
+    """
     raw = open_screenshot_bytes(png_bytes)
     w, h = raw.size
     clamped = clamp_roi(roi)
@@ -247,6 +252,20 @@ def crop_roi_with_grid(
     target_dim = min(max_dim, max(crop.size) * 4)
     zoomed = _resize_max_dim(crop, max_dim=max(256, target_dim), upscale=True)
     annotated = annotate_coordinate_grid(zoomed, roi=exact_roi) if grid else zoomed
+    if mark_point is not None and exact_roi["w"] > 0 and exact_roi["h"] > 0:
+        mx, my = float(mark_point[0]), float(mark_point[1])
+        if (
+            exact_roi["x"] <= mx <= exact_roi["x"] + exact_roi["w"]
+            and exact_roi["y"] <= my <= exact_roi["y"] + exact_roi["h"]
+        ):
+            aw, ah = annotated.size
+            cx = int(round(((mx - exact_roi["x"]) / exact_roi["w"]) * aw))
+            cy = int(round(((my - exact_roi["y"]) / exact_roi["h"]) * ah))
+            draw = ImageDraw.Draw(annotated)
+            r = max(10, min(20, int(round(min(aw, ah) * 0.03))))
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(255, 48, 48), width=3)
+            draw.line([cx - r - 6, cy, cx + r + 6, cy], fill=(255, 48, 48), width=2)
+            draw.line([cx, cy - r - 6, cx, cy + r + 6], fill=(255, 48, 48), width=2)
     return {
         "data_url": _encode_jpeg_data_url(annotated, quality=quality),
         "roi": exact_roi,
