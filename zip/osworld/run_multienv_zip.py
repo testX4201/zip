@@ -113,7 +113,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--base_reasoning_effort",
         choices=["none", "low", "medium", "high"],
-        default="low",
+        default="medium",
     )
     parser.add_argument("--max_tokens", type=int, default=4096)
     parser.add_argument("--temperature", type=float, default=0.0)

@@ -101,17 +101,22 @@ class TestActions(unittest.TestCase):
 
     def test_type_ascii_multiline_and_unicode(self) -> None:
         cmds_ascii = compile_desktop_step(
-            {"action": "type", "x": 200, "y": 300, "text": "hello\nworld", "replace": True, "submit": True}
+            {"action": "type", "x": 200, "y": 300, "text": "cat <<'EOF'\nhello < world\nEOF", "replace": True, "submit": True}
         )
         c = cmds_ascii[0]
+        # Every compiled command MUST be syntactically valid Python!
+        compile(c, "<ascii_type>", "exec")
         self.assertIn("pyautogui.click(x=384, y=324)", c)
         self.assertIn("pyautogui.hotkey('ctrl', 'a')", c)
-        self.assertIn("pyautogui.write('hello', interval=0.002)", c)
+        self.assertIn("xdotool", c)
+        self.assertIn("DEVNULL", c)
+        self.assertIn("pyautogui.hotkey('shift', ',')", c)
         self.assertIn("pyautogui.press('enter')", c)
-        self.assertIn("pyautogui.write('world', interval=0.002)", c)
 
         cmds_uni = compile_desktop_step({"action": "type", "text": "café — 東京"})
-        self.assertIn("xclip", cmds_uni[0])
+        compile(cmds_uni[0], "<uni_type>", "exec")
+        self.assertIn("xdotool", cmds_uni[0])
+        self.assertIn("DEVNULL", cmds_uni[0])
         self.assertNotIn("import subprocess", cmds_uni[0])
         self.assertIn("pyautogui.hotkey('ctrl', 'v')", cmds_uni[0])
 
@@ -120,14 +125,15 @@ class TestActions(unittest.TestCase):
             [
                 {"action": "click", "x": 200, "y": 300},
                 {"action": "wait", "ms": 200},
-                {"action": "type", "text": "abc", "submit": True},
+                {"action": "type", "text": "abc < def", "submit": True},
                 {"action": "wait", "ms": 400},  # redundant trailing <=500ms wait trimmed
             ]
         )
         self.assertEqual(len(cmds), 1)
+        compile(cmds[0], "<compound_batch>", "exec")
         self.assertIn("pyautogui.click(x=384, y=324", cmds[0])
         self.assertIn("time.sleep(0.200)", cmds[0])
-        self.assertIn("pyautogui.write('abc', interval=0.002)", cmds[0])
+        self.assertIn("pyautogui.write('abc ', interval=0.008)", cmds[0])
         self.assertNotIn("time.sleep(0.400)", cmds[0])
 
     def test_drag_draw_and_mash_dedupe(self) -> None:
@@ -232,11 +238,18 @@ class TestVisionAndCompaction(unittest.TestCase):
             )
 
         mem = {"output_file": "/home/user/report.xlsx", "rows_done": "28/30"}
-        compacted = compact_trajectory(messages, mem, max_messages=44, keep_recent=20)
+        compacted = compact_trajectory(
+            messages,
+            mem,
+            max_messages=44,
+            keep_recent=20,
+            summarizer_fn=lambda _p, _n, _m: "- Extracted facts: fyp25012 on May 12 Room 302",
+        )
         self.assertTrue(compacted)
         self.assertEqual(messages[0]["role"], "system")
         self.assertEqual(messages[2]["role"], "user")
         self.assertIn("[Compacted trajectory ledger]", messages[2]["content"])
+        self.assertIn("fyp25012", messages[2]["content"])
         self.assertIn("/home/user/report.xlsx", messages[2]["content"])
 
         # Verify ZERO orphaned role="tool" messages
@@ -402,6 +415,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
             model="test-model",
             api_key="test-key",
             enable_macro_planner=False,
+            enable_llm_compaction=False,
             enable_verify_before_done=True,
             client_fn=fake_client,
             ocr_engine=_FakeOCR([{"text": "File", "x": 42, "y": 24, "w": 30, "h": 14}]),

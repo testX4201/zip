@@ -392,38 +392,69 @@ def _wrap_modifiers(cmd: str, modifiers: Any) -> str:
     return "; ".join([*downs, cmd, *ups])
 
 
+def _compile_pyautogui_ascii_line(line: str) -> list[str]:
+    """Fallback pure-pyautogui ASCII typing expressions preserving '<' on Linux X11."""
+    if "<" not in line:
+        return [f"pyautogui.write({line!r}, interval=0.008)"]
+    segs = line.split("<")
+    parts: list[str] = []
+    for idx, seg in enumerate(segs):
+        if idx > 0:
+            parts.append("pyautogui.hotkey('shift', ',')")
+        if seg:
+            parts.append(f"pyautogui.write({seg!r}, interval=0.008)")
+    return parts
+
+
 def _compile_type_text(text: str) -> str:
-    """Compile text typing safely and fast for ASCII and non-ASCII/multiline strings on Linux X11."""
+    """Compile text typing losslessly and without hanging on Linux X11 (Terminal & GUI apps).
+
+    Prefers `xdotool type --clearmodifiers --delay 4 -- <line>` when available in the guest VM
+    (types any ASCII symbols including `< > | ' " {} ~ $` and Unicode synchronously into ANY
+    focused X11 window without Ctrl+V vs Ctrl+Shift+V mismatch, and redirects stdout/stderr to
+    DEVNULL so OSWorld's `/execute` pipe can NEVER hang). Falls back cleanly to `<`-safe
+    `pyautogui.write(..., interval=0.008)` for ASCII or DEVNULL-safe `xclip`/`xsel` for Unicode.
+    """
     if not text:
         return "time.sleep(0.01)"
     is_ascii = all(32 <= ord(ch) <= 126 or ch in ("\n", "\t") for ch in text)
-    if is_ascii and len(text) <= 400:
-        # Split on newlines and tabs so pyautogui.write doesn't stumble on Enter/Tab in X11 apps
+
+    # Pure-expression runner (no top-level `import` statements, safe inside `;`-joined compound bursts)
+    if is_ascii:
+        fallback_exprs: list[str] = []
         lines = text.split("\n")
-        parts: list[str] = []
         for idx, line in enumerate(lines):
             if idx > 0:
-                parts.append("pyautogui.press('enter')")
+                fallback_exprs.append("pyautogui.press('enter')")
             if "\t" in line:
-                segs = line.split("\t")
-                for s_idx, seg in enumerate(segs):
+                for s_idx, seg in enumerate(line.split("\t")):
                     if s_idx > 0:
-                        parts.append("pyautogui.press('tab')")
+                        fallback_exprs.append("pyautogui.press('tab')")
                     if seg:
-                        parts.append(f"pyautogui.write({seg!r}, interval=0.002)")
+                        fallback_exprs.extend(_compile_pyautogui_ascii_line(seg))
             elif line:
-                parts.append(f"pyautogui.write({line!r}, interval=0.002)")
-        return "; ".join(parts) if parts else "time.sleep(0.01)"
+                fallback_exprs.extend(_compile_pyautogui_ascii_line(line))
+        fallback_tuple = "(" + ", ".join(fallback_exprs) + ",)" if fallback_exprs else "time.sleep(0.01)"
+        return (
+            f"_txt = {text!r}; "
+            "_sp = __import__('subprocess'); _sh = __import__('shutil'); "
+            "_xd = _sh.which('xdotool'); "
+            "([(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '4', '--', _ln], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=25, check=False) if _ln else None, pyautogui.press('enter') if _i + 1 < len(_txt.split('\\n')) else None) for _i, _ln in enumerate(_txt.split('\\n'))]) "
+            f"if _xd else {fallback_tuple}"
+        )
 
-    # Non-ASCII or very long text: expression-safe X11 clipboard paste (no `import` statements,
-    # so it composes cleanly inside a single compound `;`-joined pyautogui batch).
+    # Non-ASCII Unicode: prefer xdotool type, else DEVNULL-safe xclip/xsel + Ctrl+V
     return (
         f"_txt = {text!r}; "
         "_sp = __import__('subprocess'); _sh = __import__('shutil'); "
-        "_xc = _sh.which('xclip'); _xs = _sh.which('xsel'); "
-        "_ok = (_sp.run([_xc, '-selection', 'clipboard'], input=_txt.encode('utf-8'), check=False).returncode == 0) if _xc "
-        "else ((_sp.run([_xs, '--clipboard', '--input'], input=_txt.encode('utf-8'), check=False).returncode == 0) if _xs else False); "
-        "pyautogui.hotkey('ctrl', 'v') if _ok else pyautogui.write(_txt.encode('ascii', 'ignore').decode('ascii'), interval=0.002)"
+        "_xd = _sh.which('xdotool'); _xc = _sh.which('xclip'); _xs = _sh.which('xsel'); "
+        "([(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '4', '--', _ln], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=25, check=False) if _ln else None, pyautogui.press('enter') if _i + 1 < len(_txt.split('\\n')) else None) for _i, _ln in enumerate(_txt.split('\\n'))]) "
+        "if _xd else ("
+        "pyautogui.hotkey('ctrl', 'v') if ("
+        "(_sp.run([_xc, '-selection', 'clipboard'], input=_txt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=5, check=False).returncode == 0) if _xc "
+        "else ((_sp.run([_xs, '--clipboard', '--input'], input=_txt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=5, check=False).returncode == 0) if _xs else False)"
+        ") else pyautogui.write(_txt.encode('ascii', 'ignore').decode('ascii'), interval=0.008)"
+        ")"
     )
 
 

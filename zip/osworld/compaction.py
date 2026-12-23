@@ -89,7 +89,7 @@ def _summarize_message(msg: dict[str, Any]) -> str:
         parts: list[str] = []
         txt = (msg.get("content") or "").strip()
         if txt:
-            parts.append(txt[:160].replace("\n", " "))
+            parts.append(txt[:420].replace("\n", " "))
         for tc in tcs:
             fn = tc.get("function") or {}
             name = fn.get("name", "?")
@@ -109,7 +109,7 @@ def _summarize_message(msg: dict[str, Any]) -> str:
                     if a in ("click", "double_click", "right_click", "move") and s.get("x") is not None:
                         acts.append(f"{a}({s.get('x')},{s.get('y')})")
                     elif a == "type":
-                        acts.append(f"type({str(s.get('text', ''))[:24]!r})")
+                        acts.append(f"type({str(s.get('text', ''))[:40]!r})")
                     elif a == "press":
                         acts.append(f"press({s.get('text') or s.get('keys')})")
                     elif a == "drag":
@@ -125,11 +125,11 @@ def _summarize_message(msg: dict[str, Any]) -> str:
                     f"vision(roi {args.get('x')},{args.get('y')} {args.get('w')}x{args.get('h')})"
                 )
             elif name == "memory" and isinstance(args, dict):
-                parts.append(f"memory({args.get('action')} {args.get('key', '')})")
+                parts.append(f"memory({args.get('action')} {args.get('key', '')}={str(args.get('value', ''))[:120]})")
             elif name == "reason" and isinstance(args, dict):
-                parts.append(f"reason({str(args.get('question', ''))[:80]})")
+                parts.append(f"reason({str(args.get('question', ''))[:100]})")
             elif name == "ask_user" and isinstance(args, dict):
-                parts.append(f"ask_user({str(args.get('question', ''))[:80]})")
+                parts.append(f"ask_user({str(args.get('question', ''))[:100]})")
             elif name == "finish" and isinstance(args, dict):
                 parts.append(f"finish({args.get('status')})")
             else:
@@ -139,8 +139,10 @@ def _summarize_message(msg: dict[str, Any]) -> str:
     if role == "tool":
         txt = str(msg.get("content") or "").strip().replace("\n", " ")
         if "ERROR" in txt or "Loop guard" in txt or "Stagnation" in txt:
-            return "ERR/WARN: " + txt[:200]
-        return "OBS: " + txt[:120]
+            return "ERR/WARN: " + txt[:260]
+        if len(txt) > 160 and ("Saved memory" not in txt and "Dispatched" not in txt):
+            return "TOOL: " + txt[:420]
+        return "OBS: " + txt[:140]
 
     if role == "user":
         content = msg.get("content")
@@ -156,8 +158,15 @@ def _summarize_message(msg: dict[str, Any]) -> str:
             txt = ""
         if not txt or txt == "[earlier screenshot omitted]" or txt == SCREEN_NOTE:
             return ""
-        if "User response:" in txt or "Stagnation" in txt or "Loop guard" in txt or "Final verification" in txt:
-            return "NOTE: " + txt[:220]
+        if (
+            "User response:" in txt
+            or "Stagnation" in txt
+            or "Loop guard" in txt
+            or "Final verification" in txt
+            or "Background macro plan" in txt
+            or "Milestone check" in txt
+        ):
+            return "NOTE: " + txt[:360]
     return ""
 
 
@@ -165,10 +174,8 @@ def _find_clean_cut_index(messages: list[dict[str, Any]], target_idx: int) -> in
     """Find an index >= target_idx that starts on a clean turn boundary (never inside tool responses)."""
     n = len(messages)
     idx = max(2, min(n, target_idx))
-    # Advance past any dangling `tool` messages so we never orphan a tool response from its assistant call
     while idx < n and messages[idx].get("role") == "tool":
         idx += 1
-    # Prefer cutting right before an assistant message or a non-tool user turn
     while idx < n and messages[idx].get("role") not in ("user", "assistant"):
         idx += 1
     return idx
@@ -178,14 +185,19 @@ def compact_trajectory(
     messages: list[dict[str, Any]],
     memory: dict[str, str],
     *,
-    max_messages: int = 44,
-    keep_recent: int = 20,
-    max_ledger_lines: int = 60,
+    max_messages: int = 96,
+    keep_recent: int = 36,
+    max_ledger_lines: int = 80,
+    summarizer_fn: Any = None,
 ) -> bool:
     """Compact older middle messages into a single structured rolling ledger in-place.
 
+    When `summarizer_fn(prior_ledger_text, evicted_lines_text, memory)` is supplied, uses an
+    LLM call to distill concrete extracted facts (IDs, dates, times, file paths, completed edits,
+    errors learned, remaining checklist) instead of keeping only raw action titles.
+
     Guarantees:
-    - messages[0] (system) and messages[1] (initial instruction + macro plan) are never touched.
+    - messages[0] (system) and messages[1] (initial instruction) are never touched.
     - Never splits an assistant tool_calls message from its following role="tool" replies.
     - Embeds the current `memory` store so long-horizon facts never vanish.
     Returns True if compaction occurred.
@@ -193,7 +205,7 @@ def compact_trajectory(
     if len(messages) <= max_messages:
         return False
 
-    # Preserve existing ledger if messages[2] is already our compacted summary
+    prior_ledger = ""
     prior_lines: list[str] = []
     start_idx = 2
     if (
@@ -202,7 +214,8 @@ def compact_trajectory(
         and isinstance(messages[2].get("content"), str)
         and messages[2]["content"].startswith("[Compacted trajectory ledger]")
     ):
-        for ln in messages[2]["content"].splitlines()[1:]:
+        prior_ledger = messages[2]["content"]
+        for ln in prior_ledger.splitlines()[1:]:
             stripped = ln.strip()
             if stripped and not stripped.startswith("Current memory:") and not stripped.startswith("- "):
                 prior_lines.append(stripped)
@@ -221,16 +234,26 @@ def compact_trajectory(
         if line:
             new_lines.append(line)
 
-    merged = (prior_lines + new_lines)[-max_ledger_lines:]
+    llm_summary = ""
+    if callable(summarizer_fn) and new_lines:
+        try:
+            llm_summary = str(summarizer_fn(prior_ledger, "\n".join(new_lines), memory) or "").strip()
+        except Exception:
+            llm_summary = ""
+
     ledger_parts = ["[Compacted trajectory ledger]"]
-    if merged:
-        ledger_parts.extend(merged)
+    if llm_summary:
+        ledger_parts.append(llm_summary[:2800])
     else:
-        ledger_parts.append("(Earlier routine GUI actions completed.)")
+        merged = (prior_lines + new_lines)[-max_ledger_lines:]
+        if merged:
+            ledger_parts.extend(merged)
+        else:
+            ledger_parts.append("(Earlier routine GUI actions completed.)")
     if memory:
         ledger_parts.append("Current memory:")
-        for k, v in list(memory.items())[:24]:
-            ledger_parts.append(f"- {k}: {str(v)[:200]}")
+        for k, v in list(memory.items())[:30]:
+            ledger_parts.append(f"- {k}: {str(v)[:240]}")
 
     summary_msg = {"role": "user", "content": "\n".join(ledger_parts)}
     messages[2:cut_idx] = [summary_msg]

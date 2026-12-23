@@ -51,6 +51,14 @@ REASON_SYSTEM_PROMPT = (
     "Double-check constraints and edge cases. Keep the final answer direct and actionable."
 )
 
+COMPACT_SYSTEM_PROMPT = (
+    "You are Zip's Factual State Compactor for a long-horizon Ubuntu desktop agent. "
+    "Distill the prior ledger and newly evicted turns into a dense, lossless Working State Ledger (<=350 words) "
+    "using bullet sections: (1) Extracted Facts (exact names, IDs, dates, times, rooms, course codes, paths, numbers), "
+    "(2) Completed Edits/Outputs, (3) Dead Ends / Failed Commands (so they are never repeated), and (4) Concrete Next Step. "
+    "Never omit specific numbers, IDs, or filenames. No preamble."
+)
+
 
 class LLMAPIError(RuntimeError):
     """Raised when the chat completions endpoint fails after retries."""
@@ -136,15 +144,17 @@ class ZipOSWorldAgent:
         base_url: str = DEFAULT_FIREWORKS_BASE_URL,
         screen_width: int = 1920,
         screen_height: int = 1080,
-        base_reasoning_effort: str = "low",
+        base_reasoning_effort: str = "medium",
         max_tokens: int = 4096,
         temperature: float = 0.0,
         max_internal_subturns: int = 6,
-        keep_full_images: int = 2,
-        compact_at_messages: int = 44,
-        compact_keep_recent: int = 20,
+        keep_full_images: int = 4,
+        compact_at_messages: int = 96,
+        compact_keep_recent: int = 36,
         enable_macro_planner: bool = True,
+        enable_llm_compaction: bool = True,
         enable_verify_before_done: bool = True,
+        milestone_interval: int = 20,
         ocr_backend: str = "auto",
         full_max_dim: int = 1440,
         roi_max_dim: int = 1152,
@@ -172,7 +182,9 @@ class ZipOSWorldAgent:
         self.compact_at_messages = max(20, int(compact_at_messages))
         self.compact_keep_recent = max(10, int(compact_keep_recent))
         self.enable_macro_planner = bool(enable_macro_planner)
+        self.enable_llm_compaction = bool(enable_llm_compaction)
         self.enable_verify_before_done = bool(enable_verify_before_done)
+        self.milestone_interval = max(0, int(milestone_interval))
         self.full_max_dim = int(full_max_dim)
         self.roi_max_dim = int(roi_max_dim)
         self.timeout_s = float(timeout_s)
@@ -210,6 +222,8 @@ class ZipOSWorldAgent:
         self._last_action_mutated: bool = False
         self._last_click_pt: Optional[tuple[float, float]] = None
         self._recent_clicks: list[tuple[float, float]] = []
+        self._recent_action_sigs: list[str] = []
+        self._treadmill_warning: str = ""
         self._stagnant_streak: int = 0
         self._error_streak: int = 0
         self._had_error: bool = False
@@ -345,13 +359,53 @@ class ZipOSWorldAgent:
         self._macro_injected = True
         return plan.strip()
 
-    def _pick_reasoning_effort(self, *, just_used_roi: bool, verifying_done: bool, force_none: bool) -> str:
+    def _summarize_evicted_slice(
+        self, prior_ledger: str, new_lines_text: str, memory: dict[str, str]
+    ) -> str:
+        if not self.enable_llm_compaction:
+            return ""
+        if self._client_fn is None and not self.api_key:
+            return ""
+        parts = [f"Original task instruction:\n{self.instruction[:1200]}"]
+        if prior_ledger:
+            parts.append(f"Prior ledger:\n{prior_ledger[:2000]}")
+        parts.append(f"Newly evicted turns:\n{new_lines_text[:6000]}")
+        if memory:
+            parts.append(f"Current memory:\n{json.dumps(memory, ensure_ascii=False)[:1500]}")
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": COMPACT_SYSTEM_PROMPT},
+                {"role": "user", "content": "\n\n".join(parts)},
+            ],
+            "max_tokens": 1200,
+            "reasoning_effort": "low",
+            "stream": False,
+        }
+        try:
+            r = self._call_llm(body)
+            msg = (r.get("choices") or [{}])[0].get("message") or {}
+            txt = msg.get("content")
+            return txt.strip()[:2600] if isinstance(txt, str) else ""
+        except Exception as exc:
+            self._logger.debug("LLM compaction fallback: %s", exc)
+            return ""
+
+    def _pick_reasoning_effort(
+        self,
+        *,
+        just_used_roi: bool,
+        verifying_done: bool,
+        force_none: bool,
+        milestone_turn: bool = False,
+    ) -> str:
         if force_none:
             return "none"
-        if self._error_streak >= 2 or self._stagnant_streak >= 2:
+        if self._error_streak >= 2 or self._stagnant_streak >= 2 or bool(self._treadmill_warning):
             return "high"
         if (
             self.step_count == 0
+            or milestone_turn
             or just_used_roi
             or verifying_done
             or self._had_error
@@ -601,9 +655,19 @@ class ZipOSWorldAgent:
                 note_parts.append(f"[Background macro plan]\n{macro_plan}")
             if stagnation_note:
                 note_parts.append(stagnation_note)
-            if self.memory and self.step_count % 10 == 0:
+            if self._treadmill_warning:
+                note_parts.append(self._treadmill_warning)
+                self._treadmill_warning = ""
+            if self.milestone_interval > 0 and self.step_count > 0 and self.step_count % self.milestone_interval == 0:
                 note_parts.append(
-                    f"[Memory reminder] {json.dumps(self.memory, ensure_ascii=False)[:800]}"
+                    f"[Milestone check — step {self.step_count}] Pause and compare against the original Instruction: "
+                    "(1) What concrete outputs/edits are already saved vs still remaining? "
+                    "(2) If you have been exploring/re-reading files repeatedly, STOP reading, store all extracted facts in memory(set), "
+                    "call reason(effort='high') if constraint solving is needed, and execute the actual target changes now."
+                )
+            if self.memory:
+                note_parts.append(
+                    f"[Memory] {json.dumps(self.memory, ensure_ascii=False)[:1000]}"
                 )
             content_parts: list[dict[str, Any]] = [
                 {"type": "text", "text": "\n\n".join(note_parts) + "\n\n" + SCREEN_NOTE},
@@ -623,6 +687,7 @@ class ZipOSWorldAgent:
             self.memory,
             max_messages=self.compact_at_messages,
             keep_recent=self.compact_keep_recent,
+            summarizer_fn=self._summarize_evicted_slice if self.enable_llm_compaction else None,
         ):
             self.stats["compactions"] += 1
         prune_old_images(self.messages, keep_full=self.keep_full_images)
@@ -630,6 +695,11 @@ class ZipOSWorldAgent:
         just_used_roi = False
         verifying_done = False
         force_none = False
+        milestone_turn = (
+            self.milestone_interval > 0
+            and self.step_count > 1
+            and (self.step_count - 1) % self.milestone_interval == 0
+        )
         commentary_parts: list[str] = []
 
         for subturn in range(self.max_internal_subturns):
@@ -637,10 +707,12 @@ class ZipOSWorldAgent:
                 just_used_roi=just_used_roi,
                 verifying_done=verifying_done,
                 force_none=force_none,
+                milestone_turn=milestone_turn,
             )
             just_used_roi = False
             verifying_done = False
             force_none = False
+            milestone_turn = False
 
             body: dict[str, Any] = {
                 "model": self.model,
@@ -795,6 +867,23 @@ class ZipOSWorldAgent:
                     note_str = str(args.get("note") or "").strip()
                     if note_str:
                         commentary_parts.append(note_str)
+                    # Semantic treadmill detector: catch repeating exploration/file-reading commands
+                    sig = f"{note_str.lower()[:48]}|{summary_str.lower()[:64]}"
+                    self._recent_action_sigs.append(sig)
+                    if len(self._recent_action_sigs) > 12:
+                        self._recent_action_sigs.pop(0)
+                    read_like = sum(
+                        1
+                        for s_sig in self._recent_action_sigs[-8:]
+                        if any(tok in s_sig for tok in ("cat ", "ls ", "head ", "tail ", "sed ", "read ", "inspect ", "dump ", "list "))
+                    )
+                    exact_dups = self._recent_action_sigs.count(sig)
+                    if exact_dups >= 3 or read_like >= 7:
+                        self._treadmill_warning = (
+                            "[Treadmill guard] You have repeated very similar exploration/read commands many times in a row. "
+                            "STOP re-reading! Save what you already know into memory(set), call reason(effort='high') to synthesize your exact plan, "
+                            "and immediately switch to modifying the target app/file/calendar!"
+                        )
                     tool_msg = f"Dispatched {len(cmds)} GUI action(s): {summary_str}."
                     if deduped:
                         tool_msg += " (Collapsed repeated clicks at the same spot.)"
