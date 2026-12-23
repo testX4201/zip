@@ -33,6 +33,7 @@ from .vision import (
     encode_full_frame,
     frame_diff_ratio,
     local_patch_diff_ratio,
+    open_screenshot_bytes,
 )
 
 DEFAULT_FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference/v1"
@@ -158,7 +159,7 @@ class ZipOSWorldAgent:
         enable_llm_compaction: bool = True,
         enable_ocr_digests: bool = False,
         enable_verify_before_done: bool = True,
-        milestone_interval: int = 15,
+        milestone_interval: int = 30,
         ocr_backend: str = "auto",
         full_max_dim: int = 1920,
         roi_max_dim: int = 1280,
@@ -233,6 +234,7 @@ class ZipOSWorldAgent:
         self.step_count: int = 0
         self.instruction: str = ""
         self._prev_png: Optional[bytes] = None
+        self._prev_img: Any = None
         self._last_image_url: Optional[str] = None
         self._last_action_mutated: bool = False
         self._last_click_pt: Optional[tuple[float, float]] = None
@@ -466,20 +468,21 @@ class ZipOSWorldAgent:
         if force_none:
             return "none"
         if (
-            self._error_streak >= 1
-            or self._stagnant_streak >= 1
+            self._error_streak >= 2
+            or self._stagnant_streak >= 3
             or verifying_done
             or treadmill_turn
             or budget_turn
         ):
             return "high"
         if (
-            self.step_count <= 2
+            self.step_count == 0
             or milestone_turn
             or major_screen_change
             or just_used_roi
             or after_compaction
-            or self._had_error
+            or self._error_streak == 1
+            or self._stagnant_streak == 2
         ):
             return "medium"
         return self.base_reasoning_effort
@@ -503,7 +506,7 @@ class ZipOSWorldAgent:
         return ", ".join(parts)
 
     def _build_stagnation_feedback(
-        self, cur_png: bytes, diff_ratio: float
+        self, cur_png: bytes, cur_img: Any, diff_ratio: float
     ) -> tuple[str, Optional[dict[str, Any]]]:
         notes: list[str] = []
         stagnation_roi: Optional[dict[str, Any]] = None
@@ -513,9 +516,13 @@ class ZipOSWorldAgent:
             self._recent_clicks.clear()
 
         local_diff = (
-            local_patch_diff_ratio(self._prev_png, cur_png, self._last_click_pt)
-            if self._last_click_pt is not None
-            else diff_ratio
+            local_patch_diff_ratio(self._prev_img, cur_img, self._last_click_pt)
+            if self._last_click_pt is not None and self._prev_img is not None
+            else (
+                local_patch_diff_ratio(self._prev_png, cur_png, self._last_click_pt)
+                if self._last_click_pt is not None
+                else diff_ratio
+            )
         )
         # Avoid false-positive stagnation when a click/type mutates a small input, checkbox, or pill
         is_stagnant = self._last_action_mutated and (
@@ -690,8 +697,9 @@ class ZipOSWorldAgent:
         if not isinstance(cur_png, (bytes, bytearray)) or not cur_png:
             raise ValueError("ZipOSWorldAgent requires PNG bytes in obs['screenshot']")
         cur_png = bytes(cur_png)
+        cur_img = open_screenshot_bytes(cur_png)
 
-        data_url, (sw, sh) = encode_full_frame(cur_png, max_dim=self.full_max_dim, grid=True)
+        data_url, (sw, sh) = encode_full_frame(cur_img, max_dim=self.full_max_dim, grid=True)
         self.screen_width, self.screen_height = sw, sh
         self._last_image_url = data_url
 
@@ -721,9 +729,13 @@ class ZipOSWorldAgent:
             self._submit_ocr_digest(init_msg, cur_png)
             self._launch_macro_planner(instruction, data_url)
         else:
-            diff_ratio = frame_diff_ratio(self._prev_png, cur_png)
-            major_screen_change = diff_ratio >= 0.25
-            stagnation_note, stagnation_roi = self._build_stagnation_feedback(cur_png, diff_ratio)
+            diff_ratio = (
+                0.0
+                if (self._prev_png is not None and self._prev_png == cur_png)
+                else frame_diff_ratio(self._prev_img if self._prev_img is not None else self._prev_png, cur_img)
+            )
+            major_screen_change = diff_ratio >= 0.60
+            stagnation_note, stagnation_roi = self._build_stagnation_feedback(cur_png, cur_img, diff_ratio)
             macro_plan = self._collect_macro_plan(timeout_s=0.05)
             self._trace(
                 "obs",
@@ -814,6 +826,7 @@ class ZipOSWorldAgent:
                 self._submit_ocr_digest(obs_msg, cur_png)
 
         self._prev_png = cur_png
+        self._prev_img = cur_img
         self.step_count += 1
 
         # Long-horizon compaction & hysteresis batch image pruning (preserving host OCR screen digests!)
@@ -869,7 +882,7 @@ class ZipOSWorldAgent:
             after_compaction = False
 
             eff_max_tokens = (
-                max(self.max_tokens, 12288)
+                max(self.max_tokens, 16384)
                 if effort == "high"
                 else (max(self.max_tokens, 8192) if effort == "medium" else max(self.max_tokens, 6144))
             )

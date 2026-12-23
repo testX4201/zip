@@ -224,14 +224,14 @@ def open_screenshot_bytes(png_bytes: bytes) -> Image.Image:
 
 
 def encode_full_frame(
-    png_bytes: bytes,
+    png_bytes: bytes | Image.Image,
     *,
     max_dim: int = 1920,
     quality: int = 88,
     grid: bool = True,
 ) -> tuple[str, tuple[int, int]]:
-    """Encode full screenshot PNG bytes into a JPEG data URL with Zip's global 0..1000 grid."""
-    raw = open_screenshot_bytes(png_bytes)
+    """Encode full screenshot PNG bytes (or pre-decoded RGB Image) into a JPEG data URL with Zip's global 0..1000 grid."""
+    raw = png_bytes if isinstance(png_bytes, Image.Image) else open_screenshot_bytes(png_bytes)
     orig_size = raw.size
     resized = _resize_max_dim(raw, max_dim=max_dim, upscale=False)
     annotated = annotate_coordinate_grid(resized, roi=None) if grid else resized
@@ -304,14 +304,22 @@ def crop_roi_with_grid(
     }
 
 
-def frame_diff_ratio(prev_png: Optional[bytes], cur_png: Optional[bytes]) -> float:
+def frame_diff_ratio(
+    prev_png: Optional[bytes | Image.Image],
+    cur_png: Optional[bytes | Image.Image],
+) -> float:
     """Return fraction of downsampled pixels that meaningfully changed (0.0 .. 1.0)."""
-    if not prev_png or not cur_png:
+    if prev_png is None or cur_png is None:
         return 1.0
-    if prev_png == cur_png:
-        return 0.0
-    a = open_screenshot_bytes(prev_png).convert("L").resize((160, 90), Image.Resampling.BILINEAR)
-    b = open_screenshot_bytes(cur_png).convert("L").resize((160, 90), Image.Resampling.BILINEAR)
+    if isinstance(prev_png, (bytes, bytearray)) and isinstance(cur_png, (bytes, bytearray)):
+        if not prev_png or not cur_png:
+            return 1.0
+        if prev_png == cur_png:
+            return 0.0
+    img_a = prev_png if isinstance(prev_png, Image.Image) else open_screenshot_bytes(prev_png)
+    img_b = cur_png if isinstance(cur_png, Image.Image) else open_screenshot_bytes(cur_png)
+    a = img_a.convert("L").resize((160, 90), Image.Resampling.BILINEAR)
+    b = img_b.convert("L").resize((160, 90), Image.Resampling.BILINEAR)
     if np is not None:
         arr_a = np.asarray(a, dtype=np.int16)
         arr_b = np.asarray(b, dtype=np.int16)
@@ -326,8 +334,8 @@ def frame_diff_ratio(prev_png: Optional[bytes], cur_png: Optional[bytes]) -> flo
 
 
 def local_patch_diff_ratio(
-    prev_png: Optional[bytes],
-    cur_png: Optional[bytes],
+    prev_png: Optional[bytes | Image.Image],
+    cur_png: Optional[bytes | Image.Image],
     point: Optional[tuple[float, float]],
     *,
     radius_norm: float = 90.0,
@@ -337,23 +345,26 @@ def local_patch_diff_ratio(
     Eliminates false-positive stagnation when a click toggles a small checkbox, pill, menu, or
     types short text into a search input whose global full-screen diff is < 0.003.
     """
-    if not prev_png or not cur_png or point is None:
+    if prev_png is None or cur_png is None or point is None:
         return 1.0
-    if prev_png == cur_png:
-        return 0.0
-    img_a = open_screenshot_bytes(prev_png).convert("L")
-    img_b = open_screenshot_bytes(cur_png).convert("L")
-    if img_a.size != img_b.size:
+    if isinstance(prev_png, (bytes, bytearray)) and isinstance(cur_png, (bytes, bytearray)):
+        if not prev_png or not cur_png:
+            return 1.0
+        if prev_png == cur_png:
+            return 0.0
+    raw_a = prev_png if isinstance(prev_png, Image.Image) else open_screenshot_bytes(prev_png)
+    raw_b = cur_png if isinstance(cur_png, Image.Image) else open_screenshot_bytes(cur_png)
+    if raw_a.size != raw_b.size:
         return 1.0
-    sw, sh = img_a.size
+    sw, sh = raw_a.size
     gx, gy = float(point[0]), float(point[1])
     x1 = max(0, min(sw - 4, int(round(((gx - radius_norm) / 1000.0) * sw))))
     y1 = max(0, min(sh - 4, int(round(((gy - radius_norm) / 1000.0) * sh))))
     x2 = max(x1 + 4, min(sw, int(round(((gx + radius_norm) / 1000.0) * sw))))
     y2 = max(y1 + 4, min(sh, int(round(((gy + radius_norm) / 1000.0) * sh))))
 
-    pa = img_a.crop((x1, y1, x2, y2)).resize((80, 45), Image.Resampling.BILINEAR)
-    pb = img_b.crop((x1, y1, x2, y2)).resize((80, 45), Image.Resampling.BILINEAR)
+    pa = raw_a.crop((x1, y1, x2, y2)).convert("L").resize((80, 45), Image.Resampling.BILINEAR)
+    pb = raw_b.crop((x1, y1, x2, y2)).convert("L").resize((80, 45), Image.Resampling.BILINEAR)
     if np is not None:
         diff = np.abs(np.asarray(pa, dtype=np.int16) - np.asarray(pb, dtype=np.int16))
         return round(float(np.mean(diff >= 10)), 5)

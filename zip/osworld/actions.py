@@ -462,21 +462,24 @@ def _compile_type_text(text: str) -> str:
         )
 
     # Instant X11 clipboard paste with Ubuntu-compatible terminal detection (xprop WM_CLASS + /proc/<pid>/comm)
+    # Detect terminal BEFORE loading clipboard so multiline heredocs pasted into Bash always end with '\n'
+    # and execute on the very first Enter under bracketed-paste mode (zero "EOF awaiting Enter" turns).
     return (
         f"_txt = {text!r}; "
         "_sp = __import__('subprocess'); _sh = __import__('shutil'); _os = __import__('os'); "
         "_xd = _sh.which('xdotool'); _xp = _sh.which('xprop'); _xc = _sh.which('xclip'); _xs = _sh.which('xsel'); "
-        "_cb_ok = ("
-        "(_sp.run([_xc, '-selection', 'clipboard'], input=_txt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=3, check=False).returncode == 0) if _xc "
-        "else ((_sp.run([_xs, '--clipboard', '--input'], input=_txt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=3, check=False).returncode == 0) if _xs else False)"
-        "); "
-        "_wid = (_sp.run([_xd, 'getactivewindow'], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if (_cb_ok and _xd) else ''); "
+        "_wid = (_sp.run([_xd, 'getactivewindow'], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if _xd else ''); "
         "_wcls = (_sp.run([_xp, '-id', _wid, 'WM_CLASS'], capture_output=True, text=True, timeout=2, check=False).stdout.lower() if (_wid and _xp) else ''); "
         "_wpid = (_sp.run([_xd, 'getwindowpid', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if (_wid and _xd) else ''); "
         "_wcomm = (open(f'/proc/{_wpid}/comm', 'r').read().strip().lower() if (_wpid.isdigit() and _os.path.exists(f'/proc/{_wpid}/comm')) else ''); "
         "_wname = (_sp.run([_xd, 'getwindowname', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.lower() if (_wid and _xd and not _wcls and not _wcomm) else ''); "
         "_wsig = _wcls + ' ' + _wcomm + ' ' + _wname; "
         "_is_term = any(_k in _wsig for _k in ('terminal', 'xterm', 'urxvt', 'konsole', 'tilix', 'alacritty', 'kitty', 'terminator', 'wezterm')); "
+        "_ptxt = (_txt + '\\n') if (_is_term and '\\n' in _txt and not _txt.endswith('\\n')) else _txt; "
+        "_cb_ok = ("
+        "(_sp.run([_xc, '-selection', 'clipboard'], input=_ptxt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=3, check=False).returncode == 0) if _xc "
+        "else ((_sp.run([_xs, '--clipboard', '--input'], input=_ptxt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=3, check=False).returncode == 0) if _xs else False)"
+        "); "
         "((pyautogui.hotkey('ctrl', 'shift', 'v') if _is_term else pyautogui.hotkey('ctrl', 'v')), time.sleep(0.08)) "
         f"if _cb_ok else ({xdotool_lines_expr} if _xd else {fallback_tuple})"
     )

@@ -816,9 +816,40 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertNotIn("getwindowclassname", long_cmds[0])
         self.assertIn("WM_CLASS", long_cmds[0])
         self.assertIn("/proc/", long_cmds[0])
+        self.assertIn("_ptxt = (_txt + '\\n')", long_cmds[0])
         self.assertIn("pyautogui.hotkey('ctrl', 'shift', 'v')", long_cmds[0])
         self.assertIn("pyautogui.hotkey('ctrl', 'v')", long_cmds[0])
         self.assertIn("pyautogui.press('enter')", long_cmds[0])
+
+        # Verify v8.2 effort routing avoids medium/high spam on terminal scrolls & single waits
+        agent_eff = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            ocr_engine=_FakeOCR([]),
+        )
+        agent_eff.step_count = 5
+        agent_eff._stagnant_streak = 1
+        self.assertEqual(
+            agent_eff._pick_reasoning_effort(just_used_roi=False, verifying_done=False, force_none=False),
+            "low",
+        )
+        agent_eff._stagnant_streak = 2
+        self.assertEqual(
+            agent_eff._pick_reasoning_effort(just_used_roi=False, verifying_done=False, force_none=False),
+            "medium",
+        )
+        agent_eff._stagnant_streak = 3
+        self.assertEqual(
+            agent_eff._pick_reasoning_effort(just_used_roi=False, verifying_done=False, force_none=False),
+            "high",
+        )
+        agent_eff._stagnant_streak = 0
+        self.assertEqual(
+            agent_eff._pick_reasoning_effort(just_used_roi=False, verifying_done=True, force_none=False),
+            "high",
+        )
 
         # _ResilientEnvWrapper recovers from transient screenshot=None timeouts
         good_png = _make_png(64, 36)
