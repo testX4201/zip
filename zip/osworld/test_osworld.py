@@ -915,6 +915,119 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertEqual(obs1["screenshot"], good_png)
         self.assertEqual(flaky.retries, 2)
 
+    def test_v9p2_length_truncation_salvages_reasoning_and_no_python3_treadmill(self) -> None:
+        calls: list[dict[str, Any]] = []
+        scripted = [
+            # Subturn 1: hits finish_reason="length" with rich reasoning_content and no tool_calls
+            {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "Calculated exact tax value f2_24 = 2500. Need to click Save at (400, 300).",
+                        },
+                    }
+                ]
+            },
+            # Subturn 2: retry at effort='none' must receive salvaged reasoning_content and emit action
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_salvage",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "Form ready.",
+                                                "note": "Click save",
+                                                "steps": [{"action": "click", "x": 400, "y": 300}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            },
+        ]
+
+        def fake_client(body: dict[str, Any]) -> dict[str, Any]:
+            calls.append(body)
+            return scripted.pop(0)
+
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_client,
+            ocr_engine=_FakeOCR([]),
+        )
+        _, acts = agent.predict("Fill form", {"screenshot": _make_png(640, 360)})
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["reasoning_effort"], "none")
+        self.assertTrue(
+            any("f2_24 = 2500" in str(m.get("content", "")) for m in calls[1]["messages"] if m.get("role") == "user")
+        )
+
+        # Running distinct python3 script steps must NOT falsely trigger the treadmill guard!
+        effs: list[str] = []
+
+        def fake_py(body: dict[str, Any]) -> dict[str, Any]:
+            idx = len(effs)
+            effs.append(body.get("reasoning_effort", ""))
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"py_{idx}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": f"Script {idx} done",
+                                                "note": f"Run python3 step_{idx}.py",
+                                                "steps": [{"action": "type", "text": f"python3 /tmp/s{idx}.py", "submit": True}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent2 = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_py,
+            ocr_engine=_FakeOCR([]),
+        )
+        for i in range(9):
+            png = _make_png(640, 360, bg=(20 + i * 10, 20, 30), box=(i * 40, 20, i * 40 + 80, 120))
+            agent2.predict("Build solution", {"screenshot": png})
+        self.assertNotIn("high", effs)
+
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             meta_path = os.path.join(tmp, "meta.json")

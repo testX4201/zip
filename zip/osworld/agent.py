@@ -243,6 +243,7 @@ class ZipOSWorldAgent:
         self._recent_clicks: list[tuple[float, float]] = []
         self._recent_action_sigs: list[str] = []
         self._treadmill_warning: str = ""
+        self._last_treadmill_step: int = -99
         self._stagnant_streak: int = 0
         self._error_streak: int = 0
         self._had_error: bool = False
@@ -759,6 +760,7 @@ class ZipOSWorldAgent:
                     "has_stagnation_note": bool(stagnation_note),
                     "has_stagnation_roi": bool(stagnation_roi),
                     "has_macro_plan": bool(macro_plan),
+                    "has_treadmill": bool(self._treadmill_warning),
                     "has_user_response": bool(user_response),
                 },
             )
@@ -898,9 +900,9 @@ class ZipOSWorldAgent:
             requested_effort = None
 
             eff_max_tokens = (
-                max(self.max_tokens, 16384)
+                max(self.max_tokens, 20480)
                 if effort == "high"
-                else (max(self.max_tokens, 8192) if effort == "medium" else max(self.max_tokens, 6144))
+                else (max(self.max_tokens, 12288) if effort == "medium" else max(self.max_tokens, 6144))
             )
             body: dict[str, Any] = {
                 "model": self.model,
@@ -928,12 +930,19 @@ class ZipOSWorldAgent:
             if not tool_calls:
                 if not text_content and finish_reason == "length":
                     force_none = True
+                    rc_tail = str(msg.get("reasoning_content") or "").strip()[-1800:]
+                    salvage = (
+                        f"\nFinal conclusions from your thinking:\n{rc_tail}\n"
+                        if rc_tail
+                        else "\n"
+                    )
                     self.messages.append(
                         {
                             "role": "user",
                             "content": (
-                                "Your previous response hit the token limit during thinking before emitting a tool call. "
-                                "Emit a concrete desktop, vision, memory, or finish tool call directly now."
+                                "Your previous thinking reached the token limit right before calling a tool."
+                                + salvage
+                                + "Immediately emit the exact concrete desktop, vision, memory, or finish tool call now."
                             ),
                         }
                     )
@@ -1066,30 +1075,31 @@ class ZipOSWorldAgent:
                         commentary_parts.append(f"[Screen] {observed_str[:320]}")
                     if note_str:
                         commentary_parts.append(note_str)
-                    # Semantic treadmill detector: catch repeating exploration/file-reading/script-rewrite loops
+                    # Semantic treadmill detector: catch repeating read-only exploration/pagination loops
+                    # (Never penalize genuine script authoring/execution like python3 or heredocs!)
                     sig = f"{note_str.lower()[:56]}|{summary_str.lower()[:80]}"
                     self._recent_action_sigs.append(sig)
                     if len(self._recent_action_sigs) > 12:
                         self._recent_action_sigs.pop(0)
                     inspect_tokens = (
-                        "cat ", "ls ", "head ", "tail ", "sed ", "awk ", "grep ", "wc ",
-                        "find ", "file ", "read ", "inspect ", "dump ", "list ",
-                        "python3", "cat > /tmp/", "press('right')", "press('left')",
-                        "press('home')", "view ", "check ",
+                        "ls ", "head ", "tail ", "sed -n", "awk ", "grep ", "wc ",
+                        "find ", "file ", "press('right')", "press('left')",
+                        "press('pagedown')", "press('pageup')", "press('home')",
                     )
                     inspect_like = sum(
                         1
-                        for s_sig in self._recent_action_sigs[-7:]
+                        for s_sig in self._recent_action_sigs[-9:]
                         if any(tok in s_sig for tok in inspect_tokens)
                     )
                     exact_dups = self._recent_action_sigs.count(sig)
-                    if exact_dups >= 3 or (len(self._recent_action_sigs) >= 7 and inspect_like >= 6):
+                    treadmill_ready = (self.step_count - self._last_treadmill_step) >= 15
+                    if treadmill_ready and (exact_dups >= 3 or (len(self._recent_action_sigs) >= 8 and inspect_like >= 7)):
+                        self._last_treadmill_step = self.step_count
                         self._treadmill_warning = (
-                            "[Treadmill guard] You have spent many consecutive steps inspecting, scripting, or paging through files without modifying the target deliverable. "
-                            "STOP re-reading or rewriting helper scripts! Save what you already know into memory(set), call reason(effort='high') once to finalize your exact plan, "
-                            "and immediately switch to modifying the target app/file/calendar/webpage!"
+                            "[Treadmill guard] You have spent many consecutive steps paging or re-running identical read-only checks without updating the target deliverable. "
+                            "STOP paging! Save extracted facts into memory(set) and execute the actual target edit/script now."
                         )
-                        # Reset tail half so the guard can re-arm if the loop still continues
+                        # Reset tail half so the guard re-arms cleanly after cooldown
                         self._recent_action_sigs = self._recent_action_sigs[-4:]
                     tool_msg = f"Dispatched {len(cmds)} GUI action(s): {summary_str}."
                     if deduped:
