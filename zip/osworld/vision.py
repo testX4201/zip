@@ -12,6 +12,7 @@ import io
 import math
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -320,33 +321,37 @@ class HostOCR:
         self._backend: Optional[str] = None
         self._rapid = None
         self._initialized = False
+        self._lock = threading.Lock()
 
     def _init_backend(self) -> None:
         if self._initialized:
             return
-        self._initialized = True
-        if self._requested == "none":
-            self._backend = "none"
-            return
-
-        if self._requested in ("auto", "rapidocr"):
-            try:
-                from rapidocr_onnxruntime import RapidOCR  # type: ignore
-
-                self._rapid = RapidOCR()
-                self._backend = "rapidocr"
+        with self._lock:
+            if self._initialized:
                 return
-            except Exception:
-                if self._requested == "rapidocr":
-                    self._backend = "none"
+            self._initialized = True
+            if self._requested == "none":
+                self._backend = "none"
+                return
+
+            if self._requested in ("auto", "rapidocr"):
+                try:
+                    from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+                    self._rapid = RapidOCR()
+                    self._backend = "rapidocr"
+                    return
+                except Exception:
+                    if self._requested == "rapidocr":
+                        self._backend = "none"
+                        return
+
+            if self._requested in ("auto", "tesseract"):
+                if shutil.which("tesseract"):
+                    self._backend = "tesseract"
                     return
 
-        if self._requested in ("auto", "tesseract"):
-            if shutil.which("tesseract"):
-                self._backend = "tesseract"
-                return
-
-        self._backend = "none"
+            self._backend = "none"
 
     @property
     def backend_name(self) -> str:
@@ -392,7 +397,8 @@ class HostOCR:
         try:
             if self._backend == "rapidocr" and self._rapid is not None:
                 arr = np.asarray(work) if np is not None else work
-                res, _ = self._rapid(arr)
+                with self._lock:
+                    res, _ = self._rapid(arr)
                 if res:
                     for item in res:
                         if not item or len(item) < 2:
@@ -453,3 +459,52 @@ class HostOCR:
             labels.sort(key=lambda item: (item.y, item.x))
 
         return [item.to_dict() for item in labels[:limit]]
+
+    def extract_screen_digest(
+        self,
+        png_bytes: bytes,
+        *,
+        max_chars: int = 1200,
+        max_lines: int = 38,
+    ) -> str:
+        """Extract a compact top-to-bottom visible text digest strictly from screenshot PNG bytes.
+
+        Used to preserve screen knowledge when older screenshots are pruned from context so
+        long-horizon trajectories never suffer visual amnesia across emails, PDFs, or terminals.
+        """
+        labels = self.recognize(png_bytes, roi=None, near=None, limit=180)
+        if not labels:
+            return ""
+
+        # Group OCR items into visual rows by global y-center proximity
+        rows: list[list[dict[str, Any]]] = []
+        row_ys: list[float] = []
+        for item in sorted(labels, key=lambda it: (int(it.get("y", 0)), int(it.get("x", 0)))):
+            txt = str(item.get("text") or "").strip()
+            if not txt:
+                continue
+            cy = float(item.get("y", 0))
+            if rows and abs(cy - row_ys[-1]) <= 13.0:
+                rows[-1].append(item)
+                row_ys[-1] = (row_ys[-1] * (len(rows[-1]) - 1) + cy) / len(rows[-1])
+            else:
+                rows.append([item])
+                row_ys.append(cy)
+
+        lines_out: list[str] = []
+        seen_recent: set[str] = set()
+        for row in rows:
+            row.sort(key=lambda it: int(it.get("x", 0)))
+            joined = "  ".join(str(it.get("text") or "").strip() for it in row if str(it.get("text") or "").strip())
+            joined = " ".join(joined.split())
+            if not joined or joined in seen_recent:
+                continue
+            seen_recent.add(joined)
+            lines_out.append(joined)
+            if len(lines_out) >= max_lines:
+                break
+
+        digest = "\n".join(lines_out).strip()
+        if len(digest) > max_chars:
+            digest = digest[: max(0, max_chars - 3)].rstrip() + "..."
+        return digest

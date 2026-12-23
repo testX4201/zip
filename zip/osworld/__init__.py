@@ -14,7 +14,7 @@ from .actions import (
     parse_chord,
 )
 from .agent import ZipOSWorldAgent
-from .compaction import compact_trajectory, prune_old_images
+from .compaction import OCR_DIGEST_HEADER, compact_trajectory, count_active_images, prune_old_images
 from .prompt import SYSTEM_PROMPT_LINUX_GUI, build_gui_tools
 from .vision import (
     ROI_NOTE_PREFIX,
@@ -31,6 +31,7 @@ __all__ = [
     "ActionCompilationError",
     "HostOCR",
     "KEYBOARD_KEYS",
+    "OCR_DIGEST_HEADER",
     "ROI_NOTE_PREFIX",
     "SCREEN_NOTE",
     "SYSTEM_PROMPT_LINUX_GUI",
@@ -40,6 +41,7 @@ __all__ = [
     "compact_trajectory",
     "compile_desktop_step",
     "compile_desktop_steps",
+    "count_active_images",
     "crop_roi_with_grid",
     "encode_full_frame",
     "format_roi_note",

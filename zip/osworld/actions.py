@@ -439,7 +439,7 @@ def _compile_type_text(text: str) -> str:
             f"_txt = {text!r}; "
             "_sp = __import__('subprocess'); _sh = __import__('shutil'); "
             "_xd = _sh.which('xdotool'); "
-            "([(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '4', '--', _ln], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=25, check=False) if _ln else None, pyautogui.press('enter') if _i + 1 < len(_txt.split('\\n')) else None) for _i, _ln in enumerate(_txt.split('\\n'))]) "
+            "([(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '2', '--', _ln], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=25, check=False) if _ln else None, pyautogui.press('enter') if _i + 1 < len(_txt.split('\\n')) else None) for _i, _ln in enumerate(_txt.split('\\n'))]) "
             f"if _xd else {fallback_tuple}"
         )
 
@@ -448,7 +448,7 @@ def _compile_type_text(text: str) -> str:
         f"_txt = {text!r}; "
         "_sp = __import__('subprocess'); _sh = __import__('shutil'); "
         "_xd = _sh.which('xdotool'); _xc = _sh.which('xclip'); _xs = _sh.which('xsel'); "
-        "([(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '4', '--', _ln], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=25, check=False) if _ln else None, pyautogui.press('enter') if _i + 1 < len(_txt.split('\\n')) else None) for _i, _ln in enumerate(_txt.split('\\n'))]) "
+        "([(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '2', '--', _ln], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=25, check=False) if _ln else None, pyautogui.press('enter') if _i + 1 < len(_txt.split('\\n')) else None) for _i, _ln in enumerate(_txt.split('\\n'))]) "
         "if _xd else ("
         "pyautogui.hotkey('ctrl', 'v') if ("
         "(_sp.run([_xc, '-selection', 'clipboard'], input=_txt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=5, check=False).returncode == 0) if _xc "

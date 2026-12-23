@@ -8,21 +8,44 @@ so multi-hundred-step trajectories never overflow context or suffer goal amnesia
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Callable, Optional
 
 from .vision import ROI_NOTE_PREFIX, SCREEN_NOTE
+
+OCR_DIGEST_HEADER = "[Earlier screen text (host OCR)]"
+
+
+def count_active_images(messages: list[dict[str, Any]]) -> int:
+    total = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            total += sum(1 for p in content if isinstance(p, dict) and p.get("type") == "image_url")
+    return total
 
 
 def prune_old_images(
     messages: list[dict[str, Any]],
     *,
-    keep_full: int = 2,
-    max_images: int = 6,
+    keep_full: int = 4,
+    max_images: int = 10,
+    trigger_images: Optional[int] = None,
+    digest_fn: Optional[Callable[[dict[str, Any]], str]] = None,
 ) -> int:
     """Strip base64 images from older visual messages while keeping recent screenshots & active ROIs.
 
+    Supports hysteresis batch pruning via `trigger_images`: when provided, pruning is skipped
+    completely until active image count exceeds `trigger_images`, then prunes in ONE batch down to
+    `keep_full` so consecutive turns keep prefix KV caches warm without mutating older messages.
+
+    When `digest_fn(msg)` returns non-empty host OCR text for a pruned screenshot, preserves it as
+    an `[Earlier screen text (host OCR)]` block so older terminals, emails, and PDF pages never vanish.
+
     Returns the number of image blocks removed.
     """
+    if trigger_images is not None and count_active_images(messages) <= int(trigger_images):
+        return 0
+
     eff_keep = max(1, int(keep_full))
     newest_img_count = 0
     for msg in reversed(messages):
@@ -60,10 +83,22 @@ def prune_old_images(
             continue
         kept_parts = [p for p in content if not (isinstance(p, dict) and p.get("type") == "image_url")]
         removed += cnt
+
+        digest_text = ""
+        if callable(digest_fn):
+            try:
+                digest_text = str(digest_fn(msg) or "").strip()
+            except Exception:
+                digest_text = ""
+
         # NEVER overwrite messages[1] (original task instruction) or any message carrying real
         # instruction/user/macro/stagnation text! Only replace pure boilerplate image-caption parts.
         if idx <= 1:
-            msg["content"] = kept_parts if kept_parts else [{"type": "text", "text": "[initial screenshot omitted]"}]
+            if not kept_parts:
+                kept_parts = [{"type": "text", "text": "[initial screenshot omitted]"}]
+            if digest_text:
+                kept_parts.append({"type": "text", "text": f"{OCR_DIGEST_HEADER}\n{digest_text}"})
+            msg["content"] = kept_parts
             continue
         only_boilerplate = not kept_parts or (
             len(kept_parts) == 1
@@ -75,8 +110,13 @@ def prune_old_images(
             )
         )
         if only_boilerplate:
-            msg["content"] = [{"type": "text", "text": "[earlier screenshot omitted]"}]
+            if digest_text:
+                msg["content"] = [{"type": "text", "text": f"{OCR_DIGEST_HEADER}\n{digest_text}"}]
+            else:
+                msg["content"] = [{"type": "text", "text": "[earlier screenshot omitted]"}]
         else:
+            if digest_text:
+                kept_parts.append({"type": "text", "text": f"{OCR_DIGEST_HEADER}\n{digest_text}"})
             msg["content"] = kept_parts
 
     return removed
@@ -158,6 +198,12 @@ def _summarize_message(msg: dict[str, Any]) -> str:
             txt = ""
         if not txt or txt == "[earlier screenshot omitted]" or txt == SCREEN_NOTE:
             return ""
+        if OCR_DIGEST_HEADER in txt:
+            idx = txt.find(OCR_DIGEST_HEADER)
+            prefix = txt[:idx].replace(SCREEN_NOTE, "").strip()
+            digest_body = txt[idx + len(OCR_DIGEST_HEADER) :].strip()
+            head = prefix[:140] + " | " if prefix else ""
+            return "SCREEN: " + head + digest_body[:680]
         if (
             "User response:" in txt
             or "Stagnation" in txt
@@ -165,6 +211,8 @@ def _summarize_message(msg: dict[str, Any]) -> str:
             or "Final verification" in txt
             or "Background macro plan" in txt
             or "Milestone check" in txt
+            or "Budget check" in txt
+            or "Treadmill guard" in txt
         ):
             return "NOTE: " + txt[:360]
     return ""
@@ -189,6 +237,7 @@ def compact_trajectory(
     keep_recent: int = 36,
     max_ledger_lines: int = 80,
     summarizer_fn: Any = None,
+    digest_fn: Optional[Callable[[dict[str, Any]], str]] = None,
 ) -> bool:
     """Compact older middle messages into a single structured rolling ledger in-place.
 
@@ -229,9 +278,22 @@ def compact_trajectory(
         return False
 
     new_lines: list[str] = []
+    last_screen_sig = ""
     for msg in messages[start_idx:cut_idx]:
         line = _summarize_message(msg)
+        if not line and msg.get("role") == "user" and callable(digest_fn):
+            try:
+                dig = str(digest_fn(msg) or "").strip().replace("\n", " ")
+            except Exception:
+                dig = ""
+            if dig:
+                line = "SCREEN: " + dig[:680]
         if line:
+            if line.startswith("SCREEN: "):
+                sig = line[:180]
+                if sig == last_screen_sig:
+                    continue
+                last_screen_sig = sig
             new_lines.append(line)
 
     llm_summary = ""
@@ -243,7 +305,7 @@ def compact_trajectory(
 
     ledger_parts = ["[Compacted trajectory ledger]"]
     if llm_summary:
-        ledger_parts.append(llm_summary[:2800])
+        ledger_parts.append(llm_summary[:3400])
     else:
         merged = (prior_lines + new_lines)[-max_ledger_lines:]
         if merged:
@@ -252,8 +314,8 @@ def compact_trajectory(
             ledger_parts.append("(Earlier routine GUI actions completed.)")
     if memory:
         ledger_parts.append("Current memory:")
-        for k, v in list(memory.items())[:30]:
-            ledger_parts.append(f"- {k}: {str(v)[:240]}")
+        for k, v in list(memory.items())[:36]:
+            ledger_parts.append(f"- {k}: {str(v)[:500]}")
 
     summary_msg = {"role": "user", "content": "\n".join(ledger_parts)}
     messages[2:cut_idx] = [summary_msg]

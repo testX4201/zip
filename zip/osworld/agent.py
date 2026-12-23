@@ -24,7 +24,7 @@ import urllib.request
 from typing import Any, Callable, Optional
 
 from .actions import ActionCompilationError, compile_desktop_steps
-from .compaction import compact_trajectory, prune_old_images
+from .compaction import compact_trajectory, count_active_images, prune_old_images
 from .prompt import SYSTEM_PROMPT_LINUX_GUI, build_gui_tools
 from .vision import (
     SCREEN_NOTE,
@@ -53,10 +53,10 @@ REASON_SYSTEM_PROMPT = (
 
 COMPACT_SYSTEM_PROMPT = (
     "You are Zip's Factual State Compactor for a long-horizon Ubuntu desktop agent. "
-    "Distill the prior ledger and newly evicted turns into a dense, lossless Working State Ledger (<=350 words) "
-    "using bullet sections: (1) Extracted Facts (exact names, IDs, dates, times, rooms, course codes, paths, numbers), "
+    "Distill the prior ledger, SCREEN OCR digests, and newly evicted turns into a dense, lossless Working State Ledger (<=450 words) "
+    "using bullet sections: (1) Extracted Facts (exact names, IDs, dates, times, rooms, course codes, requirements, file paths, numbers seen on screen), "
     "(2) Completed Edits/Outputs, (3) Dead Ends / Failed Commands (so they are never repeated), and (4) Concrete Next Step. "
-    "Never omit specific numbers, IDs, or filenames. No preamble."
+    "Never omit specific numbers, IDs, dates, times, or filenames from SCREEN lines. No preamble."
 )
 
 
@@ -149,10 +149,13 @@ class ZipOSWorldAgent:
         temperature: float = 0.0,
         max_internal_subturns: int = 6,
         keep_full_images: int = 4,
+        prune_trigger_images: int = 10,
         compact_at_messages: int = 96,
         compact_keep_recent: int = 36,
+        max_steps: int = 500,
         enable_macro_planner: bool = True,
         enable_llm_compaction: bool = True,
+        enable_ocr_digests: bool = True,
         enable_verify_before_done: bool = True,
         milestone_interval: int = 20,
         ocr_backend: str = "auto",
@@ -179,10 +182,13 @@ class ZipOSWorldAgent:
         self.temperature = float(temperature)
         self.max_internal_subturns = max(1, int(max_internal_subturns))
         self.keep_full_images = max(1, int(keep_full_images))
+        self.prune_trigger_images = max(self.keep_full_images + 2, int(prune_trigger_images))
         self.compact_at_messages = max(20, int(compact_at_messages))
         self.compact_keep_recent = max(10, int(compact_keep_recent))
+        self.max_steps = max(1, int(max_steps))
         self.enable_macro_planner = bool(enable_macro_planner)
         self.enable_llm_compaction = bool(enable_llm_compaction)
+        self.enable_ocr_digests = bool(enable_ocr_digests)
         self.enable_verify_before_done = bool(enable_verify_before_done)
         self.milestone_interval = max(0, int(milestone_interval))
         self.full_max_dim = int(full_max_dim)
@@ -200,21 +206,28 @@ class ZipOSWorldAgent:
 
         # Per-episode state (initialized in reset())
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._ocr_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self.reset()
 
     def reset(self, runtime_logger: Optional[logging.Logger] = None) -> None:
         """Reset all per-task state for a new OSWorld episode or multi-phase task."""
         if runtime_logger is not None:
             self._logger = runtime_logger
-        if self._executor is not None:
-            try:
-                self._executor.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                pass
-            self._executor = None
+        for ex_attr in ("_executor", "_ocr_executor"):
+            ex = getattr(self, ex_attr, None)
+            if ex is not None:
+                try:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+                setattr(self, ex_attr, None)
 
         self.messages: list[dict[str, Any]] = []
         self.memory: dict[str, str] = {}
+        self._memory_dirty: bool = False
+        self._last_memory_inject_step: int = -99
+        self._ocr_futures: dict[int, concurrent.futures.Future[str]] = {}
+        self._ocr_digests: dict[int, str] = {}
         self.step_count: int = 0
         self.instruction: str = ""
         self._prev_png: Optional[bytes] = None
@@ -240,6 +253,7 @@ class ZipOSWorldAgent:
             "macro_calls": 0,
             "roi_calls": 0,
             "ocr_calls": 0,
+            "ocr_digests": 0,
             "stagnation_events": 0,
             "compactions": 0,
             "prompt_tokens": 0,
@@ -359,6 +373,43 @@ class ZipOSWorldAgent:
         self._macro_injected = True
         return plan.strip()
 
+    def _submit_ocr_digest(self, msg: dict[str, Any], png_bytes: bytes) -> None:
+        """Compute host-side pixel OCR text digest asynchronously while the LLM call runs."""
+        if not self.enable_ocr_digests or self._ocr.backend_name == "none":
+            return
+        if self._ocr_executor is None:
+            self._ocr_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        mid = id(msg)
+
+        def _extract() -> str:
+            try:
+                return self._ocr.extract_screen_digest(png_bytes, max_chars=1200)
+            except Exception:
+                return ""
+
+        self._ocr_futures[mid] = self._ocr_executor.submit(_extract)
+
+    def _get_msg_digest(self, msg: dict[str, Any]) -> str:
+        """Resolve the precomputed host OCR text digest for a pruned screenshot message."""
+        mid = id(msg)
+        if mid in self._ocr_digests:
+            return self._ocr_digests[mid]
+        fut = self._ocr_futures.pop(mid, None)
+        if fut is None:
+            return ""
+        try:
+            dig = str(fut.result(timeout=0.6) or "").strip()
+        except Exception:
+            dig = ""
+        self._ocr_digests[mid] = dig
+        if dig:
+            self.stats["ocr_digests"] += 1
+        # Keep side maps bounded over 500-step episodes
+        if len(self._ocr_digests) > 160:
+            live_ids = {id(m) for m in self.messages}
+            self._ocr_digests = {k: v for k, v in self._ocr_digests.items() if k in live_ids}
+        return dig
+
     def _summarize_evicted_slice(
         self, prior_ledger: str, new_lines_text: str, memory: dict[str, str]
     ) -> str:
@@ -366,19 +417,19 @@ class ZipOSWorldAgent:
             return ""
         if self._client_fn is None and not self.api_key:
             return ""
-        parts = [f"Original task instruction:\n{self.instruction[:1200]}"]
+        parts = [f"Original task instruction:\n{self.instruction[:1400]}"]
         if prior_ledger:
-            parts.append(f"Prior ledger:\n{prior_ledger[:2000]}")
-        parts.append(f"Newly evicted turns:\n{new_lines_text[:6000]}")
+            parts.append(f"Prior ledger:\n{prior_ledger[:2400]}")
+        parts.append(f"Newly evicted turns (including SCREEN host OCR digests):\n{new_lines_text[:9000]}")
         if memory:
-            parts.append(f"Current memory:\n{json.dumps(memory, ensure_ascii=False)[:1500]}")
+            parts.append(f"Current memory:\n{json.dumps(memory, ensure_ascii=False)[:2200]}")
         body = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": COMPACT_SYSTEM_PROMPT},
                 {"role": "user", "content": "\n\n".join(parts)},
             ],
-            "max_tokens": 1200,
+            "max_tokens": 1600,
             "reasoning_effort": "low",
             "stream": False,
         }
@@ -386,7 +437,7 @@ class ZipOSWorldAgent:
             r = self._call_llm(body)
             msg = (r.get("choices") or [{}])[0].get("message") or {}
             txt = msg.get("content")
-            return txt.strip()[:2600] if isinstance(txt, str) else ""
+            return txt.strip()[:3400] if isinstance(txt, str) else ""
         except Exception as exc:
             self._logger.debug("LLM compaction fallback: %s", exc)
             return ""
@@ -398,10 +449,12 @@ class ZipOSWorldAgent:
         verifying_done: bool,
         force_none: bool,
         milestone_turn: bool = False,
+        treadmill_turn: bool = False,
+        budget_turn: bool = False,
     ) -> str:
         if force_none:
             return "none"
-        if self._error_streak >= 2 or self._stagnant_streak >= 2 or bool(self._treadmill_warning):
+        if self._error_streak >= 2 or self._stagnant_streak >= 2 or treadmill_turn or budget_turn:
             return "high"
         if (
             self.step_count == 0
@@ -550,15 +603,18 @@ class ZipOSWorldAgent:
             action = str(args.get("action", "list")).lower()
             if action == "set":
                 key = str(args.get("key") or "").strip()[:80]
-                val = str(args.get("value") or "").strip()[:1000]
+                val = str(args.get("value") or "").strip()[:2000]
                 if not key:
                     return "ERROR: memory(set) requires a non-empty key.", None, True
                 self.memory[key] = val
+                self._memory_dirty = True
                 return f"Saved memory[{key!r}]. Total keys: {len(self.memory)}.", None, False
             if action == "delete":
                 key = str(args.get("key") or "").strip()
                 existed = key in self.memory
                 self.memory.pop(key, None)
+                if existed:
+                    self._memory_dirty = True
                 return f"Deleted memory[{key!r}] (existed={existed}).", None, False
             return json.dumps(self.memory, ensure_ascii=False), None, False
 
@@ -612,23 +668,27 @@ class ZipOSWorldAgent:
 
         user_response = obs.get("user_response")
 
+        had_treadmill = False
+        budget_turn = False
         if not self.messages:
             self.instruction = instruction
             self.messages.append({"role": "system", "content": SYSTEM_PROMPT_LINUX_GUI})
             header_lines = [f"Instruction:\n{instruction}"]
             if self.task_current_date:
                 header_lines.insert(0, f"Current date: {self.task_current_date}")
-            header_lines.append(f"Screen resolution: {sw}x{sh} (use 0..1000 global coordinates from yellow ticks).")
-            self.messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "\n\n".join(header_lines)},
-                        {"type": "text", "text": SCREEN_NOTE},
-                        {"type": "image_url", "image_url": {"url": data_url}},
-                    ],
-                }
+            header_lines.append(
+                f"Screen resolution: {sw}x{sh} (use 0..1000 global coordinates from yellow ticks). Step budget: {self.max_steps} steps."
             )
+            init_msg: dict[str, Any] = {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "\n\n".join(header_lines)},
+                    {"type": "text", "text": SCREEN_NOTE},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ],
+            }
+            self.messages.append(init_msg)
+            self._submit_ocr_digest(init_msg, cur_png)
             self._launch_macro_planner(instruction, data_url)
         else:
             diff_ratio = frame_diff_ratio(self._prev_png, cur_png)
@@ -648,7 +708,7 @@ class ZipOSWorldAgent:
                 },
             )
 
-            note_parts = [f"Step {self.step_count} observation (screen_diff={diff_ratio:.4f})."]
+            note_parts = [f"Step {self.step_count}/{self.max_steps} observation (screen_diff={diff_ratio:.4f})."]
             if user_response:
                 note_parts.append(f"User response: {user_response}")
             if macro_plan:
@@ -656,19 +716,42 @@ class ZipOSWorldAgent:
             if stagnation_note:
                 note_parts.append(stagnation_note)
             if self._treadmill_warning:
+                had_treadmill = True
                 note_parts.append(self._treadmill_warning)
                 self._treadmill_warning = ""
-            if self.milestone_interval > 0 and self.step_count > 0 and self.step_count % self.milestone_interval == 0:
+            is_milestone = (
+                self.milestone_interval > 0
+                and self.step_count > 0
+                and self.step_count % self.milestone_interval == 0
+            )
+            if is_milestone:
                 note_parts.append(
-                    f"[Milestone check — step {self.step_count}] Pause and compare against the original Instruction: "
+                    f"[Milestone check — step {self.step_count}/{self.max_steps}] Pause and compare against the original Instruction: "
                     "(1) What concrete outputs/edits are already saved vs still remaining? "
-                    "(2) If you have been exploring/re-reading files repeatedly, STOP reading, store all extracted facts in memory(set), "
+                    "(2) If you have been exploring/re-reading files or rewriting scripts repeatedly, STOP reading, store all extracted facts in memory(set), "
                     "call reason(effort='high') if constraint solving is needed, and execute the actual target changes now."
                 )
-            if self.memory:
+            if self.max_steps >= 20 and self.step_count in (
+                int(self.max_steps * 0.50),
+                int(self.max_steps * 0.75),
+            ):
+                budget_turn = True
+                rem = self.max_steps - self.step_count
                 note_parts.append(
-                    f"[Memory] {json.dumps(self.memory, ensure_ascii=False)[:1000]}"
+                    f"[Budget check — {rem} steps remaining out of {self.max_steps}] "
+                    "Prioritize completing, saving, and visually verifying all required target edits/exports/calendar updates before the step budget runs out."
                 )
+            if self.memory and (
+                self._memory_dirty
+                or is_milestone
+                or budget_turn
+                or (self.step_count - self._last_memory_inject_step) >= 12
+            ):
+                note_parts.append(
+                    f"[Memory] {json.dumps(self.memory, ensure_ascii=False)[:3500]}"
+                )
+                self._memory_dirty = False
+                self._last_memory_inject_step = self.step_count
             content_parts: list[dict[str, Any]] = [
                 {"type": "text", "text": "\n\n".join(note_parts) + "\n\n" + SCREEN_NOTE},
                 {"type": "image_url", "image_url": {"url": data_url}},
@@ -676,21 +759,33 @@ class ZipOSWorldAgent:
             if stagnation_roi is not None:
                 content_parts.append({"type": "text", "text": stagnation_roi["note"]})
                 content_parts.append({"type": "image_url", "image_url": {"url": stagnation_roi["data_url"]}})
-            self.messages.append({"role": "user", "content": content_parts})
+            obs_msg: dict[str, Any] = {"role": "user", "content": content_parts}
+            self.messages.append(obs_msg)
+            # Only run background OCR digest when the screen meaningfully changed
+            if diff_ratio >= 0.015:
+                self._submit_ocr_digest(obs_msg, cur_png)
 
         self._prev_png = cur_png
         self.step_count += 1
 
-        # Long-horizon compaction & image pruning
+        # Long-horizon compaction & hysteresis batch image pruning (preserving host OCR screen digests!)
         if compact_trajectory(
             self.messages,
             self.memory,
             max_messages=self.compact_at_messages,
             keep_recent=self.compact_keep_recent,
             summarizer_fn=self._summarize_evicted_slice if self.enable_llm_compaction else None,
+            digest_fn=self._get_msg_digest if self.enable_ocr_digests else None,
         ):
             self.stats["compactions"] += 1
-        prune_old_images(self.messages, keep_full=self.keep_full_images)
+            self._memory_dirty = True
+        prune_old_images(
+            self.messages,
+            keep_full=self.keep_full_images,
+            max_images=self.prune_trigger_images + 2,
+            trigger_images=self.prune_trigger_images,
+            digest_fn=self._get_msg_digest if self.enable_ocr_digests else None,
+        )
 
         just_used_roi = False
         verifying_done = False
@@ -700,6 +795,7 @@ class ZipOSWorldAgent:
             and self.step_count > 1
             and (self.step_count - 1) % self.milestone_interval == 0
         )
+        treadmill_turn = had_treadmill
         commentary_parts: list[str] = []
 
         for subturn in range(self.max_internal_subturns):
@@ -708,11 +804,15 @@ class ZipOSWorldAgent:
                 verifying_done=verifying_done,
                 force_none=force_none,
                 milestone_turn=milestone_turn,
+                treadmill_turn=treadmill_turn,
+                budget_turn=budget_turn,
             )
             just_used_roi = False
             verifying_done = False
             force_none = False
             milestone_turn = False
+            treadmill_turn = False
+            budget_turn = False
 
             body: dict[str, Any] = {
                 "model": self.model,
@@ -867,23 +967,31 @@ class ZipOSWorldAgent:
                     note_str = str(args.get("note") or "").strip()
                     if note_str:
                         commentary_parts.append(note_str)
-                    # Semantic treadmill detector: catch repeating exploration/file-reading commands
-                    sig = f"{note_str.lower()[:48]}|{summary_str.lower()[:64]}"
+                    # Semantic treadmill detector: catch repeating exploration/file-reading/script-rewrite loops
+                    sig = f"{note_str.lower()[:56]}|{summary_str.lower()[:80]}"
                     self._recent_action_sigs.append(sig)
                     if len(self._recent_action_sigs) > 12:
                         self._recent_action_sigs.pop(0)
-                    read_like = sum(
+                    inspect_tokens = (
+                        "cat ", "ls ", "head ", "tail ", "sed ", "awk ", "grep ", "wc ",
+                        "find ", "file ", "read ", "inspect ", "dump ", "list ",
+                        "python3", "cat > /tmp/", "press('right')", "press('left')",
+                        "press('home')", "view ", "check ",
+                    )
+                    inspect_like = sum(
                         1
-                        for s_sig in self._recent_action_sigs[-8:]
-                        if any(tok in s_sig for tok in ("cat ", "ls ", "head ", "tail ", "sed ", "read ", "inspect ", "dump ", "list "))
+                        for s_sig in self._recent_action_sigs[-10:]
+                        if any(tok in s_sig for tok in inspect_tokens)
                     )
                     exact_dups = self._recent_action_sigs.count(sig)
-                    if exact_dups >= 3 or read_like >= 7:
+                    if exact_dups >= 3 or (len(self._recent_action_sigs) >= 10 and inspect_like >= 9):
                         self._treadmill_warning = (
-                            "[Treadmill guard] You have repeated very similar exploration/read commands many times in a row. "
-                            "STOP re-reading! Save what you already know into memory(set), call reason(effort='high') to synthesize your exact plan, "
-                            "and immediately switch to modifying the target app/file/calendar!"
+                            "[Treadmill guard] You have spent many consecutive steps inspecting, scripting, or paging through files without modifying the target deliverable. "
+                            "STOP re-reading or rewriting helper scripts! Save what you already know into memory(set), call reason(effort='high') once to finalize your exact plan, "
+                            "and immediately switch to modifying the target app/file/calendar/webpage!"
                         )
+                        # Reset tail half so the guard can re-arm if the loop still continues
+                        self._recent_action_sigs = self._recent_action_sigs[-4:]
                     tool_msg = f"Dispatched {len(cmds)} GUI action(s): {summary_str}."
                     if deduped:
                         tool_msg += " (Collapsed repeated clicks at the same spot.)"
@@ -972,13 +1080,23 @@ class ZipOSWorldAgent:
                     parts.append({"type": "text", "text": att["note"]})
                     parts.append({"type": "image_url", "image_url": {"url": att["data_url"]}})
                 self.messages.append({"role": "user", "content": parts})
-                prune_old_images(self.messages, keep_full=self.keep_full_images)
+                prune_old_images(
+                    self.messages,
+                    keep_full=self.keep_full_images,
+                    max_images=self.prune_trigger_images + 2,
+                    trigger_images=self.prune_trigger_images,
+                    digest_fn=self._get_msg_digest if self.enable_ocr_digests else None,
+                )
 
             if ask_user_question is not None and emitted_actions is None:
                 self._trace("ask_user", {"subturn": subturn, "effort": effort, "question": ask_user_question})
                 return ask_user_question, []
 
             if emitted_actions is not None:
+                call_usage = resp.get("usage") if isinstance(resp, dict) else {}
+                c_pt = int((call_usage or {}).get("prompt_tokens") or 0)
+                c_ct = int(((call_usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+                c_out = int((call_usage or {}).get("completion_tokens") or 0)
                 self._trace(
                     "emit",
                     {
@@ -989,6 +1107,13 @@ class ZipOSWorldAgent:
                         "tool_names": [str((tc.get("function") or {}).get("name", "")) for tc in tool_calls],
                         "actions": emitted_actions,
                         "had_error": turn_had_error,
+                        "prompt_tokens": c_pt,
+                        "cached_tokens": c_ct,
+                        "completion_tokens": c_out,
+                        "compactions": self.stats["compactions"],
+                        "ocr_digests": self.stats["ocr_digests"],
+                        "memory_keys": len(self.memory),
+                        "active_images": count_active_images(self.messages),
                         "commentary": "\n".join(commentary_parts).strip()[:240],
                     },
                 )

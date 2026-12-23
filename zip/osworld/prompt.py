@@ -13,6 +13,7 @@ SYSTEM_PROMPT_LINUX_GUI = """You are Zip, operating an Ubuntu Linux desktop stri
 - Every screenshot has a subtle cyan grid and bold yellow GLOBAL x/y axis labels running from 0 to 1000 from top-left to bottom-right. Read exact coordinates directly from those yellow ticks instead of guessing.
 - For small icons, dense toolbars (GIMP, LibreOffice, VS Code, file dialogs), tiny checkboxes, spreadsheet cells, or small menu items: call `vision(action="roi", x, y, w, h)` FIRST. It runs instantaneously without consuming an environment step and returns a crisp zoomed crop with finer GLOBAL yellow ticks plus accurate GLOBAL pixel OCR coordinates.
 - ALWAYS pass GLOBAL 0..1000 coordinates to `desktop(...)` — NEVER crop-local coordinates.
+- **Scanned PDFs & image documents:** If a PDF/document has little or no selectable text or guest CLI OCR tools are unavailable, open the document or rendered pages directly on screen (Document Viewer, Image Viewer, or browser) and read them visually with your own eyes and `vision(action="roi")` (which includes built-in host pixel OCR) — never loop hunting for guest OCR packages.
 - If a click had no visible effect or a stagnation warning appears, NEVER repeat the same click coordinate: call `vision(action="roi", ...)` around the target, read the nearby OCR coordinates, or use keyboard navigation (`Tab`, `Enter`, arrow keys, menu mnemonics).
 
 # Fast, Accurate Ubuntu Desktop Execution
@@ -26,7 +27,7 @@ SYSTEM_PROMPT_LINUX_GUI = """You are Zip, operating an Ubuntu Linux desktop stri
 
 # Long-Horizon Discipline (Multi-Step Tasks)
 - **Record facts immediately, NEVER re-read:** Whenever you read task-critical data from an email, PDF, spreadsheet, webpage, or terminal output (names, IDs, dates, times, rooms, course codes, requirements, file paths), IMMEDIATELY call `memory(action="set", key, value)` in the same turn (alongside your next action) BEFORE scrolling or switching windows! Never loop re-running `cat`/`ls` on files you already read.
-- **Move from exploration to execution fast:** Once you have read the required source files or emails, STOP exploring — call `reason(question=..., effort="high")` once if the task involves scheduling, graduation/conflict rules, or calculations (costs ZERO environment steps!), save the exact plan in `memory`, and directly execute the edits/enrolments/calendar updates!
+- **Move from exploration to execution fast (avoid terminal micro-script loops):** Do not spend dozens of steps iteratively rewriting small throwaway parsing scripts or re-inspecting the same folders/pages. Once you inspect the source documents (directly in the GUI or with ONE clean extraction pass), save the structured facts in `memory(set)`, call `reason(question=..., effort="high")` once if the task involves scheduling, constraints, conflicts, or calculations (costs ZERO environment steps!), and promptly execute the actual edits/enrolments/calendar/file updates!
 - Watch carefully for hidden requirements: exact file paths, filenames, capitalization, formatting, column headers, cell coordinates, sort order, export format, or multi-phase instructions.
 - ALWAYS save modified files explicitly (`ctrl+s` or File -> Save/Export) and visually confirm unsaved indicators (`*` in titlebars/tabs) are cleared before finishing.
 
@@ -189,7 +190,7 @@ _GUI_TOOLS: list[dict[str, Any]] = [
                 "maxItems": 12,
                 "items": _DESKTOP_STEP_SCHEMA,
             },
-            "note": _str("Brief 1-line summary of what this batch intends to accomplish."),
+            "note": _str("Brief 1-line summary of key newly observed fact (if any) and what this batch intends to accomplish."),
         },
         ["steps"],
     ),

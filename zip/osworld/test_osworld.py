@@ -19,6 +19,7 @@ if _ZIP_PARENT not in sys.path:
     sys.path.insert(0, _ZIP_PARENT)
 
 from osworld import (  # noqa: E402
+    OCR_DIGEST_HEADER,
     ROI_NOTE_PREFIX,
     SCREEN_NOTE,
     SYSTEM_PROMPT_LINUX_GUI,
@@ -30,6 +31,7 @@ from osworld import (  # noqa: E402
     compact_trajectory,
     compile_desktop_step,
     compile_desktop_steps,
+    count_active_images,
     crop_roi_with_grid,
     encode_full_frame,
     frame_diff_ratio,
@@ -272,6 +274,100 @@ class TestVisionAndCompaction(unittest.TestCase):
         )
         self.assertLessEqual(remaining_imgs, 2)
 
+    def test_hysteresis_pruning_preserves_ocr_digest_and_feeds_compactor(self) -> None:
+        # Build 7 observation turns with fake host OCR digests attached by message id
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": SYSTEM_PROMPT_LINUX_GUI},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Instruction: Keep all facts."},
+                    {"type": "text", "text": SCREEN_NOTE},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,INIT"}},
+                ],
+            },
+        ]
+        digests: dict[int, str] = {id(messages[1]): "Initial email: Meeting at 14:30 Room 302"}
+        for i in range(6):
+            cid = f"c_{i}"
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": "desktop",
+                                "arguments": json.dumps({"steps": [{"action": "press", "text": "right"}]}),
+                            },
+                        }
+                    ],
+                }
+            )
+            messages.append({"role": "tool", "tool_call_id": cid, "content": "Dispatched press"})
+            umsg = {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"Step {i + 1}/500 observation."},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,P{i}"}},
+                ],
+            }
+            digests[id(umsg)] = f"Page {i + 1}: COMP3278 Still Needed 6 credits"
+            messages.append(umsg)
+
+        # Hysteresis: 7 active images <= trigger_images=8 -> ZERO mutations!
+        self.assertEqual(count_active_images(messages), 7)
+        removed0 = prune_old_images(
+            messages, keep_full=3, max_images=10, trigger_images=8, digest_fn=lambda m: digests.get(id(m), "")
+        )
+        self.assertEqual(removed0, 0)
+        self.assertEqual(count_active_images(messages), 7)
+
+        # Now trigger pruning at threshold 6 -> prunes down to 3 and preserves host OCR digests!
+        removed1 = prune_old_images(
+            messages, keep_full=3, max_images=10, trigger_images=6, digest_fn=lambda m: digests.get(id(m), "")
+        )
+        self.assertEqual(removed1, 4)
+        self.assertEqual(count_active_images(messages), 3)
+        msg1_all = " ".join(p.get("text", "") for p in messages[1]["content"] if isinstance(p, dict))
+        self.assertIn("Instruction: Keep all facts.", msg1_all)
+        self.assertIn(OCR_DIGEST_HEADER, msg1_all)
+        self.assertIn("Meeting at 14:30 Room 302", msg1_all)
+
+        # Verify compact_trajectory feeds SCREEN OCR digests into summarizer_fn!
+        seen_evicted: list[str] = []
+
+        def fake_summarizer(_prior: str, evicted: str, _mem: dict[str, str]) -> str:
+            seen_evicted.append(evicted)
+            return "Facts preserved."
+
+        compacted = compact_trajectory(
+            messages, {}, max_messages=10, keep_recent=6, summarizer_fn=fake_summarizer
+        )
+        self.assertTrue(compacted)
+        self.assertTrue(seen_evicted)
+        self.assertIn("SCREEN:", seen_evicted[0])
+        self.assertIn("COMP3278 Still Needed 6 credits", seen_evicted[0])
+
+    def test_host_ocr_extract_screen_digest_groups_rows(self) -> None:
+        fake = _FakeOCR(
+            [
+                {"text": "Room 302", "x": 600, "y": 102, "w": 80, "h": 14},
+                {"text": "fyp25012", "x": 100, "y": 100, "w": 80, "h": 14},
+                {"text": "14:00-14:30", "x": 350, "y": 104, "w": 90, "h": 14},
+                {"text": "Leslie Adams", "x": 100, "y": 140, "w": 100, "h": 14},
+            ]
+        )
+        digest = fake.extract_screen_digest(_make_png(320, 180))
+        lines = digest.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("fyp25012", lines[0])
+        self.assertLess(lines[0].index("fyp25012"), lines[0].index("14:00-14:30"))
+        self.assertLess(lines[0].index("14:00-14:30"), lines[0].index("Room 302"))
+        self.assertIn("Leslie Adams", lines[1])
+
 
 class TestAgentEndToEndMock(unittest.TestCase):
     def test_full_strict_gui_flow_roi_stagnation_ask_user_verify_done(self) -> None:
@@ -502,6 +598,57 @@ class TestAgentEndToEndMock(unittest.TestCase):
         resp, acts = agent.predict("Edit missing file", {"screenshot": _make_png(640, 360)})
         self.assertEqual(acts, ["FAIL"])
         self.assertIn("does not exist", resp)
+
+    def test_treadmill_warning_escalates_reasoning_effort_to_high(self) -> None:
+        efforts: list[str] = []
+
+        def fake_client(body: dict[str, Any]) -> dict[str, Any]:
+            efforts.append(body.get("reasoning_effort", ""))
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"tc_{len(efforts)}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "note": "List directory again",
+                                                "steps": [{"action": "type", "text": "ls -la ~/Desktop", "submit": True}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            max_steps=100,
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_client,
+            ocr_engine=_FakeOCR([]),
+        )
+        # Repeat identical command 3 times with changing screenshots so stagnation stays 0;
+        # the 4th turn must receive [Treadmill guard] AND escalate reasoning_effort to 'high'!
+        for i in range(4):
+            png = _make_png(640, 360, bg=(20 + i * 35, 30, 40), box=(i * 120, 40, i * 120 + 180, 320))
+            agent.predict("Do task", {"screenshot": png})
+        self.assertEqual(efforts[3], "high")
+        last_user = [m for m in agent.messages if m["role"] == "user"][-1]["content"][0]["text"]
+        self.assertIn("[Treadmill guard]", last_user)
+        self.assertIn("Step 3/100", last_user)
 
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

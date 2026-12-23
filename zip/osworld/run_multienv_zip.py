@@ -377,6 +377,7 @@ def _worker_loop(
             base_reasoning_effort=args.base_reasoning_effort,
             max_tokens=args.max_tokens,
             temperature=args.temperature,
+            max_steps=args.max_steps,
             enable_macro_planner=not args.disable_macro_planner,
             enable_verify_before_done=not args.disable_verify_before_done,
             ocr_backend=args.ocr_backend,
