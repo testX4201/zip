@@ -338,18 +338,22 @@ class _ResilientEnvWrapper:
         logger: logging.Logger,
         max_retries: int = 6,
         retry_sleep_s: float = 3.0,
+        max_consecutive_dead_steps: int = 3,
     ) -> None:
         self._env = env
         self._logger = logger
         self._max_retries = max_retries
         self._retry_sleep_s = retry_sleep_s
+        self._max_consecutive_dead_steps = max(1, int(max_consecutive_dead_steps))
         self._last_good_screenshot: bytes | None = None
+        self._consecutive_dead_steps: int = 0
 
     def _ensure_screenshot(self, obs: Any, phase: str) -> Any:
         if not isinstance(obs, dict):
             return obs
         if isinstance(obs.get("screenshot"), (bytes, bytearray)) and obs["screenshot"]:
             self._last_good_screenshot = bytes(obs["screenshot"])
+            self._consecutive_dead_steps = 0
             return obs
         for attempt in range(1, self._max_retries + 1):
             self._logger.warning(
@@ -367,12 +371,21 @@ class _ResilientEnvWrapper:
                 continue
             if isinstance(refreshed, dict) and isinstance(refreshed.get("screenshot"), (bytes, bytearray)) and refreshed["screenshot"]:
                 self._last_good_screenshot = bytes(refreshed["screenshot"])
+                self._consecutive_dead_steps = 0
                 return refreshed
+        self._consecutive_dead_steps += 1
+        if self._consecutive_dead_steps >= self._max_consecutive_dead_steps:
+            raise RuntimeError(
+                f"Guest display permanently unreachable: screenshot remained None for "
+                f"{self._consecutive_dead_steps} consecutive {phase} calls."
+            )
         if self._last_good_screenshot is not None:
             self._logger.error(
-                "Screenshot remained None after %d retries on %s; reusing last valid frame to avoid fatal crash.",
+                "Screenshot remained None after %d retries on %s (dead streak %d/%d); reusing last valid frame.",
                 self._max_retries,
                 phase,
+                self._consecutive_dead_steps,
+                self._max_consecutive_dead_steps,
             )
             patched = dict(obs)
             patched["screenshot"] = self._last_good_screenshot
@@ -381,6 +394,7 @@ class _ResilientEnvWrapper:
 
     def reset(self, *args: Any, **kwargs: Any) -> Any:
         self._last_good_screenshot = None
+        self._consecutive_dead_steps = 0
         obs = self._env.reset(*args, **kwargs)
         return self._ensure_screenshot(obs, "reset")
 

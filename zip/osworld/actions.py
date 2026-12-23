@@ -463,8 +463,8 @@ def _compile_type_text(text: str) -> str:
 
     # Instant X11 clipboard paste with Ubuntu-compatible terminal detection (xprop WM_CLASS + /proc/<pid>/comm)
     # Detect terminal BEFORE loading clipboard so multiline heredocs pasted into Bash always end with '\n'
-    # and wait 0.14-0.22s after paste so X11 SelectionNotify never races with submit's Enter key.
-    paste_settle = 0.22 if len(text) > 800 else 0.14
+    # and scale post-paste settle with length so GNOME Terminal finishes echoing 1-3KB scripts before Enter.
+    paste_settle = min(0.75, 0.16 + len(text) / 4000.0)
     return (
         f"_txt = {text!r}; "
         "_sp = __import__('subprocess'); _sh = __import__('shutil'); _os = __import__('os'); "
@@ -1017,6 +1017,33 @@ def compile_desktop_steps(
                 cleaned = cleaned[:-1]
         except (TypeError, ValueError):
             pass
+
+    # v10.1: Even when the model omits a trailing `wait` after `type(cmd, submit=True)`,
+    # auto-attach adaptive pixel-settle wait for multiline heredocs & shell commands so
+    # fast commands still exit in ~0.35s while 0.5-3.5s scripts finish on the SAME turn
+    # instead of burning an extra pure_wait LLM step!
+    if (
+        compound
+        and adaptive_wait_sec <= 0.0
+        and len(cleaned) >= 1
+        and isinstance(cleaned[-1], dict)
+        and str(cleaned[-1].get("action", "")).lower() == "type"
+        and cleaned[-1].get("submit") is True
+    ):
+        t_raw = str(cleaned[-1].get("text") or "")
+        t_strip = t_raw.strip()
+        t_low = t_strip.lower()
+        if "\n" in t_raw:
+            adaptive_wait_sec = 3.5
+        elif len(t_strip) >= 8 or " " in t_strip:
+            heavy_cmd = any(
+                k in t_low
+                for k in (
+                    "python", "soffice", "libreoffice", "ffmpeg", "pdftoppm",
+                    "pdftotext", "convert ", "gs ", "gimp", "wps", "eog", " &",
+                )
+            )
+            adaptive_wait_sec = 2.5 if heavy_cmd else 1.5
 
     commands: list[str] = []
     use_adaptive = compound and adaptive_wait_sec > 0.0 and len(cleaned) >= 1

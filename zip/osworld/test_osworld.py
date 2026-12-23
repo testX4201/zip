@@ -1177,6 +1177,57 @@ class TestAgentEndToEndMock(unittest.TestCase):
             "medium",
         )
 
+    def test_v10p1_auto_adaptive_submit_and_dead_x11_breaker(self) -> None:
+        # 1. Multiline heredoc with submit=True auto-attaches 3.5s adaptive pixel-settle wait (zero manual wait needed!)
+        heredoc_cmds, _ = compile_desktop_steps(
+            [{"action": "type", "text": "cat > /tmp/a.py <<'EOF'\nprint(1)\nEOF\npython3 /tmp/a.py", "submit": True}]
+        )
+        compile(heredoc_cmds[0], "<v10p1_heredoc>", "exec")
+        self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.press('enter')", heredoc_cmds[0])
+        self.assertIn("_zw['wait'](3.500, 12, 6, 0.16)", heredoc_cmds[0])
+
+        # 2. Single-line python command auto-attaches 2.5s adaptive wait; fast shell cmd gets 1.5s; tiny cell value gets none
+        py_cmds, _ = compile_desktop_steps([{"action": "type", "text": "python3 /tmp/check.py", "submit": True}])
+        compile(py_cmds[0], "<v10p1_py>", "exec")
+        self.assertIn("_zw['wait'](2.500, 12, 6, 0.16)", py_cmds[0])
+
+        ls_cmds, _ = compile_desktop_steps([{"action": "type", "text": "ls -la", "submit": True}])
+        self.assertIn("_zw['wait'](1.500, 12, 6, 0.16)", ls_cmds[0])
+
+        cell_cmds, _ = compile_desktop_steps([{"action": "type", "text": "42", "submit": True}])
+        self.assertNotIn("_zw['wait']", cell_cmds[0])
+
+        # 3. Dead-X11 circuit breaker raises RuntimeError after 3 consecutive permanently-None steps
+        good_png = _make_png(64, 36)
+
+        class _DeadDisplayEnv:
+            def reset(self) -> dict[str, Any]:
+                return {"screenshot": good_png}
+
+            def step(self, _act: str) -> tuple[dict[str, Any], float, bool, dict[str, Any]]:
+                return {"screenshot": None}, 0.0, False, {}
+
+            def _get_obs(self) -> dict[str, Any]:
+                return {"screenshot": None}
+
+        import logging
+
+        wrapped = runner_mod._ResilientEnvWrapper(
+            _DeadDisplayEnv(),
+            logger=logging.getLogger("test.dead_x11"),
+            max_retries=1,
+            retry_sleep_s=0.0,
+            max_consecutive_dead_steps=3,
+        )
+        wrapped.reset()
+        # First 2 dead steps reuse last valid frame; 3rd raises RuntimeError to break zombie loop
+        obs1, _, _, _ = wrapped.step("pyautogui.press('enter')")
+        self.assertEqual(obs1["screenshot"], good_png)
+        obs2, _, _, _ = wrapped.step("pyautogui.press('enter')")
+        self.assertEqual(obs2["screenshot"], good_png)
+        with self.assertRaises(RuntimeError):
+            wrapped.step("pyautogui.press('enter')")
+
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             meta_path = os.path.join(tmp, "meta.json")
