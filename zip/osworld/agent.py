@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -34,6 +35,7 @@ from .prompt import SYSTEM_PROMPT_LINUX_GUI, build_gui_tools
 from .vision import (
     SCREEN_NOTE,
     HostOCR,
+    changed_region_roi,
     crop_roi_with_grid,
     encode_full_frame,
     frame_diff_ratio,
@@ -64,6 +66,15 @@ COMPACT_SYSTEM_PROMPT = (
     "using bullet sections: (1) Extracted Facts (exact names, IDs, dates, times, rooms, course codes, visual/image findings, requirements, file paths, numbers), "
     "(2) Completed Edits/Outputs, (3) Dead Ends / Failed Commands (so they are never repeated), and (4) Concrete Next Step. "
     "Never omit specific numbers, IDs, dates, times, or filenames from SEEN/SCREEN lines. No preamble."
+)
+
+SPEC_BRANCH_SYSTEM_PROMPT = (
+    "You are Zip's wait-time Speculative Branch Planner. While the desktop waits for a slow operation "
+    "(download, render, build, app launch), predict up to 2 high-confidence deterministic next-action branches "
+    "as raw JSON (no markdown fences): "
+    '{"branches": [{"match_all": ["distinctive visible phrase >=4 chars"], "match_any": [], "steps": [<desktop steps>], "note": "<=8 words"}]}. '
+    "ONLY emit a branch when a distinctive on-screen phrase unambiguously confirms the expected outcome and the next steps require zero unknown data. "
+    'If uncertain, return {"branches": []}.'
 )
 
 
@@ -212,6 +223,8 @@ class ZipOSWorldAgent:
         enable_llm_compaction: bool = True,
         enable_ocr_digests: bool = False,
         enable_verify_before_done: bool = True,
+        enable_delta_vision: bool = True,
+        enable_speculative_branching: bool = True,
         milestone_interval: int = 30,
         ocr_backend: str = "auto",
         full_max_dim: int = 1920,
@@ -246,6 +259,8 @@ class ZipOSWorldAgent:
         self.enable_llm_compaction = bool(enable_llm_compaction)
         self.enable_ocr_digests = bool(enable_ocr_digests)
         self.enable_verify_before_done = bool(enable_verify_before_done)
+        self.enable_delta_vision = bool(enable_delta_vision)
+        self.enable_speculative_branching = bool(enable_speculative_branching)
         self.milestone_interval = max(0, int(milestone_interval))
         self.full_max_dim = int(full_max_dim)
         self.full_jpeg_quality = max(45, min(95, int(full_jpeg_quality)))
@@ -265,13 +280,14 @@ class ZipOSWorldAgent:
         # Per-episode state (initialized in reset())
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._ocr_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._spec_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self.reset()
 
     def reset(self, runtime_logger: Optional[logging.Logger] = None) -> None:
         """Reset all per-task state for a new OSWorld episode or multi-phase task."""
         if runtime_logger is not None:
             self._logger = runtime_logger
-        for ex_attr in ("_executor", "_ocr_executor"):
+        for ex_attr in ("_executor", "_ocr_executor", "_spec_executor"):
             ex = getattr(self, ex_attr, None)
             if ex is not None:
                 try:
@@ -306,6 +322,9 @@ class ZipOSWorldAgent:
         self._done_verified_step: int = -1
         self._macro_future: Optional[concurrent.futures.Future[str]] = None
         self._macro_injected: bool = False
+        self._spec_future: Optional[concurrent.futures.Future[list[dict[str, Any]]]] = None
+        self._delta_streak: int = 0
+        self._force_full_next: bool = True
 
         # Telemetry
         self.stats: dict[str, Any] = {
@@ -317,6 +336,9 @@ class ZipOSWorldAgent:
             "roi_calls": 0,
             "ocr_calls": 0,
             "ocr_digests": 0,
+            "delta_frames": 0,
+            "speculative_calls": 0,
+            "speculative_hits": 0,
             "observed_notes": 0,
             "stagnation_events": 0,
             "compactions": 0,
@@ -437,6 +459,144 @@ class ZipOSWorldAgent:
                 plan = ""
         self._macro_injected = True
         return plan.strip()
+
+    def _extract_slow_wait_sec(self, emitted_actions: list[str]) -> float:
+        joined = " ".join(emitted_actions)
+        if "_zw['wait']" in joined:
+            return 0.0
+        return sum(float(m) for m in re.findall(r"time\.sleep\(([0-9.]+)\)", joined))
+
+    def _launch_speculative_branches(self, wait_note: str) -> None:
+        if not self.enable_speculative_branching or self._ocr.backend_name == "none":
+            return
+        if self._client_fn is None and not self.api_key:
+            return
+        if self._spec_executor is None:
+            self._spec_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        recent_ctx = "\n".join(self._recent_action_sigs[-5:])
+        mem_json = json.dumps(self.memory, ensure_ascii=False)[:1200] if self.memory else "{}"
+        user_txt = (
+            f"Instruction:\n{self.instruction[:1000]}\n\n"
+            f"Memory: {mem_json}\n"
+            f"Recent actions:\n{recent_ctx}\n"
+            f"Current slow wait reason: {wait_note[:220]}"
+        )
+        spec_body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": SPEC_BRANCH_SYSTEM_PROMPT},
+                {"role": "user", "content": user_txt},
+            ],
+            "max_tokens": 768,
+            "reasoning_effort": "none",
+            "stream": False,
+        }
+
+        def _run_spec() -> list[dict[str, Any]]:
+            try:
+                r = self._call_llm(spec_body)
+                self.stats["speculative_calls"] += 1
+                msg = (r.get("choices") or [{}])[0].get("message") or {}
+                raw = str(msg.get("content") or "").strip()
+                if raw.startswith("```"):
+                    raw = re.sub(r"^```[a-zA-Z]*\s*", "", raw)
+                    raw = re.sub(r"\s*```$", "", raw)
+                parsed = json.loads(raw)
+                branches = parsed.get("branches") if isinstance(parsed, dict) else None
+                return [b for b in branches[:2] if isinstance(b, dict)] if isinstance(branches, list) else []
+            except Exception:
+                return []
+
+        self._spec_future = self._spec_executor.submit(_run_spec)
+
+    def _try_consume_speculative_branch(
+        self, cur_png: bytes, cur_img: Any
+    ) -> Optional[tuple[str, list[str]]]:
+        fut = self._spec_future
+        self._spec_future = None
+        if fut is None or not fut.done() or self._ocr.backend_name == "none":
+            return None
+        try:
+            branches = fut.result(timeout=0.01) or []
+        except Exception:
+            return None
+        if not branches:
+            return None
+        digest = self._ocr.extract_screen_digest(cur_png, max_chars=2400)
+        self.stats["ocr_calls"] += 1
+        if not digest:
+            return None
+        low = digest.lower()
+        for idx, br in enumerate(branches):
+            m_all = [str(s).strip().lower() for s in (br.get("match_all") or []) if len(str(s).strip()) >= 4]
+            m_any = [str(s).strip().lower() for s in (br.get("match_any") or []) if len(str(s).strip()) >= 4]
+            if not m_all and not m_any:
+                continue
+            if m_all and not all(tok in low for tok in m_all):
+                continue
+            if m_any and not any(tok in low for tok in m_any):
+                continue
+            steps = br.get("steps")
+            if not isinstance(steps, list) or not steps:
+                continue
+            try:
+                cmds, _ = compile_desktop_steps(steps, width=self.screen_width, height=self.screen_height)
+            except ActionCompilationError:
+                continue
+            note = str(br.get("note") or f"Speculative branch #{idx + 1}").strip()[:120]
+            tc_id = f"spec_{self.step_count + 1}_{idx}"
+            # Keep conversation history & tool_call pairing 100% coherent
+            self.messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Step {self.step_count}/{self.max_steps} observation "
+                        f"(speculative branch matched via host OCR):\n{digest[:900]}"
+                    ),
+                }
+            )
+            self.messages.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {
+                                "name": "desktop",
+                                "arguments": json.dumps(
+                                    {"current_screen_facts": "", "note": note, "steps": steps},
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    ],
+                }
+            )
+            self.messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": f"Dispatched {len(cmds)} speculative GUI action(s): {self._summarize_steps_short(steps)}.",
+                }
+            )
+            self._prev_png = cur_png
+            self._prev_img = cur_img
+            self.step_count += 1
+            self._force_full_next = True
+            self._last_action_mutated = any(
+                str(s.get("action", "")).lower() not in ("wait", "move")
+                for s in steps
+                if isinstance(s, dict)
+            )
+            self.stats["speculative_hits"] += 1
+            self._trace(
+                "speculative_hit",
+                {"branch_idx": idx, "note": note, "actions": cmds, "match_all": m_all, "match_any": m_any},
+            )
+            return f"[Speculative hit] {note}", cmds
+        return None
 
     def _submit_ocr_digest(self, msg: dict[str, Any], png_bytes: bytes) -> None:
         """Compute host-side pixel OCR text digest asynchronously while the LLM call runs."""
@@ -770,14 +930,16 @@ class ZipOSWorldAgent:
             raise ValueError("ZipOSWorldAgent requires PNG bytes in obs['screenshot']")
         cur_png = bytes(cur_png)
         cur_img = open_screenshot_bytes(cur_png)
-
-        data_url, (sw, sh) = encode_full_frame(
-            cur_img, max_dim=self.full_max_dim, quality=self.full_jpeg_quality, grid=True
-        )
+        sw, sh = cur_img.size
         self.screen_width, self.screen_height = sw, sh
-        self._last_image_url = data_url
 
         user_response = obs.get("user_response")
+
+        # Fast-path: check if a wait-time speculative branch matched the real screen (~50ms, 0 API calls!)
+        if self.messages and not user_response and self._spec_future is not None:
+            spec_hit = self._try_consume_speculative_branch(cur_png, cur_img)
+            if spec_hit is not None:
+                return spec_hit
 
         had_treadmill = False
         budget_turn = False
@@ -786,6 +948,12 @@ class ZipOSWorldAgent:
         requested_effort = self._requested_next_effort
         self._requested_next_effort = None
         if not self.messages:
+            data_url, _ = encode_full_frame(
+                cur_img, max_dim=self.full_max_dim, quality=self.full_jpeg_quality, grid=True
+            )
+            self._last_image_url = data_url
+            self._delta_streak = 0
+            self._force_full_next = False
             self.instruction = instruction
             self.messages.append({"role": "system", "content": SYSTEM_PROMPT_LINUX_GUI})
             header_lines = [f"Instruction:\n{instruction}"]
@@ -891,9 +1059,52 @@ class ZipOSWorldAgent:
                 )
                 self._memory_dirty = False
                 self._last_memory_inject_step = self.step_count
+            # v12 Changed-Region Delta Vision: when only a localized area changed (<38% of screen)
+            # and a recent full frame is active, send a crisp native-1080p GLOBAL-ticked crop (~3x fewer tokens!)
+            use_delta_roi = None
+            if (
+                self.enable_delta_vision
+                and not self._force_full_next
+                and self._delta_streak < 3
+                and not user_response
+                and not is_milestone
+                and not budget_turn
+                and not stagnation_note
+                and self._stagnant_streak == 0
+                and self._error_streak == 0
+                and diff_ratio >= 0.0012
+                and self._prev_img is not None
+            ):
+                use_delta_roi = changed_region_roi(self._prev_img, cur_img)
+
+            if use_delta_roi is not None:
+                delta_res = crop_roi_with_grid(
+                    cur_png,
+                    use_delta_roi,
+                    max_dim=min(960, self.roi_max_dim),
+                    quality=self.full_jpeg_quality,
+                )
+                self._delta_streak += 1
+                self.stats["delta_frames"] += 1
+                self._last_image_url = delta_res["data_url"]
+                frame_caption = (
+                    "[Changed screen region only — rest of desktop unchanged from recent full frame]\n"
+                    + delta_res["note"]
+                )
+                frame_url = delta_res["data_url"]
+            else:
+                data_url, _ = encode_full_frame(
+                    cur_img, max_dim=self.full_max_dim, quality=self.full_jpeg_quality, grid=True
+                )
+                self._delta_streak = 0
+                self._force_full_next = False
+                self._last_image_url = data_url
+                frame_caption = SCREEN_NOTE
+                frame_url = data_url
+
             content_parts: list[dict[str, Any]] = [
-                {"type": "text", "text": "\n\n".join(note_parts) + "\n\n" + SCREEN_NOTE},
-                {"type": "image_url", "image_url": {"url": data_url}},
+                {"type": "text", "text": "\n\n".join(note_parts) + "\n\n" + frame_caption},
+                {"type": "image_url", "image_url": {"url": frame_url}},
             ]
             if stagnation_roi is not None:
                 content_parts.append({"type": "text", "text": stagnation_roi["note"]})
@@ -920,13 +1131,16 @@ class ZipOSWorldAgent:
         if did_compact:
             self.stats["compactions"] += 1
             self._memory_dirty = True
-        prune_old_images(
+            self._force_full_next = True
+        removed_imgs = prune_old_images(
             self.messages,
             keep_full=self.keep_full_images,
             max_images=self.prune_trigger_images + 2,
             trigger_images=self.prune_trigger_images,
             digest_fn=self._get_msg_digest if self.enable_ocr_digests else None,
         )
+        if removed_imgs > 0:
+            self._force_full_next = True
 
         just_used_roi = False
         verifying_done = False
@@ -1279,6 +1493,10 @@ class ZipOSWorldAgent:
                 return ask_user_question, []
 
             if emitted_actions is not None:
+                # v12 Wait-Time Speculative Branching: while VM sleeps >=4s, pre-plan deterministic next branches in parallel (0ms extra wall time!)
+                if emitted_actions not in (["DONE"], ["FAIL"], ["WAIT"]):
+                    if self._extract_slow_wait_sec(emitted_actions) >= 4.0:
+                        self._launch_speculative_branches("\n".join(commentary_parts).strip()[:220])
                 call_usage = resp.get("usage") if isinstance(resp, dict) else {}
                 c_pt = int((call_usage or {}).get("prompt_tokens") or 0)
                 c_ct = int(((call_usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens") or 0)

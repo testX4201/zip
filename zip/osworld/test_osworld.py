@@ -1285,6 +1285,163 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertIn("NEVER kill or close the pre-launched Chrome", SYSTEM_PROMPT_LINUX_GUI)
         self.assertIn("Output ZERO prose before tool calls", SYSTEM_PROMPT_LINUX_GUI)
 
+    def test_v12_delta_vision_guarded_chaining_and_speculative_branching(self) -> None:
+        from osworld import changed_region_roi
+        from osworld.actions import _ADAPTIVE_WAIT_RUNTIME
+
+        # 1. Changed-region delta vision isolates localized popup/dialog (<38% area) and returns None on full change
+        png_base = _make_png(1920, 1080, bg=(25, 25, 25))
+        png_popup = _make_png(1920, 1080, bg=(25, 25, 25), box=(1100, 400, 1450, 620))
+        png_full = _make_png(1920, 1080, bg=(220, 220, 220))
+        roi = changed_region_roi(png_base, png_popup)
+        self.assertIsNotNone(roi)
+        assert roi is not None
+        self.assertLess((roi["w"] / 1000.0) * (roi["h"] / 1000.0), 0.38)
+        self.assertIsNone(changed_region_roi(png_base, png_full))
+        self.assertIsNone(changed_region_roi(png_base, png_base))
+
+        # 2. Guarded visual chaining compiles cleanly and aborts remaining steps when click_text fails!
+        guarded, _ = compile_desktop_steps(
+            [
+                {"action": "click", "x": 50, "y": 50},
+                {"action": "wait_settled", "ms": 1500},
+                {"action": "click_text", "text": "Export", "ms": 2000},
+                {"action": "type", "text": "report.pdf", "submit": True},
+            ]
+        )
+        self.assertEqual(len(guarded), 1)
+        compile(guarded[0], "<v12_guarded>", "exec")
+        self.assertIn("_zw['wait_mid'](1.500)", guarded[0])
+        self.assertIn("_zw['click_text']('Export', 2.000, 1)", guarded[0])
+        self.assertIn("if _zw.get('ok', True) else None", guarded[0])
+
+        # Verify runtime guard abort: when _ocr_find returns None, ok flips False cleanly
+        ns: dict[str, Any] = {}
+        exec(_ADAPTIVE_WAIT_RUNTIME, ns)
+        ns["_ocr_find"] = lambda _n, _o=1: None
+        self.assertTrue(ns["ok"])
+        self.assertFalse(ns["click_text"]("MissingButton", 0.05, 1))
+        self.assertFalse(ns["ok"])
+
+        # 3. End-to-end Delta Vision + Wait-Time Speculative Branching HIT (~0 API calls on matched post-wait screen!)
+        api_calls: list[dict[str, Any]] = []
+
+        def fake_v12_client(body: dict[str, Any]) -> dict[str, Any]:
+            api_calls.append(body)
+            sys_txt = str(body["messages"][0].get("content", ""))
+            # Background speculative branch planner call
+            if "Speculative Branch Planner" in sys_txt:
+                return {
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "branches": [
+                                            {
+                                                "match_all": ["export complete"],
+                                                "match_any": [],
+                                                "steps": [{"action": "press", "text": "alt+f4"}],
+                                                "note": "Close completed export dialog",
+                                            }
+                                        ]
+                                    }
+                                ),
+                            },
+                        }
+                    ]
+                }
+            # Turn 0: emit a click (triggers popup on Turn 1 -> Delta Vision!)
+            if len([c for c in api_calls if "Speculative Branch Planner" not in str(c["messages"][0].get("content", ""))]) == 1:
+                return {
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "v12_t0",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "desktop",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "current_screen_facts": "",
+                                                    "note": "Open popup",
+                                                    "steps": [{"action": "click", "x": 200, "y": 200}],
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                }
+            # Turn 1 (saw delta crop!): emit a slow wait(5000) -> launches async speculative branch planner!
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "v12_t1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "Exporting...",
+                                                "note": "Wait for export",
+                                                "steps": [{"action": "wait", "ms": 5000}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        fake_ocr = _FakeOCR([{"text": "Export complete", "x": 500, "y": 500, "w": 120, "h": 20}])
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            enable_delta_vision=True,
+            enable_speculative_branching=True,
+            client_fn=fake_v12_client,
+            ocr_engine=fake_ocr,
+        )
+        # Turn 0: full frame
+        _, acts0 = agent.predict("Export file", {"screenshot": png_base})
+        self.assertEqual(len(acts0), 1)
+        self.assertEqual(agent.stats["delta_frames"], 0)
+        # Turn 1: localized popup -> delta vision fires! Emits wait(5000) -> launches speculative planner!
+        _, acts1 = agent.predict("Export file", {"screenshot": png_popup})
+        self.assertIn("time.sleep(5.000)", acts1[0])
+        self.assertEqual(agent.stats["delta_frames"], 1)
+        # Wait briefly for async speculative thread to finish (simulates VM sleeping 5s)
+        assert agent._spec_future is not None
+        agent._spec_future.result(timeout=5.0)
+        main_calls_before = len([c for c in api_calls if "Speculative Branch Planner" not in str(c["messages"][0].get("content", ""))])
+        # Turn 2: screen shows "Export complete" -> speculative hit fires with ZERO main LLM call!
+        resp2, acts2 = agent.predict("Export file", {"screenshot": png_full})
+        main_calls_after = len([c for c in api_calls if "Speculative Branch Planner" not in str(c["messages"][0].get("content", ""))])
+        self.assertEqual(main_calls_after, main_calls_before)
+        self.assertEqual(agent.stats["speculative_hits"], 1)
+        self.assertIn("[Speculative hit]", resp2)
+        self.assertIn("pyautogui.hotkey('alt', 'f4')", acts2[0])
+
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             meta_path = os.path.join(tmp, "meta.json")

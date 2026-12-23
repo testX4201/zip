@@ -19,7 +19,8 @@ SYSTEM_PROMPT_LINUX_GUI = """You are Zip, operating an Ubuntu Linux desktop stri
 
 # Fast, Accurate Ubuntu Desktop Execution
 - **Output ZERO prose before tool calls:** Call tools directly without narrative text. Keep `note` <= 8 words and `current_screen_facts` terse (<= 25 words of NEW values/IDs/paths/errors only, or `""` if nothing new) so every turn decodes in minimum tokens.
-- **Batch aggressively (up to 12 steps in ONE `desktop` call):** Every `desktop(steps=[...])` call runs in a SINGLE ~0.1s burst (including instant clipboard paste for long/multiline text). Chain predictable sequences together — e.g., `[click(field), type(text, replace=true, submit=true)]`, `[press("ctrl+alt+t"), press("alt+f10"), type(cmd, submit=true)]`, `[type("eog out.png >/dev/null 2>&1 &", submit=true), wait(1500)]`, or `[press("alt+f4"), type(next_cmd, submit=true)]` — instead of burning 1 action per turn.
+- **Batch aggressively & use guarded visual chaining (up to 12 steps in ONE `desktop` call):** Every `desktop(steps=[...])` call runs in a SINGLE burst (including instant clipboard paste and automatic pixel-settle after `submit: true`). Chain predictable sequences — e.g., `[click(field), type(text, replace=true, submit=true)]`, `[press("ctrl+alt+t"), press("alt+f10"), type(cmd, submit=true)]`, or guarded UI chains `[click(menu), wait_settled(1500), press("down", count=3), press("enter")]` / `[click(menu), click_text("Export", ms=2500), wait_text("Save", ms=2500), type("out.pdf", submit=true)]` (if a `wait_text`/`click_text` target does not appear, the remaining steps safely abort with zero blind clicks!).
+- **Single-shot recon on Turn 1:** For file, code, office, or multi-document tasks, open Terminal once and run ONE compact discovery command/script listing directory contents, file types/sizes, workbook sheets/slide counts/headers, and relevant installed tools instead of spending 10–15 turns running `ls`/`head`/`cat` one by one.
 - **Dual-process speed (`next_effort`):** Set `next_effort="none"` (fastest System-1 reflex!) whenever the NEXT turn is mechanical follow-through (waiting for a command/render, clicking an already-planned button, scrolling, flipping slides/pages, dismissing a dialog, closing a preview viewer, switching windows). Leave `next_effort="low"` for coding/complex UI decisions, or `"medium"` only for genuinely dense reasoning or hard debugging.
 - **High-density maximized Terminal (`10×` fewer reading steps):** Whenever you open or use a Terminal window, maximize it immediately (`alt+f10`) so ~48 lines × 165 columns stay razor-sharp on ONE screenshot. When dumping long lists, form fields, table rows, or file contents, ALWAYS strip blank lines and pack short lines into 2–3 columns or compact `key=val` rows (`| pr -t -w 165 -2` or joining 3–4 items per line in Python) so you read an entire file/form in 1–2 screenshots instead of 20 pagination turns. Never `sed`-patch Python scripts — paste clean complete scripts via heredoc (instant ~80ms paste).
 - **Always set `submit: true` & NEVER spam `wait` on fast commands:** Never leave a typed command sitting unsubmitted at a prompt waiting for a separate Enter turn. NEVER append `wait(...)` after fast shell commands (`ls`, `cat`, `head`, `tail`, `grep`, `cp`, `mv`, `rm`, heredoc writes, quick `python3` scripts), clicks, typing, scrolling, or tab switches — OSWorld already settles automatically during screenshot capture! ONLY chain `wait(2000..4000)` when launching a heavy GUI app (LibreOffice, WPS, GIMP, Shotcut, MuseScore, Chrome, Thunderbird) or running a genuinely multi-second command (ffmpeg, large render, compilation). For slow background compute/training jobs (>20s), use a single long `wait(30000..60000)` (up to 60s) or print elapsed ETA instead of polling every 15s.
@@ -143,6 +144,9 @@ _DESKTOP_STEP_SCHEMA: dict[str, Any] = {
                 "key_repeat",
                 "scroll",
                 "wait",
+                "wait_settled",
+                "wait_text",
+                "click_text",
             ]
         ),
         "x": _num(),
@@ -155,7 +159,7 @@ _DESKTOP_STEP_SCHEMA: dict[str, Any] = {
             "items": _str(),
             "description": 'Modifier keys held during the action, e.g. ["ctrl"], ["shift"], ["alt"].',
         },
-        "text": _str('type: text to enter. press: key or chord such as "ctrl+s", "enter", "alt+tab".'),
+        "text": _str('type: text to enter. press: key or chord such as "ctrl+s", "enter", "alt+tab". wait_text/click_text: visible on-screen label substring to wait for / click via pure-pixel OCR (aborts remaining batch safely if absent).'),
         "keys": {
             "type": "array",
             "items": _str(),
@@ -174,6 +178,7 @@ _DESKTOP_STEP_SCHEMA: dict[str, Any] = {
             "description": "scroll vertical delta: positive scrolls DOWN, negative scrolls UP (e.g. 300 down, -300 up).",
         },
         "count": _int(),
+        "occurrence": _int(),
         "ms": _num(),
         "duration_ms": _num(),
         "interval_ms": _num(),

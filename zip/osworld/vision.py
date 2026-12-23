@@ -333,6 +333,62 @@ def frame_diff_ratio(
     return round(changed_px / float(total), 5)
 
 
+def changed_region_roi(
+    prev_img: Optional[bytes | Image.Image],
+    cur_img: Optional[bytes | Image.Image],
+    *,
+    pad_norm: float = 65.0,
+    min_w: float = 280.0,
+    min_h: float = 190.0,
+    max_area_frac: float = 0.38,
+) -> Optional[dict[str, float]]:
+    """Return a padded global 0..1000 ROI enclosing all changed pixels when change is localized (< max_area_frac).
+
+    Enables FlashCUA-style delta-region vision over standard APIs: sends a sharp native-1080p crop
+    of only the changed dialog/popup/terminal area (~3x fewer vision tokens) while the recent
+    full frame stays cached in KV prefix. Returns None when change is tiny/empty or covers >= max_area_frac.
+    """
+    if prev_img is None or cur_img is None or np is None:
+        return None
+    img_a = prev_img if isinstance(prev_img, Image.Image) else open_screenshot_bytes(prev_img)
+    img_b = cur_img if isinstance(cur_img, Image.Image) else open_screenshot_bytes(cur_img)
+    if img_a.size != img_b.size:
+        return None
+    gw, gh = 160, 90
+    a = np.asarray(img_a.convert("L").resize((gw, gh), Image.Resampling.BILINEAR), dtype=np.int16)
+    b = np.asarray(img_b.convert("L").resize((gw, gh), Image.Resampling.BILINEAR), dtype=np.int16)
+    mask = np.abs(a - b) >= 14
+    # Ignore top 3% Ubuntu status bar clock ticks when isolating change bounds
+    mask[:3, :] = False
+    changed_frac = float(np.mean(mask))
+    if changed_frac < 0.0008 or changed_frac >= max_area_frac:
+        return None
+    ys, xs = np.where(mask)
+    if xs.size == 0:
+        return None
+    x1 = max(0.0, (float(xs.min()) / gw) * 1000.0 - pad_norm)
+    y1 = max(0.0, (float(ys.min()) / gh) * 1000.0 - pad_norm)
+    x2 = min(1000.0, ((float(xs.max()) + 1.0) / gw) * 1000.0 + pad_norm)
+    y2 = min(1000.0, ((float(ys.max()) + 1.0) / gh) * 1000.0 + pad_norm)
+    rw = x2 - x1
+    rh = y2 - y1
+    if rw < min_w:
+        extra = (min_w - rw) / 2.0
+        x1 = max(0.0, x1 - extra)
+        x2 = min(1000.0, x1 + min_w)
+        x1 = max(0.0, x2 - min_w)
+        rw = x2 - x1
+    if rh < min_h:
+        extra = (min_h - rh) / 2.0
+        y1 = max(0.0, y1 - extra)
+        y2 = min(1000.0, y1 + min_h)
+        y1 = max(0.0, y2 - min_h)
+        rh = y2 - y1
+    if (rw / 1000.0) * (rh / 1000.0) > max_area_frac:
+        return None
+    return {"x": round(x1, 1), "y": round(y1, 1), "w": round(rw, 1), "h": round(rh, 1)}
+
+
 def local_patch_diff_ratio(
     prev_png: Optional[bytes | Image.Image],
     cur_png: Optional[bytes | Image.Image],

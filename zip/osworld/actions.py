@@ -297,6 +297,9 @@ ALLOWED_ACTIONS: frozenset[str] = frozenset(
         "key_repeat",
         "scroll",
         "wait",
+        "wait_settled",
+        "wait_text",
+        "click_text",
     ]
 )
 
@@ -793,6 +796,22 @@ def compile_desktop_step(
         sec = max(0.05, min(60.0, ms / 1000.0))
         return [f"time.sleep({sec:.3f})"]
 
+    if action == "wait_settled":
+        ms = _finite_number(step.get("ms", step.get("timeout_ms", step.get("duration_ms", 2500))), "ms")
+        sec = max(0.2, min(15.0, ms / 1000.0))
+        return [f"_zw['wait_mid']({sec:.3f})"]
+
+    if action in ("wait_text", "click_text"):
+        needle = str(step.get("text") or "").strip()
+        if not needle:
+            raise ActionCompilationError(f"{action} requires a non-empty text string")
+        ms = _finite_number(step.get("ms", step.get("timeout_ms", 2500)), "ms")
+        sec = max(0.2, min(15.0, ms / 1000.0))
+        occ = max(1, min(10, int(_finite_number(step.get("occurrence", 1), "occurrence"))))
+        if action == "wait_text":
+            return [f"_zw['wait_text']({needle!r}, {sec:.3f}, {occ})"]
+        return [f"_zw['click_text']({needle!r}, {sec:.3f}, {occ})"]
+
     raise ActionCompilationError(f"Unhandled action: {action!r}")
 
 
@@ -884,8 +903,79 @@ _ADAPTIVE_WAIT_RUNTIME: str = (
     "            except Exception:\n"
     "                pass\n"
     "            _d = None\n"
+    "def _wait_mid(max_s):\n"
+    "    globals()['pre'] = _snap()\n"
+    "    _wait(max_s, 12, 6, 0.12)\n"
+    "def _ocr_find(needle, occ=1):\n"
+    "    global _d\n"
+    "    import shutil as _sh, subprocess as _sp, io as _io\n"
+    "    _ts = _sh.which('tesseract')\n"
+    "    if not _ts:\n"
+    "        return None\n"
+    "    try:\n"
+    "        from Xlib.display import Display\n"
+    "        from Xlib import X\n"
+    "        from PIL import Image as _Im\n"
+    "        if _d is None:\n"
+    "            _d = Display()\n"
+    "        r = _d.screen().root\n"
+    "        g = r.get_geometry()\n"
+    "        raw = r.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xffffffff).data\n"
+    "        if isinstance(raw, str):\n"
+    "            raw = raw.encode('latin1')\n"
+    "        im = _Im.frombytes('RGB', (g.width, g.height), raw, 'raw', 'BGRX')\n"
+    "        buf = _io.BytesIO(); im.save(buf, format='PNG')\n"
+    "        p = _sp.run([_ts, 'stdin', 'stdout', '--psm', '11', 'tsv'], input=buf.getvalue(), stdout=_sp.PIPE, stderr=_sp.DEVNULL, timeout=4, check=False)\n"
+    "        if p.returncode != 0:\n"
+    "            return None\n"
+    "        q = needle.lower(); hits = []; words = []\n"
+    "        for ln in p.stdout.decode('utf-8', 'ignore').splitlines()[1:]:\n"
+    "            c = ln.split('\\t')\n"
+    "            if len(c) < 12 or not c[11].strip(): continue\n"
+    "            try:\n"
+    "                x, y, w, h = int(c[6]), int(c[7]), int(c[8]), int(c[9])\n"
+    "            except Exception:\n"
+    "                continue\n"
+    "            t = c[11].strip(); words.append((t.lower(), x, y, w, h))\n"
+    "            if q in t.lower():\n"
+    "                hits.append((x + w // 2, y + h // 2))\n"
+    "        if not hits and ' ' in q:\n"
+    "            toks = q.split()\n"
+    "            for i in range(len(words) - len(toks) + 1):\n"
+    "                if all(toks[k] in words[i + k][0] for k in range(len(toks))):\n"
+    "                    x0 = min(words[i + k][1] for k in range(len(toks)))\n"
+    "                    y0 = min(words[i + k][2] for k in range(len(toks)))\n"
+    "                    x1 = max(words[i + k][1] + words[i + k][3] for k in range(len(toks)))\n"
+    "                    y1 = max(words[i + k][2] + words[i + k][4] for k in range(len(toks)))\n"
+    "                    hits.append(((x0 + x1) // 2, (y0 + y1) // 2))\n"
+    "        if len(hits) >= occ:\n"
+    "            return hits[occ - 1]\n"
+    "        return None\n"
+    "    except Exception:\n"
+    "        return None\n"
+    "def _wait_text(needle, max_s, occ=1):\n"
+    "    t0 = _t.monotonic()\n"
+    "    while True:\n"
+    "        pt = _ocr_find(needle, occ)\n"
+    "        if pt is not None:\n"
+    "            return pt\n"
+    "        if (_t.monotonic() - t0) >= max_s:\n"
+    "            globals()['ok'] = False\n"
+    "            return None\n"
+    "        _t.sleep(min(0.25, max(0.05, max_s - (_t.monotonic() - t0))))\n"
+    "def _click_text(needle, max_s, occ=1):\n"
+    "    pt = _wait_text(needle, max_s, occ)\n"
+    "    if pt is not None:\n"
+    "        import pyautogui as _pg\n"
+    "        _pg.click(x=pt[0], y=pt[1])\n"
+    "        return True\n"
+    "    return False\n"
+    "ok = True\n"
     "snap = _snap\n"
     "wait = _wait\n"
+    "wait_mid = _wait_mid\n"
+    "wait_text = _wait_text\n"
+    "click_text = _click_text\n"
 )
 
 
@@ -1047,22 +1137,32 @@ def compile_desktop_steps(
 
     commands: list[str] = []
     use_adaptive = compound and adaptive_wait_sec > 0.0 and len(cleaned) >= 1
+    has_guard_step = any(
+        isinstance(s, dict) and str(s.get("action", "")).lower() in ("wait_settled", "wait_text", "click_text")
+        for s in cleaned
+    )
+    has_text_guard = any(
+        isinstance(s, dict) and str(s.get("action", "")).lower() in ("wait_text", "click_text")
+        for s in cleaned
+    )
     wait_kind = _classify_wait_trigger(cleaned[-1]) if use_adaptive else "shell_cmd"
-    if use_adaptive:
+    if use_adaptive or has_guard_step:
         commands.append(f"_zw = {{}}; exec({_ADAPTIVE_WAIT_RUNTIME!r}, _zw)")
 
     last_idx = len(cleaned) - 1
+    seen_text_guard = False
     for idx, step in enumerate(cleaned):
+        step_act = str(step.get("action", "")).lower() if isinstance(step, dict) else ""
         is_trigger = use_adaptive and idx == last_idx
         is_type_submit = (
             is_trigger
-            and isinstance(step, dict)
-            and str(step.get("action", "")).lower() == "type"
+            and step_act == "type"
             and step.get("submit") is True
         )
+        step_cmds: list[str] = []
         if is_trigger and not is_type_submit:
-            commands.append("_zw['pre'] = _zw['snap']()")
-        commands.extend(
+            step_cmds.append("_zw['pre'] = _zw['snap']()")
+        step_cmds.extend(
             compile_desktop_step(
                 step,
                 width=width,
@@ -1073,7 +1173,17 @@ def compile_desktop_steps(
         nxt = cleaned[idx + 1] if idx + 1 < len(cleaned) else None
         settle = _post_chord_settle_sec(step, nxt)
         if settle > 0.0:
-            commands.append(f"time.sleep({settle:.3f})")
+            step_cmds.append(f"time.sleep({settle:.3f})")
+
+        if seen_text_guard and has_text_guard:
+            # Guard every post-prediction step: if wait_text/click_text failed, abort remaining steps safely!
+            joined = "; ".join(step_cmds)
+            commands.append(f"(exec({joined!r}, globals(), locals()) if _zw.get('ok', True) else None)")
+        else:
+            commands.extend(step_cmds)
+
+        if step_act in ("wait_text", "click_text"):
+            seen_text_guard = True
 
     if use_adaptive:
         if wait_kind == "gui_launch":
@@ -1082,9 +1192,11 @@ def compile_desktop_steps(
             min_diff, settle_diff, init_s = 24, 8, 0.16
         else:
             min_diff, settle_diff, init_s = 12, 6, 0.10
-        commands.append(
-            f"_zw['wait']({adaptive_wait_sec:.3f}, {min_diff}, {settle_diff}, {init_s:.2f})"
-        )
+        wait_cmd = f"_zw['wait']({adaptive_wait_sec:.3f}, {min_diff}, {settle_diff}, {init_s:.2f})"
+        if seen_text_guard and has_text_guard:
+            commands.append(f"({wait_cmd} if _zw.get('ok', True) else None)")
+        else:
+            commands.append(wait_cmd)
 
     if compound and commands:
         return ["pyautogui.PAUSE = 0.01; " + "; ".join(commands)], deduped_mash
