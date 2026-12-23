@@ -463,7 +463,8 @@ def _compile_type_text(text: str) -> str:
 
     # Instant X11 clipboard paste with Ubuntu-compatible terminal detection (xprop WM_CLASS + /proc/<pid>/comm)
     # Detect terminal BEFORE loading clipboard so multiline heredocs pasted into Bash always end with '\n'
-    # and execute on the very first Enter under bracketed-paste mode (zero "EOF awaiting Enter" turns).
+    # and wait 0.18-0.28s after paste so X11 SelectionNotify never races with submit's Enter key.
+    paste_settle = 0.28 if len(text) > 800 else 0.18
     return (
         f"_txt = {text!r}; "
         "_sp = __import__('subprocess'); _sh = __import__('shutil'); _os = __import__('os'); "
@@ -480,7 +481,7 @@ def _compile_type_text(text: str) -> str:
         "(_sp.run([_xc, '-selection', 'clipboard'], input=_ptxt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=3, check=False).returncode == 0) if _xc "
         "else ((_sp.run([_xs, '--clipboard', '--input'], input=_ptxt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=3, check=False).returncode == 0) if _xs else False)"
         "); "
-        "((pyautogui.hotkey('ctrl', 'shift', 'v') if _is_term else pyautogui.hotkey('ctrl', 'v')), time.sleep(0.08)) "
+        f"((pyautogui.hotkey('ctrl', 'shift', 'v') if _is_term else pyautogui.hotkey('ctrl', 'v')), time.sleep({paste_settle:.2f})) "
         f"if _cb_ok else ({xdotool_lines_expr} if _xd else {fallback_tuple})"
     )
 

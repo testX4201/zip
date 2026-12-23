@@ -745,8 +745,8 @@ class ZipOSWorldAgent:
                 if (self._prev_png is not None and self._prev_png == cur_png)
                 else frame_diff_ratio(self._prev_img if self._prev_img is not None else self._prev_png, cur_img)
             )
-            major_screen_change = diff_ratio >= 0.55
-            mechanical_reflex = bool(self._last_action_mechanical and diff_ratio < 0.05)
+            major_screen_change = diff_ratio >= 0.45
+            mechanical_reflex = bool(self._last_action_mechanical and diff_ratio < 0.08)
             stagnation_note, stagnation_roi = self._build_stagnation_feedback(cur_png, cur_img, diff_ratio)
             macro_plan = self._collect_macro_plan(timeout_s=0.05)
             self._trace(
