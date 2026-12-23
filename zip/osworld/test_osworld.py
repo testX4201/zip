@@ -385,8 +385,8 @@ class TestVisionAndCompaction(unittest.TestCase):
                                 "name": "desktop",
                                 "arguments": json.dumps(
                                     {
+                                        "current_screen_facts": f"Page {i} shows COMP3230 needed 6 credits, Room MB201",
                                         "note": f"Step {i}",
-                                        "observed": f"Page {i} shows COMP3230 needed 6 credits, Room MB201",
                                         "steps": [{"action": "press", "text": "right"}],
                                     }
                                 ),

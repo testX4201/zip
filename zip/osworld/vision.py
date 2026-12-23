@@ -199,7 +199,7 @@ def encode_full_frame(
     png_bytes: bytes,
     *,
     max_dim: int = 1920,
-    quality: int = 90,
+    quality: int = 88,
     grid: bool = True,
 ) -> tuple[str, tuple[int, int]]:
     """Encode full screenshot PNG bytes into a JPEG data URL with Zip's global 0..1000 grid."""

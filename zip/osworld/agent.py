@@ -151,8 +151,8 @@ class ZipOSWorldAgent:
         max_internal_subturns: int = 6,
         keep_full_images: int = 4,
         prune_trigger_images: int = 10,
-        compact_at_messages: int = 168,
-        compact_keep_recent: int = 66,
+        compact_at_messages: int = 480,
+        compact_keep_recent: int = 210,
         max_steps: int = 500,
         enable_macro_planner: bool = True,
         enable_llm_compaction: bool = True,
@@ -992,10 +992,10 @@ class ZipOSWorldAgent:
 
                     summary_str = self._summarize_steps_short(steps)
                     note_str = str(args.get("note") or "").strip()
-                    observed_str = str(args.get("observed") or "").strip()
+                    observed_str = str(args.get("current_screen_facts") or args.get("observed") or "").strip()
                     if observed_str:
                         self.stats["observed_notes"] += 1
-                        commentary_parts.append(f"[Observed] {observed_str[:300]}")
+                        commentary_parts.append(f"[Screen] {observed_str[:320]}")
                     if note_str:
                         commentary_parts.append(note_str)
                     # Semantic treadmill detector: catch repeating exploration/file-reading/script-rewrite loops

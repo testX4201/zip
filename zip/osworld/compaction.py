@@ -140,7 +140,7 @@ def _summarize_message(msg: dict[str, Any]) -> str:
                 args = {}
             if name == "desktop" and isinstance(args, dict):
                 note = str(args.get("note") or "").strip()
-                observed = str(args.get("observed") or "").strip()
+                observed = str(args.get("current_screen_facts") or args.get("observed") or "").strip()
                 steps = args.get("steps") or []
                 acts = []
                 for s in steps[:6]:
@@ -236,9 +236,9 @@ def compact_trajectory(
     messages: list[dict[str, Any]],
     memory: dict[str, str],
     *,
-    max_messages: int = 96,
-    keep_recent: int = 36,
-    max_ledger_lines: int = 80,
+    max_messages: int = 480,
+    keep_recent: int = 210,
+    max_ledger_lines: int = 120,
     summarizer_fn: Any = None,
     digest_fn: Optional[Callable[[dict[str, Any]], str]] = None,
 ) -> bool:

@@ -28,8 +28,8 @@ SYSTEM_PROMPT_LINUX_GUI = """You are Zip, operating an Ubuntu Linux desktop stri
 - For drag-and-drop, sliders, resizing, or canvas selection, use `desktop(action="drag", x, y, x2, y2)` (or `points` for multi-waypoint paths).
 
 # Long-Horizon Discipline (Multi-Step Tasks)
-- **Record facts immediately, NEVER re-read:** Whenever new task-relevant data appears on screen (email text, PDF/image contents, spreadsheet rows, filenames, URLs, API payloads, dates, times, rooms, course codes, landmark/image identifications, or errors), ALWAYS record the exact facts in `desktop(observed="...")` (and/or `memory(action="set", key, value)`) in the SAME turn BEFORE moving on! Older screenshots are pruned after a few turns, while `observed` notes and `memory` survive permanently across the entire trajectory and compaction. Never loop re-running `cat`/`ls` or re-viewing pages you already read.
-- **Move from exploration to execution fast (avoid terminal micro-script loops):** Do not spend dozens of steps iteratively rewriting small throwaway parsing scripts or re-inspecting the same folders/pages. Once you inspect the source documents (directly in the GUI or with ONE clean extraction pass), save the structured facts in `memory(set)`, call `reason(question=..., effort="high")` once if the task involves scheduling, constraints, conflicts, or calculations (costs ZERO environment steps!), and promptly execute the actual edits/enrolments/calendar/file updates!
+- **Record facts immediately, NEVER re-read:** On every `desktop(...)` call, you MUST fill `current_screen_facts` FIRST with the concrete facts/values/filenames/IDs/dates/times/rooms/errors CURRENTLY VISIBLE on screen from the previous step (NEVER describe the action you are about to run — put that in `note`). Also store structured checklists/mappings in `memory(action="set", key, value)`. Never loop re-running `cat`/`ls`/`pdftotext` or re-viewing pages you already read.
+- **Move from exploration to execution fast (no perfectionism loops):** Do not spend dozens of steps iteratively rewriting small throwaway parsing scripts or re-inspecting folders/slides you already inspected. Extract the required facts cleanly once, execute the actual target edits/enrolments/calendar/file updates promptly, visually verify the final deliverable ONCE, and call `finish(status="done")`.
 - Watch carefully for hidden requirements: exact file paths, filenames, capitalization, formatting, column headers, cell coordinates, sort order, export format, or multi-phase instructions.
 - ALWAYS save modified files explicitly (`ctrl+s` or File -> Save/Export) and visually confirm unsaved indicators (`*` in titlebars/tabs) are cleared before finishing.
 
@@ -186,16 +186,16 @@ _GUI_TOOLS: list[dict[str, Any]] = [
         "desktop",
         "Execute 1 to 12 mouse/keyboard/wait actions on the Ubuntu desktop. All coordinates are GLOBAL 0 to 1000 from top-left matching the yellow axis ticks.",
         {
+            "current_screen_facts": _str("REQUIRED FIRST FIELD: Transcribe concrete NEW facts/values/filenames/IDs/dates/times/rooms/errors CURRENTLY VISIBLE on this screenshot BEFORE acting (e.g. 'Attachment_4 is invoice.pdf; terminal shows 7 rows: fyp25012 Apr 22 10:00 CB313'). NEVER describe the action you are about to run here (put that in `note`). Pass '' ONLY if nothing new is visible."),
             "steps": {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": 12,
                 "items": _DESKTOP_STEP_SCHEMA,
             },
-            "note": _str("Brief 1-line summary of what this batch intends to accomplish."),
-            "observed": _str("REQUIRED concise factual note of NEW task-relevant data just seen on the current screenshot (exact IDs, names, dates, times, rooms, paths, course codes, visual findings, or errors). Pass '' ONLY if nothing new appeared. Survives screenshot pruning and compaction."),
+            "note": _str("Brief 1-line summary of what `steps` is about to do."),
         },
-        ["steps", "observed"],
+        ["current_screen_facts", "steps"],
     ),
     _tool(
         "vision",
