@@ -23,6 +23,11 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Optional
 
+try:
+    import requests as _requests  # type: ignore
+except Exception:  # pragma: no cover
+    _requests = None
+
 from .actions import ActionCompilationError, compile_desktop_steps
 from .compaction import compact_trajectory, count_active_images, prune_old_images
 from .prompt import SYSTEM_PROMPT_LINUX_GUI, build_gui_tools
@@ -73,6 +78,21 @@ def _resolve_chat_endpoint(base_url: str) -> str:
     return f"{clean}/chat/completions"
 
 
+def _make_http_session() -> Any:
+    if _requests is None:
+        return None
+    sess = _requests.Session()
+    try:
+        from requests.adapters import HTTPAdapter  # type: ignore
+
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+    except Exception:
+        pass
+    return sess
+
+
 def _post_chat_completions(
     *,
     endpoint: str,
@@ -81,22 +101,55 @@ def _post_chat_completions(
     timeout_s: float = 120.0,
     max_retries: int = 4,
     logger: Optional[logging.Logger] = None,
+    session: Any = None,
 ) -> dict[str, Any]:
-    """POST OpenAI-compatible chat/completions with retry and reasoning_effort fallback."""
+    """POST OpenAI-compatible chat/completions with HTTP Keep-Alive, retry, and reasoning_effort fallback."""
     payload = dict(body)
     last_err: Optional[Exception] = None
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "Zip-OSWorld-GUI/1.0",
+    }
 
     for attempt in range(max_retries):
         raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if session is not None:
+            try:
+                resp = session.post(endpoint, data=raw_bytes, headers=headers, timeout=timeout_s)
+                if resp.status_code == 200:
+                    return resp.json()
+                err_body = (resp.text or "")[:600]
+                if resp.status_code == 400 and "reasoning_effort" in payload and "reasoning_effort" in err_body.lower():
+                    payload.pop("reasoning_effort", None)
+                    if logger:
+                        logger.warning("API rejected reasoning_effort; retrying without it.")
+                    continue
+                last_err = LLMAPIError(f"HTTP {resp.status_code} from {endpoint}: {err_body}")
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
+                    backoff = min(20.0, 1.5 * (2**attempt))
+                    if logger:
+                        logger.warning("Transient HTTP %s; retrying in %.1fs...", resp.status_code, backoff)
+                    time.sleep(backoff)
+                    continue
+                raise last_err
+            except LLMAPIError:
+                raise
+            except Exception as exc:
+                last_err = LLMAPIError(f"Network/JSON error from {endpoint}: {exc}")
+                if attempt + 1 < max_retries:
+                    backoff = min(15.0, 1.2 * (2**attempt))
+                    if logger:
+                        logger.warning("Transient transport error (%s); retrying in %.1fs...", exc, backoff)
+                    time.sleep(backoff)
+                    continue
+                raise last_err from exc
+
         req = urllib.request.Request(
             endpoint,
             data=raw_bytes,
             method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-                "User-Agent": "Zip-OSWorld-GUI/1.0",
-            },
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
@@ -151,7 +204,7 @@ class ZipOSWorldAgent:
         temperature: float = 0.0,
         max_internal_subturns: int = 6,
         keep_full_images: int = 2,
-        prune_trigger_images: int = 6,
+        prune_trigger_images: int = 8,
         compact_at_messages: int = 300,
         compact_keep_recent: int = 130,
         max_steps: int = 500,
@@ -199,6 +252,7 @@ class ZipOSWorldAgent:
         self._client_fn = client_fn
         self._ocr = ocr_engine if ocr_engine is not None else HostOCR(backend=ocr_backend)
         self._tools = build_gui_tools()
+        self._http_session = _make_http_session()
         self._logger: logging.Logger = logging.getLogger("zip.osworld")
 
         # Set externally by OSWorld's `_configure_agent_for_task`
@@ -310,6 +364,7 @@ class ZipOSWorldAgent:
                 body=body,
                 timeout_s=self.timeout_s,
                 logger=self._logger,
+                session=self._http_session,
             )
         dt = time.perf_counter() - t0
         self.stats["api_calls"] += 1
@@ -480,20 +535,26 @@ class ZipOSWorldAgent:
             or budget_turn
         ):
             return "high"
+        # Note: major_screen_change (window switches / slide flips) no longer forces medium
+        # (it caused 70-86% of unnecessary medium escalations in v8.2-v9.2).
         if (
-            self.step_count == 0
+            self.step_count <= 1
             or milestone_turn
-            or major_screen_change
-            or just_used_roi
             or after_compaction
             or self._error_streak == 1
             or self._stagnant_streak == 2
+            or (just_used_roi and self._stagnant_streak >= 1)
         ):
             return "medium"
+        if just_used_roi and self.base_reasoning_effort == "none":
+            return "low"
         if requested_effort in ("none", "low", "medium"):
             return requested_effort
-        if mechanical_reflex:
+        if mechanical_reflex and self._stagnant_streak == 0 and self._error_streak == 0:
             return "none"
+        # Protect Turn 1 (step_count == 2, first turn after Turn-0 macro/init) when base='none'
+        if self.base_reasoning_effort == "none" and self.step_count == 2:
+            return "low"
         return self.base_reasoning_effort
 
     def _summarize_steps_short(self, steps: list[dict[str, Any]]) -> str:
@@ -708,7 +769,7 @@ class ZipOSWorldAgent:
         cur_png = bytes(cur_png)
         cur_img = open_screenshot_bytes(cur_png)
 
-        data_url, (sw, sh) = encode_full_frame(cur_img, max_dim=self.full_max_dim, quality=82, grid=True)
+        data_url, (sw, sh) = encode_full_frame(cur_img, max_dim=self.full_max_dim, quality=76, grid=True)
         self.screen_width, self.screen_height = sw, sh
         self._last_image_url = data_url
 
@@ -747,7 +808,7 @@ class ZipOSWorldAgent:
                 else frame_diff_ratio(self._prev_img if self._prev_img is not None else self._prev_png, cur_img)
             )
             major_screen_change = diff_ratio >= 0.45
-            mechanical_reflex = bool(self._last_action_mechanical and diff_ratio < 0.08)
+            mechanical_reflex = bool(self._last_action_mechanical)
             stagnation_note, stagnation_roi = self._build_stagnation_feedback(cur_png, cur_img, diff_ratio)
             macro_plan = self._collect_macro_plan(timeout_s=0.05)
             self._trace(
@@ -1039,11 +1100,21 @@ class ZipOSWorldAgent:
                         for s in steps
                         if isinstance(s, dict)
                     )
-                    self._last_action_mechanical = all(
-                        str(s.get("action", "")).lower() in ("wait", "scroll", "move")
-                        for s in steps
-                        if isinstance(s, dict)
-                    )
+                    _NAV_KEYS = {
+                        "pagedown", "pageup", "pgdn", "pgup", "down", "up", "left", "right",
+                        "home", "end", "esc", "escape", "enter", "return", "alt+tab", "alt+f4",
+                    }
+                    def _is_mechanical_step(s: Any) -> bool:
+                        if not isinstance(s, dict):
+                            return False
+                        act = str(s.get("action", "")).lower()
+                        if act in ("wait", "scroll", "move"):
+                            return True
+                        if act == "press":
+                            raw_k = str(s.get("text") or s.get("key") or "").strip().lower()
+                            return raw_k in _NAV_KEYS
+                        return False
+                    self._last_action_mechanical = all(_is_mechanical_step(s) for s in steps)
                     req_eff = str(args.get("next_effort") or "").strip().lower()
                     self._requested_next_effort = req_eff if req_eff in ("none", "low", "medium") else None
                     click_step = next(

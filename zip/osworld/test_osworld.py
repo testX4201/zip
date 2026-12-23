@@ -863,7 +863,8 @@ class TestAgentEndToEndMock(unittest.TestCase):
             ),
             "none",
         )
-        # Safety override: major screen change or error MUST upgrade requested 'none' to medium/high
+        # v10: major_screen_change (window switches / slide flips) must NOT override requested 'none' to 'medium',
+        # while genuine errors/stagnation/verifying_done MUST still upgrade to medium/high!
         self.assertEqual(
             agent_eff._pick_reasoning_effort(
                 just_used_roi=False,
@@ -872,8 +873,19 @@ class TestAgentEndToEndMock(unittest.TestCase):
                 major_screen_change=True,
                 requested_effort="none",
             ),
+            "none",
+        )
+        agent_eff._error_streak = 1
+        self.assertEqual(
+            agent_eff._pick_reasoning_effort(
+                just_used_roi=False,
+                verifying_done=False,
+                force_none=False,
+                requested_effort="none",
+            ),
             "medium",
         )
+        agent_eff._error_streak = 0
         self.assertEqual(
             agent_eff._pick_reasoning_effort(
                 just_used_roi=False,
@@ -1027,6 +1039,143 @@ class TestAgentEndToEndMock(unittest.TestCase):
             png = _make_png(640, 360, bg=(20 + i * 10, 20, 30), box=(i * 40, 20, i * 40 + 80, 120))
             agent2.predict("Build solution", {"screenshot": png})
         self.assertNotIn("high", effs)
+
+    def test_v10_adaptive_wait_long_sleep_and_lean_effort_routing(self) -> None:
+        # 1. Chained medium wait after shell cmd compiles to adaptive pixel-settle wait (min_diff=12)
+        cmd_shell, _ = compile_desktop_steps(
+            [
+                {"action": "click", "x": 500, "y": 500},
+                {"action": "type", "text": "python3 quick.py", "submit": True},
+                {"action": "wait", "ms": 3000},
+            ]
+        )
+        self.assertEqual(len(cmd_shell), 1)
+        compile(cmd_shell[0], "<v10_shell_adaptive>", "exec")
+        self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.press('enter')", cmd_shell[0])
+        self.assertIn("_zw['wait'](3.000, 12, 6, 0.16)", cmd_shell[0])
+
+        # 2. Chained wait after GUI app launch uses stricter window threshold (min_diff=180)
+        cmd_gui, _ = compile_desktop_steps(
+            [
+                {"action": "type", "text": "wps deck.pptx >/dev/null 2>&1 &", "submit": True},
+                {"action": "wait", "ms": 4000},
+            ]
+        )
+        compile(cmd_gui[0], "<v10_gui_adaptive>", "exec")
+        self.assertIn("_zw['wait'](4.000, 180, 16, 0.35)", cmd_gui[0])
+
+        # 3. Chained wait after UI click uses ui_click threshold (min_diff=24) and snaps before click
+        cmd_click, _ = compile_desktop_steps(
+            [
+                {"action": "click", "x": 300, "y": 400},
+                {"action": "wait", "ms": 2500},
+            ]
+        )
+        compile(cmd_click[0], "<v10_click_adaptive>", "exec")
+        self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.click(", cmd_click[0])
+        self.assertIn("_zw['wait'](2.500, 24, 8, 0.22)", cmd_click[0])
+
+        # 4. Standalone long wait supports up to 60s (clamped at 60.0s, not 15.0s!)
+        long_wait, _ = compile_desktop_steps([{"action": "wait", "ms": 45000}])
+        self.assertIn("time.sleep(45.000)", long_wait[0])
+        clamped_wait, _ = compile_desktop_steps([{"action": "wait", "ms": 120000}])
+        self.assertIn("time.sleep(60.000)", clamped_wait[0])
+
+        # 5. Live execution test of adaptive runtime: early-exits rapidly when screen changes & settles
+        from osworld.actions import _ADAPTIVE_WAIT_RUNTIME
+        import time as _t
+
+        ns: dict[str, Any] = {}
+        exec(_ADAPTIVE_WAIT_RUNTIME, ns)
+        frames = [b"\x00" * 500, b"\x01" * 500, b"\x01" * 500, b"\x01" * 500]
+        ns["_snap"] = lambda: frames.pop(0) if frames else b"\x01" * 500
+        ns["pre"] = ns["_snap"]()
+        t0 = _t.monotonic()
+        ns["wait"](4.0, 12, 6, 0.05)
+        dt = _t.monotonic() - t0
+        self.assertLess(dt, 1.0)
+
+        # 6. Navigation keys (pagedown / alt+f4) trigger System-1 'none' even on major screen change (diff >= 0.45)!
+        effs: list[str] = []
+
+        def fake_nav(body: dict[str, Any]) -> dict[str, Any]:
+            effs.append(body.get("reasoning_effort", ""))
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"nav_{len(effs)}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "Slide visible.",
+                                                "note": "Next slide",
+                                                "steps": [{"action": "press", "text": "pagedown"}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent_nav = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_nav,
+            ocr_engine=_FakeOCR([]),
+        )
+        png_dark = _make_png(640, 360, bg=(10, 10, 10))
+        png_light = _make_png(640, 360, bg=(240, 240, 240))
+        agent_nav.predict("Review slides", {"screenshot": png_dark})
+        agent_nav.predict("Review slides", {"screenshot": png_light})
+        self.assertEqual(effs[0], "medium")  # Turn 0
+        self.assertEqual(effs[1], "none")    # pagedown -> System-1 'none' despite diff=1.0!
+
+        # 7. base_reasoning_effort='none' protects Turn 0 (step_count<=1 -> medium), Turn 1 (step_count==2 -> low), ROI (low), error/stag
+        agent_turbo = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            base_reasoning_effort="none",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            ocr_engine=_FakeOCR([]),
+        )
+        agent_turbo.step_count = 1
+        self.assertEqual(
+            agent_turbo._pick_reasoning_effort(just_used_roi=False, verifying_done=False, force_none=False),
+            "medium",
+        )
+        agent_turbo.step_count = 2
+        self.assertEqual(
+            agent_turbo._pick_reasoning_effort(just_used_roi=False, verifying_done=False, force_none=False),
+            "low",
+        )
+        agent_turbo.step_count = 5
+        self.assertEqual(
+            agent_turbo._pick_reasoning_effort(just_used_roi=False, verifying_done=False, force_none=False),
+            "none",
+        )
+        self.assertEqual(
+            agent_turbo._pick_reasoning_effort(just_used_roi=True, verifying_done=False, force_none=False),
+            "low",
+        )
+        agent_turbo._stagnant_streak = 1
+        self.assertEqual(
+            agent_turbo._pick_reasoning_effort(just_used_roi=True, verifying_done=False, force_none=False),
+            "medium",
+        )
 
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

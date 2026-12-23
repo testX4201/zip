@@ -463,8 +463,8 @@ def _compile_type_text(text: str) -> str:
 
     # Instant X11 clipboard paste with Ubuntu-compatible terminal detection (xprop WM_CLASS + /proc/<pid>/comm)
     # Detect terminal BEFORE loading clipboard so multiline heredocs pasted into Bash always end with '\n'
-    # and wait 0.18-0.28s after paste so X11 SelectionNotify never races with submit's Enter key.
-    paste_settle = 0.28 if len(text) > 800 else 0.18
+    # and wait 0.14-0.22s after paste so X11 SelectionNotify never races with submit's Enter key.
+    paste_settle = 0.22 if len(text) > 800 else 0.14
     return (
         f"_txt = {text!r}; "
         "_sp = __import__('subprocess'); _sh = __import__('shutil'); _os = __import__('os'); "
@@ -568,6 +568,7 @@ def compile_desktop_step(
     *,
     width: int = 1920,
     height: int = 1080,
+    pre_submit_snap: bool = False,
 ) -> list[str]:
     """Compile a single Zip desktop step dict into one or more pyautogui command strings."""
     if not isinstance(step, dict):
@@ -723,6 +724,8 @@ def compile_desktop_step(
             parts.append("pyautogui.press('backspace')")
         parts.append(_compile_type_text(text))
         if step.get("submit") is True:
+            if pre_submit_snap:
+                parts.append("_zw['pre'] = _zw['snap']()")
             parts.append("pyautogui.press('enter')")
         return ["; ".join(parts)]
 
@@ -787,10 +790,125 @@ def compile_desktop_step(
 
     if action == "wait":
         ms = _finite_number(step.get("ms", step.get("duration_ms", 1000)), "ms")
-        sec = max(0.05, min(15.0, ms / 1000.0))
+        sec = max(0.05, min(60.0, ms / 1000.0))
         return [f"time.sleep({sec:.3f})"]
 
     raise ActionCompilationError(f"Unhandled action: {action!r}")
+
+
+_GUI_LAUNCH_HINTS: tuple[str, ...] = (
+    " &",
+    "&>",
+    "libreoffice",
+    "soffice",
+    "wps",
+    "wpp",
+    "et ",
+    "gimp",
+    "shotcut",
+    "musescore",
+    "mscore",
+    "eog",
+    "evince",
+    "thunderbird",
+    "chrome",
+    "chromium",
+    "firefox",
+    "vlc",
+    "blender",
+    "nautilus",
+    "code ",
+)
+
+# Pure X11 framebuffer pixel-settle wait (zero a11y, zero subprocesses, clean Display close).
+# Samples ~246 rows x 80 staggered color bytes (~19 KB) so blinking cursors (<=3 diffs) are
+# ignored while a new shell prompt/output (>=12 diffs) or GUI window (>=180 diffs) triggers
+# early exit ~0.35-0.75s instead of sleeping blindly for 2.5-5.0s.
+_ADAPTIVE_WAIT_RUNTIME: str = (
+    "import time as _t\n"
+    "_d = None\n"
+    "def _snap():\n"
+    "    global _d\n"
+    "    try:\n"
+    "        from Xlib.display import Display\n"
+    "        from Xlib import X\n"
+    "        if _d is None:\n"
+    "            _d = Display()\n"
+    "        r = _d.screen().root\n"
+    "        g = r.get_geometry()\n"
+    "        y0 = min(48, g.height // 8)\n"
+    "        gh = max(16, g.height - y0 - min(48, g.height // 8))\n"
+    "        raw = r.get_image(0, y0, g.width, gh, X.ZPixmap, 0xffffffff).data\n"
+    "        if isinstance(raw, str):\n"
+    "            raw = raw.encode('latin1')\n"
+    "        rb = max(4, len(raw) // gh)\n"
+    "        st = max(1, (rb // 80) | 1)\n"
+    "        out = bytearray()\n"
+    "        for row in range(0, gh, 4):\n"
+    "            off = row * rb\n"
+    "            out.extend(raw[off:off + rb:st])\n"
+    "        return bytes(out)\n"
+    "    except Exception:\n"
+    "        return None\n"
+    "def _diff(a, b):\n"
+    "    if a is None or b is None or len(a) != len(b):\n"
+    "        return 999999\n"
+    "    return sum(x != y for x, y in zip(a, b))\n"
+    "def _wait(max_s, min_diff, settle_diff, init_s):\n"
+    "    global _d\n"
+    "    try:\n"
+    "        pre = globals().get('pre')\n"
+    "        if pre is None:\n"
+    "            _t.sleep(max_s)\n"
+    "            return\n"
+    "        t0 = _t.monotonic()\n"
+    "        _t.sleep(min(init_s, max_s))\n"
+    "        f1 = _snap()\n"
+    "        while (_t.monotonic() - t0) < max_s:\n"
+    "            rem = max_s - (_t.monotonic() - t0)\n"
+    "            if rem <= 0.02:\n"
+    "                break\n"
+    "            _t.sleep(min(0.18, rem))\n"
+    "            f2 = _snap()\n"
+    "            if f2 is None:\n"
+    "                break\n"
+    "            if _diff(f2, pre) >= min_diff and _diff(f2, f1) <= settle_diff:\n"
+    "                break\n"
+    "            f1 = f2\n"
+    "    except Exception:\n"
+    "        _t.sleep(max_s)\n"
+    "    finally:\n"
+    "        if _d is not None:\n"
+    "            try:\n"
+    "                _d.close()\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "            _d = None\n"
+    "snap = _snap\n"
+    "wait = _wait\n"
+)
+
+
+def _classify_wait_trigger(step: dict[str, Any]) -> str:
+    """Classify the step immediately preceding a trailing adaptive wait: 'gui_launch', 'ui_click', or 'shell_cmd'."""
+    if not isinstance(step, dict):
+        return "shell_cmd"
+    act = str(step.get("action", "")).lower()
+    if act in ("click", "double_click", "triple_click", "right_click"):
+        return "ui_click"
+    if act == "press":
+        raw = step.get("text") if step.get("text") is not None else (step.get("keys") or step.get("key"))
+        try:
+            if tuple(parse_chord(raw)) in _WINDOW_LAUNCH_CHORDS:
+                return "gui_launch"
+        except ActionCompilationError:
+            pass
+        return "ui_click"
+    if act == "type":
+        low = str(step.get("text") or "").lower()
+        if low.rstrip().endswith("&") or any(h in low for h in _GUI_LAUNCH_HINTS):
+            return "gui_launch"
+    return "shell_cmd"
 
 
 _WINDOW_LAUNCH_CHORDS: frozenset[tuple[str, ...]] = frozenset(
@@ -881,6 +999,9 @@ def compile_desktop_steps(
 
     # Drop redundant trailing wait (<= 1000ms) when preceded by real GUI actions
     # because OSWorld's post-action sleep + screenshot capture already provides settle time.
+    # For medium trailing waits (1000ms < ms <= 6000ms), upgrade to pure-pixel adaptive settle
+    # wait so fast commands exit in ~0.35s while slow commands/apps still wait up to max_sec.
+    adaptive_wait_sec: float = 0.0
     if (
         len(cleaned) >= 2
         and isinstance(cleaned[-1], dict)
@@ -888,18 +1009,56 @@ def compile_desktop_steps(
     ):
         raw_ms = cleaned[-1].get("ms", cleaned[-1].get("duration_ms", 1000))
         try:
-            if float(raw_ms) <= 1000.0:
+            ms_val = float(raw_ms)
+            if ms_val <= 1000.0:
+                cleaned = cleaned[:-1]
+            elif compound and ms_val <= 6000.0:
+                adaptive_wait_sec = ms_val / 1000.0
                 cleaned = cleaned[:-1]
         except (TypeError, ValueError):
             pass
 
     commands: list[str] = []
+    use_adaptive = compound and adaptive_wait_sec > 0.0 and len(cleaned) >= 1
+    wait_kind = _classify_wait_trigger(cleaned[-1]) if use_adaptive else "shell_cmd"
+    if use_adaptive:
+        commands.append(f"_zw = {{}}; exec({_ADAPTIVE_WAIT_RUNTIME!r}, _zw)")
+
+    last_idx = len(cleaned) - 1
     for idx, step in enumerate(cleaned):
-        commands.extend(compile_desktop_step(step, width=width, height=height))
+        is_trigger = use_adaptive and idx == last_idx
+        is_type_submit = (
+            is_trigger
+            and isinstance(step, dict)
+            and str(step.get("action", "")).lower() == "type"
+            and step.get("submit") is True
+        )
+        if is_trigger and not is_type_submit:
+            commands.append("_zw['pre'] = _zw['snap']()")
+        commands.extend(
+            compile_desktop_step(
+                step,
+                width=width,
+                height=height,
+                pre_submit_snap=is_type_submit,
+            )
+        )
         nxt = cleaned[idx + 1] if idx + 1 < len(cleaned) else None
         settle = _post_chord_settle_sec(step, nxt)
         if settle > 0.0:
             commands.append(f"time.sleep({settle:.3f})")
+
+    if use_adaptive:
+        if wait_kind == "gui_launch":
+            min_diff, settle_diff, init_s = 180, 16, 0.35
+        elif wait_kind == "ui_click":
+            min_diff, settle_diff, init_s = 24, 8, 0.22
+        else:
+            min_diff, settle_diff, init_s = 12, 6, 0.16
+        commands.append(
+            f"_zw['wait']({adaptive_wait_sec:.3f}, {min_diff}, {settle_diff}, {init_s:.2f})"
+        )
+
     if compound and commands:
         return ["pyautogui.PAUSE = 0.01; " + "; ".join(commands)], deduped_mash
     return commands, deduped_mash
