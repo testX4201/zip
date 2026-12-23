@@ -152,8 +152,8 @@ class ZipOSWorldAgent:
         max_internal_subturns: int = 6,
         keep_full_images: int = 2,
         prune_trigger_images: int = 6,
-        compact_at_messages: int = 480,
-        compact_keep_recent: int = 210,
+        compact_at_messages: int = 300,
+        compact_keep_recent: int = 130,
         max_steps: int = 500,
         enable_macro_planner: bool = True,
         enable_llm_compaction: bool = True,
@@ -237,6 +237,8 @@ class ZipOSWorldAgent:
         self._prev_img: Any = None
         self._last_image_url: Optional[str] = None
         self._last_action_mutated: bool = False
+        self._last_action_mechanical: bool = False
+        self._requested_next_effort: Optional[str] = None
         self._last_click_pt: Optional[tuple[float, float]] = None
         self._recent_clicks: list[tuple[float, float]] = []
         self._recent_action_sigs: list[str] = []
@@ -464,6 +466,8 @@ class ZipOSWorldAgent:
         budget_turn: bool = False,
         major_screen_change: bool = False,
         after_compaction: bool = False,
+        mechanical_reflex: bool = False,
+        requested_effort: Optional[str] = None,
     ) -> str:
         if force_none:
             return "none"
@@ -485,6 +489,10 @@ class ZipOSWorldAgent:
             or self._stagnant_streak == 2
         ):
             return "medium"
+        if requested_effort in ("none", "low", "medium"):
+            return requested_effort
+        if mechanical_reflex:
+            return "none"
         return self.base_reasoning_effort
 
     def _summarize_steps_short(self, steps: list[dict[str, Any]]) -> str:
@@ -699,7 +707,7 @@ class ZipOSWorldAgent:
         cur_png = bytes(cur_png)
         cur_img = open_screenshot_bytes(cur_png)
 
-        data_url, (sw, sh) = encode_full_frame(cur_img, max_dim=self.full_max_dim, grid=True)
+        data_url, (sw, sh) = encode_full_frame(cur_img, max_dim=self.full_max_dim, quality=82, grid=True)
         self.screen_width, self.screen_height = sw, sh
         self._last_image_url = data_url
 
@@ -708,6 +716,9 @@ class ZipOSWorldAgent:
         had_treadmill = False
         budget_turn = False
         major_screen_change = False
+        mechanical_reflex = False
+        requested_effort = self._requested_next_effort
+        self._requested_next_effort = None
         if not self.messages:
             self.instruction = instruction
             self.messages.append({"role": "system", "content": SYSTEM_PROMPT_LINUX_GUI})
@@ -734,7 +745,8 @@ class ZipOSWorldAgent:
                 if (self._prev_png is not None and self._prev_png == cur_png)
                 else frame_diff_ratio(self._prev_img if self._prev_img is not None else self._prev_png, cur_img)
             )
-            major_screen_change = diff_ratio >= 0.60
+            major_screen_change = diff_ratio >= 0.55
+            mechanical_reflex = bool(self._last_action_mechanical and diff_ratio < 0.05)
             stagnation_note, stagnation_roi = self._build_stagnation_feedback(cur_png, cur_img, diff_ratio)
             macro_plan = self._collect_macro_plan(timeout_s=0.05)
             self._trace(
@@ -871,6 +883,8 @@ class ZipOSWorldAgent:
                 budget_turn=budget_turn,
                 major_screen_change=major_screen_change,
                 after_compaction=after_compaction,
+                mechanical_reflex=mechanical_reflex,
+                requested_effort=requested_effort,
             )
             just_used_roi = False
             verifying_done = False
@@ -880,6 +894,8 @@ class ZipOSWorldAgent:
             budget_turn = False
             major_screen_change = False
             after_compaction = False
+            mechanical_reflex = False
+            requested_effort = None
 
             eff_max_tokens = (
                 max(self.max_tokens, 16384)
@@ -1008,12 +1024,19 @@ class ZipOSWorldAgent:
                         )
                         continue
 
-                    # Track mutation & click coordinates for stagnation / loop detection on the next obs
+                    # Track mutation, mechanical-reflex & click coordinates for next obs
                     self._last_action_mutated = any(
                         str(s.get("action", "")).lower() not in ("wait", "move")
                         for s in steps
                         if isinstance(s, dict)
                     )
+                    self._last_action_mechanical = all(
+                        str(s.get("action", "")).lower() in ("wait", "scroll", "move")
+                        for s in steps
+                        if isinstance(s, dict)
+                    )
+                    req_eff = str(args.get("next_effort") or "").strip().lower()
+                    self._requested_next_effort = req_eff if req_eff in ("none", "low", "medium") else None
                     click_step = next(
                         (
                             s
@@ -1056,11 +1079,11 @@ class ZipOSWorldAgent:
                     )
                     inspect_like = sum(
                         1
-                        for s_sig in self._recent_action_sigs[-10:]
+                        for s_sig in self._recent_action_sigs[-7:]
                         if any(tok in s_sig for tok in inspect_tokens)
                     )
                     exact_dups = self._recent_action_sigs.count(sig)
-                    if exact_dups >= 3 or (len(self._recent_action_sigs) >= 10 and inspect_like >= 9):
+                    if exact_dups >= 3 or (len(self._recent_action_sigs) >= 7 and inspect_like >= 6):
                         self._treadmill_warning = (
                             "[Treadmill guard] You have spent many consecutive steps inspecting, scripting, or paging through files without modifying the target deliverable. "
                             "STOP re-reading or rewriting helper scripts! Save what you already know into memory(set), call reason(effort='high') once to finalize your exact plan, "

@@ -850,6 +850,39 @@ class TestAgentEndToEndMock(unittest.TestCase):
             agent_eff._pick_reasoning_effort(just_used_roi=False, verifying_done=True, force_none=False),
             "high",
         )
+        # Verify v9 Dual-Process System-1 'none' reflex & next_effort hint + safety override
+        self.assertEqual(
+            agent_eff._pick_reasoning_effort(
+                just_used_roi=False, verifying_done=False, force_none=False, mechanical_reflex=True
+            ),
+            "none",
+        )
+        self.assertEqual(
+            agent_eff._pick_reasoning_effort(
+                just_used_roi=False, verifying_done=False, force_none=False, requested_effort="none"
+            ),
+            "none",
+        )
+        # Safety override: major screen change or error MUST upgrade requested 'none' to medium/high
+        self.assertEqual(
+            agent_eff._pick_reasoning_effort(
+                just_used_roi=False,
+                verifying_done=False,
+                force_none=False,
+                major_screen_change=True,
+                requested_effort="none",
+            ),
+            "medium",
+        )
+        self.assertEqual(
+            agent_eff._pick_reasoning_effort(
+                just_used_roi=False,
+                verifying_done=True,
+                force_none=False,
+                requested_effort="none",
+            ),
+            "high",
+        )
 
         # _ResilientEnvWrapper recovers from transient screenshot=None timeouts
         good_png = _make_png(64, 36)
