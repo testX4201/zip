@@ -334,22 +334,30 @@ class HostOCR:
                 self._backend = "none"
                 return
 
+            if self._requested in ("auto", "tesseract"):
+                if shutil.which("tesseract"):
+                    self._backend = "tesseract"
+                    return
+                if self._requested == "tesseract":
+                    self._backend = "none"
+                    return
+
             if self._requested in ("auto", "rapidocr"):
                 try:
                     from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
-                    self._rapid = RapidOCR()
+                    # Pin ONNXRuntime to 1 intra/inter thread so parallel worker processes
+                    # never oversubscribe host CPU cores alongside KVM/QEMU VMs.
+                    try:
+                        self._rapid = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+                    except TypeError:
+                        self._rapid = RapidOCR()
                     self._backend = "rapidocr"
                     return
                 except Exception:
                     if self._requested == "rapidocr":
                         self._backend = "none"
                         return
-
-            if self._requested in ("auto", "tesseract"):
-                if shutil.which("tesseract"):
-                    self._backend = "tesseract"
-                    return
 
             self._backend = "none"
 
@@ -365,6 +373,7 @@ class HostOCR:
         roi: Optional[dict[str, Any]] = None,
         near: Optional[tuple[float, float]] = None,
         limit: int = 32,
+        max_full_dim: int = 0,
     ) -> list[dict[str, Any]]:
         self._init_backend()
         if self._backend == "none":
@@ -384,12 +393,19 @@ class HostOCR:
             work = raw
             off_x, off_y = 0, 0
 
-        # Upscale small ROI crops 2x for sharper small-font recognition
+        # Optionally downscale full-frame OCR digests (e.g. 1280px); avoid expensive 2x upscaling
+        # for RapidOCR on CPU-only hosts (only upscale small crops when using tesseract).
         scale = 1.0
-        if roi is not None and max(work.size) < 700:
+        if roi is not None and self._backend == "tesseract" and max(work.size) < 700:
             scale = 2.0
             work = work.resize(
                 (int(work.size[0] * scale), int(work.size[1] * scale)),
+                Image.Resampling.LANCZOS,
+            )
+        elif roi is None and max_full_dim > 0 and max(work.size) > max_full_dim:
+            scale = max_full_dim / float(max(work.size))
+            work = work.resize(
+                (max(64, int(round(work.size[0] * scale))), max(64, int(round(work.size[1] * scale)))),
                 Image.Resampling.LANCZOS,
             )
 
@@ -472,7 +488,7 @@ class HostOCR:
         Used to preserve screen knowledge when older screenshots are pruned from context so
         long-horizon trajectories never suffer visual amnesia across emails, PDFs, or terminals.
         """
-        labels = self.recognize(png_bytes, roi=None, near=None, limit=180)
+        labels = self.recognize(png_bytes, roi=None, near=None, limit=180, max_full_dim=1280)
         if not labels:
             return ""
 

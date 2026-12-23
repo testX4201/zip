@@ -53,10 +53,10 @@ REASON_SYSTEM_PROMPT = (
 
 COMPACT_SYSTEM_PROMPT = (
     "You are Zip's Factual State Compactor for a long-horizon Ubuntu desktop agent. "
-    "Distill the prior ledger, SCREEN OCR digests, and newly evicted turns into a dense, lossless Working State Ledger (<=450 words) "
-    "using bullet sections: (1) Extracted Facts (exact names, IDs, dates, times, rooms, course codes, requirements, file paths, numbers seen on screen), "
+    "Distill the prior ledger, SEEN/SCREEN visual observations, and newly evicted turns into a dense, lossless Working State Ledger (<=450 words) "
+    "using bullet sections: (1) Extracted Facts (exact names, IDs, dates, times, rooms, course codes, visual/image findings, requirements, file paths, numbers), "
     "(2) Completed Edits/Outputs, (3) Dead Ends / Failed Commands (so they are never repeated), and (4) Concrete Next Step. "
-    "Never omit specific numbers, IDs, dates, times, or filenames from SCREEN lines. No preamble."
+    "Never omit specific numbers, IDs, dates, times, or filenames from SEEN/SCREEN lines. No preamble."
 )
 
 
@@ -150,12 +150,12 @@ class ZipOSWorldAgent:
         max_internal_subturns: int = 6,
         keep_full_images: int = 4,
         prune_trigger_images: int = 10,
-        compact_at_messages: int = 96,
-        compact_keep_recent: int = 36,
+        compact_at_messages: int = 168,
+        compact_keep_recent: int = 66,
         max_steps: int = 500,
         enable_macro_planner: bool = True,
         enable_llm_compaction: bool = True,
-        enable_ocr_digests: bool = True,
+        enable_ocr_digests: bool = False,
         enable_verify_before_done: bool = True,
         milestone_interval: int = 20,
         ocr_backend: str = "auto",
@@ -228,6 +228,7 @@ class ZipOSWorldAgent:
         self._last_memory_inject_step: int = -99
         self._ocr_futures: dict[int, concurrent.futures.Future[str]] = {}
         self._ocr_digests: dict[int, str] = {}
+        self._ocr_pending: int = 0
         self.step_count: int = 0
         self.instruction: str = ""
         self._prev_png: Optional[bytes] = None
@@ -254,6 +255,7 @@ class ZipOSWorldAgent:
             "roi_calls": 0,
             "ocr_calls": 0,
             "ocr_digests": 0,
+            "observed_notes": 0,
             "stagnation_events": 0,
             "compactions": 0,
             "prompt_tokens": 0,
@@ -377,15 +379,21 @@ class ZipOSWorldAgent:
         """Compute host-side pixel OCR text digest asynchronously while the LLM call runs."""
         if not self.enable_ocr_digests or self._ocr.backend_name == "none":
             return
+        # Backpressure guard: never allow background OCR tasks to pile up and starve host CPU
+        if self._ocr_pending >= 3:
+            return
         if self._ocr_executor is None:
             self._ocr_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         mid = id(msg)
+        self._ocr_pending += 1
 
         def _extract() -> str:
             try:
                 return self._ocr.extract_screen_digest(png_bytes, max_chars=1200)
             except Exception:
                 return ""
+            finally:
+                self._ocr_pending = max(0, self._ocr_pending - 1)
 
         self._ocr_futures[mid] = self._ocr_executor.submit(_extract)
 
@@ -398,7 +406,7 @@ class ZipOSWorldAgent:
         if fut is None:
             return ""
         try:
-            dig = str(fut.result(timeout=0.6) or "").strip()
+            dig = str(fut.result(timeout=1.5) or "").strip()
         except Exception:
             dig = ""
         self._ocr_digests[mid] = dig
@@ -761,8 +769,8 @@ class ZipOSWorldAgent:
                 content_parts.append({"type": "image_url", "image_url": {"url": stagnation_roi["data_url"]}})
             obs_msg: dict[str, Any] = {"role": "user", "content": content_parts}
             self.messages.append(obs_msg)
-            # Only run background OCR digest when the screen meaningfully changed
-            if diff_ratio >= 0.015:
+            # Run background OCR digest whenever the screen visibly changed (including small terminal text updates)
+            if diff_ratio >= 0.002:
                 self._submit_ocr_digest(obs_msg, cur_png)
 
         self._prev_png = cur_png
@@ -965,6 +973,10 @@ class ZipOSWorldAgent:
 
                     summary_str = self._summarize_steps_short(steps)
                     note_str = str(args.get("note") or "").strip()
+                    observed_str = str(args.get("observed") or "").strip()
+                    if observed_str:
+                        self.stats["observed_notes"] += 1
+                        commentary_parts.append(f"[Observed] {observed_str[:300]}")
                     if note_str:
                         commentary_parts.append(note_str)
                     # Semantic treadmill detector: catch repeating exploration/file-reading/script-rewrite loops
@@ -1111,7 +1123,9 @@ class ZipOSWorldAgent:
                         "cached_tokens": c_ct,
                         "completion_tokens": c_out,
                         "compactions": self.stats["compactions"],
+                        "observed_notes": self.stats["observed_notes"],
                         "ocr_digests": self.stats["ocr_digests"],
+                        "ocr_pending": self._ocr_pending,
                         "memory_keys": len(self.memory),
                         "active_images": count_active_images(self.messages),
                         "commentary": "\n".join(commentary_parts).strip()[:240],

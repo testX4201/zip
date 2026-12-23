@@ -140,6 +140,7 @@ def _summarize_message(msg: dict[str, Any]) -> str:
                 args = {}
             if name == "desktop" and isinstance(args, dict):
                 note = str(args.get("note") or "").strip()
+                observed = str(args.get("observed") or "").strip()
                 steps = args.get("steps") or []
                 acts = []
                 for s in steps[:6]:
@@ -159,6 +160,8 @@ def _summarize_message(msg: dict[str, Any]) -> str:
                 desc = ", ".join(acts)
                 if note:
                     desc = f"{note} [{desc}]"
+                if observed:
+                    parts.append(f"SEEN: {observed[:700].replace(chr(10), ' ')}")
                 parts.append(f"desktop: {desc}")
             elif name == "vision" and isinstance(args, dict):
                 parts.append(

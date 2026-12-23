@@ -62,7 +62,9 @@ class _FakeOCR(HostOCR):
     def backend_name(self) -> str:
         return "fake_ocr"
 
-    def recognize(self, png_bytes: bytes, *, roi=None, near=None, limit: int = 32) -> list[dict[str, Any]]:
+    def recognize(
+        self, png_bytes: bytes, *, roi=None, near=None, limit: int = 32, max_full_dim: int = 0
+    ) -> list[dict[str, Any]]:
         return list(self._fake_labels[:limit])
 
 
@@ -350,6 +352,50 @@ class TestVisionAndCompaction(unittest.TestCase):
         self.assertTrue(seen_evicted)
         self.assertIn("SCREEN:", seen_evicted[0])
         self.assertIn("COMP3278 Still Needed 6 credits", seen_evicted[0])
+
+    def test_desktop_observed_field_survives_compaction(self) -> None:
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": SYSTEM_PROMPT_LINUX_GUI},
+            {"role": "user", "content": [{"type": "text", "text": "Instruction: Enroll courses."}]},
+        ]
+        for i in range(12):
+            cid = f"obs_{i}"
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": "desktop",
+                                "arguments": json.dumps(
+                                    {
+                                        "note": f"Step {i}",
+                                        "observed": f"Page {i} shows COMP3230 needed 6 credits, Room MB201",
+                                        "steps": [{"action": "press", "text": "right"}],
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                }
+            )
+            messages.append({"role": "tool", "tool_call_id": cid, "content": "Dispatched"})
+            messages.append({"role": "user", "content": f"Step {i + 1}/500 observation."})
+
+        captured: list[str] = []
+        compacted = compact_trajectory(
+            messages,
+            {},
+            max_messages=12,
+            keep_recent=6,
+            summarizer_fn=lambda _p, ev, _m: captured.append(ev) or "Kept COMP3230",
+        )
+        self.assertTrue(compacted)
+        self.assertTrue(captured)
+        self.assertIn("SEEN: Page 0 shows COMP3230 needed 6 credits, Room MB201", captured[0])
 
     def test_host_ocr_extract_screen_digest_groups_rows(self) -> None:
         fake = _FakeOCR(

@@ -26,7 +26,7 @@ SYSTEM_PROMPT_LINUX_GUI = """You are Zip, operating an Ubuntu Linux desktop stri
 - For drag-and-drop, sliders, resizing, or canvas selection, use `desktop(action="drag", x, y, x2, y2)` (or `points` for multi-waypoint paths).
 
 # Long-Horizon Discipline (Multi-Step Tasks)
-- **Record facts immediately, NEVER re-read:** Whenever you read task-critical data from an email, PDF, spreadsheet, webpage, or terminal output (names, IDs, dates, times, rooms, course codes, requirements, file paths), IMMEDIATELY call `memory(action="set", key, value)` in the same turn (alongside your next action) BEFORE scrolling or switching windows! Never loop re-running `cat`/`ls` on files you already read.
+- **Record facts immediately, NEVER re-read:** Whenever new task-relevant data appears on screen (email text, PDF/image contents, spreadsheet rows, filenames, URLs, API payloads, dates, times, rooms, course codes, landmark/image identifications, or errors), ALWAYS record the exact facts in `desktop(observed="...")` (and/or `memory(action="set", key, value)`) in the SAME turn BEFORE moving on! Older screenshots are pruned after a few turns, while `observed` notes and `memory` survive permanently across the entire trajectory and compaction. Never loop re-running `cat`/`ls` or re-viewing pages you already read.
 - **Move from exploration to execution fast (avoid terminal micro-script loops):** Do not spend dozens of steps iteratively rewriting small throwaway parsing scripts or re-inspecting the same folders/pages. Once you inspect the source documents (directly in the GUI or with ONE clean extraction pass), save the structured facts in `memory(set)`, call `reason(question=..., effort="high")` once if the task involves scheduling, constraints, conflicts, or calculations (costs ZERO environment steps!), and promptly execute the actual edits/enrolments/calendar/file updates!
 - Watch carefully for hidden requirements: exact file paths, filenames, capitalization, formatting, column headers, cell coordinates, sort order, export format, or multi-phase instructions.
 - ALWAYS save modified files explicitly (`ctrl+s` or File -> Save/Export) and visually confirm unsaved indicators (`*` in titlebars/tabs) are cleared before finishing.
@@ -190,7 +190,8 @@ _GUI_TOOLS: list[dict[str, Any]] = [
                 "maxItems": 12,
                 "items": _DESKTOP_STEP_SCHEMA,
             },
-            "note": _str("Brief 1-line summary of key newly observed fact (if any) and what this batch intends to accomplish."),
+            "note": _str("Brief 1-line summary of what this batch intends to accomplish."),
+            "observed": _str("Concise factual record of NEW task-relevant data just seen on the current screenshot (exact IDs, dates, times, rooms, paths, course codes, visual descriptions, or errors) so it is never forgotten after screenshot pruning. Omit if nothing new appeared."),
         },
         ["steps"],
     ),

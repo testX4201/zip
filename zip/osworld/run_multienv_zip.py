@@ -22,6 +22,11 @@ from multiprocessing import Manager, Process, current_process
 from pathlib import Path
 from typing import Any
 
+# Pin native BLAS/OpenMP/ONNX thread pools before worker processes import numpy/RapidOCR
+# so parallel Docker KVM VMs + host OCR never oversubscribe CPU cores.
+for _thr_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_thr_var, "1")
+
 # Ensure this `zip/osworld` package is importable regardless of cwd
 _ZIP_PARENT = str(Path(__file__).resolve().parents[1])
 if _ZIP_PARENT not in sys.path:
