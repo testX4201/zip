@@ -13,11 +13,13 @@ SYSTEM_PROMPT_LINUX_GUI = """You are Zip, operating an Ubuntu Linux desktop stri
 - Every screenshot has a subtle cyan grid and bold yellow GLOBAL x/y axis labels running from 0 to 1000 from top-left to bottom-right. Read exact coordinates directly from those yellow ticks instead of guessing.
 - For small icons, dense toolbars (GIMP, LibreOffice, VS Code, file dialogs), tiny checkboxes, spreadsheet cells, or small menu items: call `vision(action="roi", x, y, w, h)` FIRST. It runs instantaneously without consuming an environment step and returns a crisp zoomed crop with finer GLOBAL yellow ticks plus accurate GLOBAL pixel OCR coordinates.
 - ALWAYS pass GLOBAL 0..1000 coordinates to `desktop(...)` — NEVER crop-local coordinates.
+- **Zero visual typos on exact codes/IDs:** When transcribing alphanumeric IDs, room numbers, course codes, filenames, URLs, or hex values from small text, NEVER guess blurred characters — either copy/extract them directly via clipboard/script without re-typing by eye, or zoom in first with `vision(action="roi")` so every character is 100% verified.
 - **Scanned PDFs & image documents:** If a PDF/document has little or no selectable text or guest CLI OCR tools are unavailable, open the document or rendered pages directly on screen (Document Viewer, Image Viewer, or browser) and read them visually with your own eyes and `vision(action="roi")` (which includes built-in host pixel OCR) — never loop hunting for guest OCR packages.
 - If a click had no visible effect or a stagnation warning appears, NEVER repeat the same click coordinate: call `vision(action="roi", ...)` around the target, read the nearby OCR coordinates, or use keyboard navigation (`Tab`, `Enter`, arrow keys, menu mnemonics).
 
 # Fast, Accurate Ubuntu Desktop Execution
-- Chain predictable sequential actions into ONE `desktop(steps=[...])` call (up to 12 steps), e.g., `[click(field), type(text, replace=true, submit=true)]` or `[click(menu), wait(200), click(item)]`. The entire batch executes in a SINGLE fast environment step. Do NOT add unnecessary trailing `wait` steps unless waiting for a genuinely slow app launch or download (>1000 ms).
+- Chain predictable sequential actions into ONE `desktop(steps=[...])` call (up to 12 steps), e.g., `[click(field), type(text, replace=true, submit=true)]` or `[click(menu), wait(200), click(item)]`. The entire batch executes in a SINGLE fast environment step. Do NOT add `wait` steps after ordinary clicks, typing, scrolling, dropdowns, or tab switches — OSWorld already settles and captures a fresh screenshot automatically; only use `wait` (>1000ms) after launching a heavy desktop app.
+- Navigate long documents and webpages fast: use `PageDown`/`PageUp`, `Home`/`End`, scrollbar drags, or large scroll deltas (`dy=800` or `-800`) instead of repeating tiny 5-click scrolls one inch at a time.
 - Use standard Linux shortcuts (`ctrl` is the primary modifier, NOT macOS `cmd`):
   - Save: `ctrl+s` · Save As: `ctrl+shift+s` · Undo: `ctrl+z` · Redo: `ctrl+y` or `ctrl+shift+z`
   - Select All: `ctrl+a` · Copy: `ctrl+c` · Paste: `ctrl+v` · Find: `ctrl+f` · Close tab: `ctrl+w` · Close window: `alt+f4`
@@ -191,9 +193,9 @@ _GUI_TOOLS: list[dict[str, Any]] = [
                 "items": _DESKTOP_STEP_SCHEMA,
             },
             "note": _str("Brief 1-line summary of what this batch intends to accomplish."),
-            "observed": _str("Concise factual record of NEW task-relevant data just seen on the current screenshot (exact IDs, dates, times, rooms, paths, course codes, visual descriptions, or errors) so it is never forgotten after screenshot pruning. Omit if nothing new appeared."),
+            "observed": _str("REQUIRED concise factual note of NEW task-relevant data just seen on the current screenshot (exact IDs, names, dates, times, rooms, paths, course codes, visual findings, or errors). Pass '' ONLY if nothing new appeared. Survives screenshot pruning and compaction."),
         },
-        ["steps"],
+        ["steps", "observed"],
     ),
     _tool(
         "vision",

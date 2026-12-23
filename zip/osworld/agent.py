@@ -32,6 +32,7 @@ from .vision import (
     crop_roi_with_grid,
     encode_full_frame,
     frame_diff_ratio,
+    local_patch_diff_ratio,
 )
 
 DEFAULT_FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference/v1"
@@ -144,7 +145,7 @@ class ZipOSWorldAgent:
         base_url: str = DEFAULT_FIREWORKS_BASE_URL,
         screen_width: int = 1920,
         screen_height: int = 1080,
-        base_reasoning_effort: str = "medium",
+        base_reasoning_effort: str = "low",
         max_tokens: int = 4096,
         temperature: float = 0.0,
         max_internal_subturns: int = 6,
@@ -159,8 +160,8 @@ class ZipOSWorldAgent:
         enable_verify_before_done: bool = True,
         milestone_interval: int = 20,
         ocr_backend: str = "auto",
-        full_max_dim: int = 1440,
-        roi_max_dim: int = 1152,
+        full_max_dim: int = 1920,
+        roi_max_dim: int = 1280,
         timeout_s: float = 120.0,
         client_fn: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
         ocr_engine: Optional[HostOCR] = None,
@@ -459,6 +460,7 @@ class ZipOSWorldAgent:
         milestone_turn: bool = False,
         treadmill_turn: bool = False,
         budget_turn: bool = False,
+        major_screen_change: bool = False,
     ) -> str:
         if force_none:
             return "none"
@@ -467,6 +469,7 @@ class ZipOSWorldAgent:
         if (
             self.step_count == 0
             or milestone_turn
+            or major_screen_change
             or just_used_roi
             or verifying_done
             or self._had_error
@@ -503,12 +506,24 @@ class ZipOSWorldAgent:
         if diff_ratio >= 0.20:
             self._recent_clicks.clear()
 
-        if self._last_action_mutated and diff_ratio < 0.0035:
+        local_diff = (
+            local_patch_diff_ratio(self._prev_png, cur_png, self._last_click_pt)
+            if self._last_click_pt is not None
+            else diff_ratio
+        )
+        # Avoid false-positive stagnation when a click/type mutates a small input, checkbox, or pill
+        is_stagnant = self._last_action_mutated and (
+            (diff_ratio < 0.0012 and local_diff < 0.008)
+            if self._last_click_pt is not None
+            else (diff_ratio < 0.0010)
+        )
+
+        if is_stagnant:
             self._stagnant_streak += 1
             self.stats["stagnation_events"] += 1
             self._had_error = True
             notes.append(
-                f"[Stagnation detected] Screen barely changed after your previous action (diff={diff_ratio:.4f}). "
+                f"[Stagnation detected] Screen barely changed after your previous action (diff={diff_ratio:.4f}, local={local_diff:.4f}). "
                 "Do NOT repeat the same click blindly — inspect the zoomed red-crosshair ROI below (showing where your last click landed) "
                 "or use keyboard shortcuts / an alternate UI control."
             )
@@ -678,6 +693,7 @@ class ZipOSWorldAgent:
 
         had_treadmill = False
         budget_turn = False
+        major_screen_change = False
         if not self.messages:
             self.instruction = instruction
             self.messages.append({"role": "system", "content": SYSTEM_PROMPT_LINUX_GUI})
@@ -700,6 +716,7 @@ class ZipOSWorldAgent:
             self._launch_macro_planner(instruction, data_url)
         else:
             diff_ratio = frame_diff_ratio(self._prev_png, cur_png)
+            major_screen_change = diff_ratio >= 0.35
             stagnation_note, stagnation_roi = self._build_stagnation_feedback(cur_png, diff_ratio)
             macro_plan = self._collect_macro_plan(timeout_s=0.05)
             self._trace(
@@ -814,6 +831,7 @@ class ZipOSWorldAgent:
                 milestone_turn=milestone_turn,
                 treadmill_turn=treadmill_turn,
                 budget_turn=budget_turn,
+                major_screen_change=major_screen_change,
             )
             just_used_roi = False
             verifying_done = False
@@ -821,6 +839,7 @@ class ZipOSWorldAgent:
             milestone_turn = False
             treadmill_turn = False
             budget_turn = False
+            major_screen_change = False
 
             body: dict[str, Any] = {
                 "model": self.model,

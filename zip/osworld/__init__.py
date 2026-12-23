@@ -25,6 +25,7 @@ from .vision import (
     encode_full_frame,
     format_roi_note,
     frame_diff_ratio,
+    local_patch_diff_ratio,
 )
 
 __all__ = [
@@ -46,6 +47,7 @@ __all__ = [
     "encode_full_frame",
     "format_roi_note",
     "frame_diff_ratio",
+    "local_patch_diff_ratio",
     "norm_to_px",
     "normalize_key",
     "parse_chord",

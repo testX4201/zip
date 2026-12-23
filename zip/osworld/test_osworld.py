@@ -35,6 +35,7 @@ from osworld import (  # noqa: E402
     crop_roi_with_grid,
     encode_full_frame,
     frame_diff_ratio,
+    local_patch_diff_ratio,
     norm_to_px,
     normalize_key,
     parse_chord,
@@ -200,6 +201,18 @@ class TestVisionAndCompaction(unittest.TestCase):
         png3 = _make_png(640, 360, bg=(30, 30, 30), box=(0, 0, 320, 360))
         self.assertEqual(frame_diff_ratio(png1, png2), 0.0)
         self.assertGreater(frame_diff_ratio(png1, png3), 0.4)
+
+    def test_local_patch_diff_prevents_small_button_false_stagnation(self) -> None:
+        # Simulate a tiny 40x24 button/input toggle at (500, 500) on a 1920x1080 screen:
+        # global diff is tiny (<0.001), but local patch diff around (500, 500) is large!
+        png_before = _make_png(1920, 1080, bg=(30, 30, 30))
+        png_after = _make_png(1920, 1080, bg=(30, 30, 30), box=(940, 528, 980, 552))
+        g_diff = frame_diff_ratio(png_before, png_after)
+        l_diff = local_patch_diff_ratio(png_before, png_after, (500, 500))
+        far_diff = local_patch_diff_ratio(png_before, png_after, (100, 100))
+        self.assertLess(g_diff, 0.0035)
+        self.assertGreater(l_diff, 0.01)
+        self.assertEqual(far_diff, 0.0)
 
     def test_long_horizon_compaction_and_image_pruning_integrity(self) -> None:
         messages: list[dict[str, Any]] = [

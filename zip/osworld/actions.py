@@ -810,7 +810,7 @@ def compile_desktop_steps(
             deduped.append(s)
         cleaned = deduped
 
-    # Drop redundant tiny trailing wait (<= 500ms) when preceded by real GUI actions
+    # Drop redundant trailing wait (<= 1000ms) when preceded by real GUI actions
     # because OSWorld's post-action sleep + screenshot capture already provides settle time.
     if (
         len(cleaned) >= 2
@@ -819,7 +819,7 @@ def compile_desktop_steps(
     ):
         raw_ms = cleaned[-1].get("ms", cleaned[-1].get("duration_ms", 1000))
         try:
-            if float(raw_ms) <= 500.0:
+            if float(raw_ms) <= 1000.0:
                 cleaned = cleaned[:-1]
         except (TypeError, ValueError):
             pass

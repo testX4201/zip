@@ -198,8 +198,8 @@ def open_screenshot_bytes(png_bytes: bytes) -> Image.Image:
 def encode_full_frame(
     png_bytes: bytes,
     *,
-    max_dim: int = 1440,
-    quality: int = 84,
+    max_dim: int = 1920,
+    quality: int = 90,
     grid: bool = True,
 ) -> tuple[str, tuple[int, int]]:
     """Encode full screenshot PNG bytes into a JPEG data URL with Zip's global 0..1000 grid."""
@@ -295,6 +295,44 @@ def frame_diff_ratio(prev_png: Optional[bytes], cur_png: Optional[bytes]) -> flo
     total = sum(hist) or 1
     changed_px = sum(hist[12:])
     return round(changed_px / float(total), 5)
+
+
+def local_patch_diff_ratio(
+    prev_png: Optional[bytes],
+    cur_png: Optional[bytes],
+    point: Optional[tuple[float, float]],
+    *,
+    radius_norm: float = 90.0,
+) -> float:
+    """Return fraction of pixels changed inside a local patch around global 0..1000 `point`.
+
+    Eliminates false-positive stagnation when a click toggles a small checkbox, pill, menu, or
+    types short text into a search input whose global full-screen diff is < 0.003.
+    """
+    if not prev_png or not cur_png or point is None:
+        return 1.0
+    if prev_png == cur_png:
+        return 0.0
+    img_a = open_screenshot_bytes(prev_png).convert("L")
+    img_b = open_screenshot_bytes(cur_png).convert("L")
+    if img_a.size != img_b.size:
+        return 1.0
+    sw, sh = img_a.size
+    gx, gy = float(point[0]), float(point[1])
+    x1 = max(0, min(sw - 4, int(round(((gx - radius_norm) / 1000.0) * sw))))
+    y1 = max(0, min(sh - 4, int(round(((gy - radius_norm) / 1000.0) * sh))))
+    x2 = max(x1 + 4, min(sw, int(round(((gx + radius_norm) / 1000.0) * sw))))
+    y2 = max(y1 + 4, min(sh, int(round(((gy + radius_norm) / 1000.0) * sh))))
+
+    pa = img_a.crop((x1, y1, x2, y2)).resize((80, 45), Image.Resampling.BILINEAR)
+    pb = img_b.crop((x1, y1, x2, y2)).resize((80, 45), Image.Resampling.BILINEAR)
+    if np is not None:
+        diff = np.abs(np.asarray(pa, dtype=np.int16) - np.asarray(pb, dtype=np.int16))
+        return round(float(np.mean(diff >= 10)), 5)
+    diff_img = ImageChops.difference(pa, pb)
+    hist = diff_img.histogram()
+    total = sum(hist) or 1
+    return round(sum(hist[10:]) / float(total), 5)
 
 
 @dataclass

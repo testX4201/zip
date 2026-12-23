@@ -161,7 +161,7 @@ def _summarize_message(msg: dict[str, Any]) -> str:
                 if note:
                     desc = f"{note} [{desc}]"
                 if observed:
-                    parts.append(f"SEEN: {observed[:700].replace(chr(10), ' ')}")
+                    parts.append(f"SEEN: {observed[:850].replace(chr(10), ' ')}")
                 parts.append(f"desktop: {desc}")
             elif name == "vision" and isinstance(args, dict):
                 parts.append(
