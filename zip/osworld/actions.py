@@ -474,11 +474,12 @@ def _compile_type_text(text: str) -> str:
         "_xd = _sh.which('xdotool'); _xp = _sh.which('xprop'); _xc = _sh.which('xclip'); _xs = _sh.which('xsel'); "
         "_wid = (_sp.run([_xd, 'getactivewindow'], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if _xd else ''); "
         "_wcls = (_sp.run([_xp, '-id', _wid, 'WM_CLASS'], capture_output=True, text=True, timeout=2, check=False).stdout.lower() if (_wid and _xp) else ''); "
-        "_wpid = (_sp.run([_xd, 'getwindowpid', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if (_wid and _xd) else ''); "
+        "_tkeys = ('terminal', 'xterm', 'urxvt', 'konsole', 'tilix', 'alacritty', 'kitty', 'terminator', 'wezterm'); "
+        "_is_term = any(_k in _wcls for _k in _tkeys); "
+        "_wpid = (_sp.run([_xd, 'getwindowpid', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if (_wid and _xd and not _is_term) else ''); "
         "_wcomm = (open(f'/proc/{_wpid}/comm', 'r').read().strip().lower() if (_wpid.isdigit() and _os.path.exists(f'/proc/{_wpid}/comm')) else ''); "
-        "_wname = (_sp.run([_xd, 'getwindowname', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.lower() if (_wid and _xd and not _wcls and not _wcomm) else ''); "
-        "_wsig = _wcls + ' ' + _wcomm + ' ' + _wname; "
-        "_is_term = any(_k in _wsig for _k in ('terminal', 'xterm', 'urxvt', 'konsole', 'tilix', 'alacritty', 'kitty', 'terminator', 'wezterm')); "
+        "_wname = (_sp.run([_xd, 'getwindowname', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.lower() if (_wid and _xd and not _is_term and not _wcls and not _wcomm) else ''); "
+        "_is_term = _is_term or any(_k in (_wcomm + ' ' + _wname) for _k in _tkeys); "
         "_ptxt = (_txt + '\\n') if (_is_term and '\\n' in _txt and not _txt.endswith('\\n')) else _txt; "
         "_cb_ok = ("
         "(_sp.run([_xc, '-selection', 'clipboard'], input=_ptxt.encode('utf-8'), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=3, check=False).returncode == 0) if _xc "
@@ -863,7 +864,7 @@ _ADAPTIVE_WAIT_RUNTIME: str = (
     "        rb = max(4, len(raw) // gh)\n"
     "        st = max(1, (rb // 80) | 1)\n"
     "        out = bytearray()\n"
-    "        for row in range(0, gh, 4):\n"
+    "        for row in range(0, gh, 12):\n"
     "            off = row * rb\n"
     "            out.extend(raw[off:off + rb:st])\n"
     "        return bytes(out)\n"
@@ -872,6 +873,8 @@ _ADAPTIVE_WAIT_RUNTIME: str = (
     "def _diff(a, b):\n"
     "    if a is None or b is None or len(a) != len(b):\n"
     "        return 999999\n"
+    "    if a == b:\n"
+    "        return 0\n"
     "    return sum(x != y for x, y in zip(a, b))\n"
     "def _wait(max_s, min_diff, settle_diff, init_s):\n"
     "    global _d\n"
@@ -905,7 +908,7 @@ _ADAPTIVE_WAIT_RUNTIME: str = (
     "            _d = None\n"
     "def _wait_mid(max_s):\n"
     "    globals()['pre'] = _snap()\n"
-    "    _wait(max_s, 12, 6, 0.12)\n"
+    "    _wait(max_s, 6, 3, 0.12)\n"
     "def _ocr_find(needle, occ=1):\n"
     "    global _d\n"
     "    import shutil as _sh, subprocess as _sp, io as _io\n"
@@ -1187,11 +1190,11 @@ def compile_desktop_steps(
 
     if use_adaptive:
         if wait_kind == "gui_launch":
-            min_diff, settle_diff, init_s = 180, 16, 0.28
+            min_diff, settle_diff, init_s = 90, 8, 0.28
         elif wait_kind == "ui_click":
-            min_diff, settle_diff, init_s = 24, 8, 0.16
+            min_diff, settle_diff, init_s = 12, 4, 0.16
         else:
-            min_diff, settle_diff, init_s = 12, 6, 0.10
+            min_diff, settle_diff, init_s = 6, 3, 0.10
         wait_cmd = f"_zw['wait']({adaptive_wait_sec:.3f}, {min_diff}, {settle_diff}, {init_s:.2f})"
         if seen_text_guard and has_text_guard:
             commands.append(f"({wait_cmd} if _zw.get('ok', True) else None)")

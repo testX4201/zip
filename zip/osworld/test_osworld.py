@@ -1053,9 +1053,9 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertEqual(len(cmd_shell), 1)
         compile(cmd_shell[0], "<v10_shell_adaptive>", "exec")
         self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.press('enter')", cmd_shell[0])
-        self.assertIn("_zw['wait'](3.000, 12, 6, 0.10)", cmd_shell[0])
+        self.assertIn("_zw['wait'](3.000, 6, 3, 0.10)", cmd_shell[0])
 
-        # 2. Chained wait after GUI app launch uses stricter window threshold (min_diff=180)
+        # 2. Chained wait after GUI app launch uses stricter window threshold (min_diff=90)
         cmd_gui, _ = compile_desktop_steps(
             [
                 {"action": "type", "text": "wps deck.pptx >/dev/null 2>&1 &", "submit": True},
@@ -1063,9 +1063,9 @@ class TestAgentEndToEndMock(unittest.TestCase):
             ]
         )
         compile(cmd_gui[0], "<v10_gui_adaptive>", "exec")
-        self.assertIn("_zw['wait'](4.000, 180, 16, 0.28)", cmd_gui[0])
+        self.assertIn("_zw['wait'](4.000, 90, 8, 0.28)", cmd_gui[0])
 
-        # 3. Chained wait after UI click uses ui_click threshold (min_diff=24) and snaps before click
+        # 3. Chained wait after UI click uses ui_click threshold (min_diff=12) and snaps before click
         cmd_click, _ = compile_desktop_steps(
             [
                 {"action": "click", "x": 300, "y": 400},
@@ -1074,7 +1074,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
         )
         compile(cmd_click[0], "<v10_click_adaptive>", "exec")
         self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.click(", cmd_click[0])
-        self.assertIn("_zw['wait'](2.500, 24, 8, 0.16)", cmd_click[0])
+        self.assertIn("_zw['wait'](2.500, 12, 4, 0.16)", cmd_click[0])
 
         # 4. Standalone long wait supports up to 60s (clamped at 60.0s, not 15.0s!)
         long_wait, _ = compile_desktop_steps([{"action": "wait", "ms": 45000}])
@@ -1185,15 +1185,15 @@ class TestAgentEndToEndMock(unittest.TestCase):
         )
         compile(heredoc_cmds[0], "<v10p1_heredoc>", "exec")
         self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.press('enter')", heredoc_cmds[0])
-        self.assertIn("_zw['wait'](3.500, 12, 6, 0.10)", heredoc_cmds[0])
+        self.assertIn("_zw['wait'](3.500, 6, 3, 0.10)", heredoc_cmds[0])
 
         # 2. Single-line python command auto-attaches 2.5s adaptive wait; fast shell cmd gets 1.5s; tiny cell value gets none
         py_cmds, _ = compile_desktop_steps([{"action": "type", "text": "python3 /tmp/check.py", "submit": True}])
         compile(py_cmds[0], "<v10p1_py>", "exec")
-        self.assertIn("_zw['wait'](2.500, 12, 6, 0.10)", py_cmds[0])
+        self.assertIn("_zw['wait'](2.500, 6, 3, 0.10)", py_cmds[0])
 
         ls_cmds, _ = compile_desktop_steps([{"action": "type", "text": "ls -la", "submit": True}])
-        self.assertIn("_zw['wait'](1.500, 12, 6, 0.10)", ls_cmds[0])
+        self.assertIn("_zw['wait'](1.500, 6, 3, 0.10)", ls_cmds[0])
 
         cell_cmds, _ = compile_desktop_steps([{"action": "type", "text": "42", "submit": True}])
         self.assertNotIn("_zw['wait']", cell_cmds[0])
@@ -1447,20 +1447,24 @@ class TestAgentEndToEndMock(unittest.TestCase):
         # 1. Verify v13 safe defaults (smart effort, 1440p, delta & spec opt-in off by default)
         args = runner_mod.parse_args([])
         self.assertEqual(args.base_reasoning_effort, "smart")
-        self.assertEqual(args.full_max_dim, 1440)
+        self.assertEqual(args.full_max_dim, 1920)
+        self.assertEqual(args.jpeg_quality, 76)
         self.assertFalse(args.enable_delta_vision)
         self.assertFalse(args.enable_speculative_branching)
 
-        # 2. Verify 'smart' mode: Turn 0 -> medium, Turn 1-2 -> low, pure UI clicks -> none,
-        #    submitting a non-trivial script/command -> next turn gets 'low', pre-DONE -> high!
+        # 2. Verify v14 'smart' mode: Turn 0 -> medium, Turn 1-2 -> low, pure UI clicks -> none,
+        #    GUI filename / preview '&' / simple shell 'cp'/'ls' -> none,
+        #    actual analytical script ('python3 ...') -> next turn gets 'low'!
         effs: list[str] = []
         plan = [
             [{"action": "click", "x": 100, "y": 100}],                                         # step 1 (Turn 0) -> medium
             [{"action": "click", "x": 200, "y": 200}],                                         # step 2 (Turn 1) -> low
             [{"action": "click", "x": 300, "y": 300}],                                         # step 3 (Turn 2) -> low
-            [{"action": "type", "text": "python3 /tmp/calc.py", "submit": True}],              # step 4 (after click) -> none
-            [{"action": "click", "x": 400, "y": 400}],                                         # step 5 (after python3 submit!) -> low
-            [{"action": "press", "text": "pagedown"}],                                         # step 6 (after click) -> none
+            [{"action": "type", "text": "Reimbursement_Checklist_Completed.docx", "submit": True}],  # step 4 (after click) -> none
+            [{"action": "type", "text": "eog /tmp/out.png >/dev/null 2>&1 &", "submit": True}],      # step 5 (after filename submit!) -> none
+            [{"action": "type", "text": "python3 /tmp/calc.py", "submit": True}],                    # step 6 (after preview '&') -> none
+            [{"action": "click", "x": 400, "y": 400}],                                               # step 7 (after python3 submit!) -> low
+            [{"action": "press", "text": "pagedown"}],                                               # step 8 (after click) -> none
         ]
 
         def fake_smart(body: dict[str, Any]) -> dict[str, Any]:
@@ -1499,12 +1503,14 @@ class TestAgentEndToEndMock(unittest.TestCase):
             client_fn=fake_smart,
             ocr_engine=_FakeOCR([]),
         )
+        self.assertEqual(agent.compact_at_messages, 440)
+        self.assertEqual(agent.compact_keep_recent, 200)
         self.assertFalse(agent.enable_delta_vision)
         self.assertFalse(agent.enable_speculative_branching)
         for i in range(len(plan)):
             png = _make_png(640, 360, bg=(10 + i * 35, 25, 40), box=(i * 70, 20, i * 70 + 100, 140))
             agent.predict("Solve task", {"screenshot": png})
-        self.assertEqual(effs, ["medium", "low", "low", "none", "low", "none"])
+        self.assertEqual(effs, ["medium", "low", "low", "none", "none", "none", "low", "none"])
 
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

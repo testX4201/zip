@@ -216,8 +216,8 @@ class ZipOSWorldAgent:
         max_internal_subturns: int = 6,
         keep_full_images: int = 2,
         prune_trigger_images: int = 8,
-        compact_at_messages: int = 300,
-        compact_keep_recent: int = 130,
+        compact_at_messages: int = 440,
+        compact_keep_recent: int = 200,
         max_steps: int = 500,
         enable_macro_planner: bool = True,
         enable_llm_compaction: bool = True,
@@ -1345,16 +1345,34 @@ class ZipOSWorldAgent:
                             return raw_k in _NAV_KEYS
                         return False
                     self._last_action_mechanical = all(_is_mechanical_step(s) for s in steps)
-                    # Analytical turn trigger for v13 'smart' dual-process routing:
-                    # submitting a non-trivial script/command (>14 chars or multiline) means the
-                    # NEXT screenshot will contain computed data/errors worth 'low' reasoning.
+                    # Analytical turn trigger for v14 'smart' dual-process routing:
+                    # only escalate NEXT turn to 'low' when submitting a multiline script/heredoc
+                    # or a non-background data/compute/inspection command (never on GUI form/file-dialog
+                    # typing, preview launches ending in '&', or simple file ops like cp/mv/ls/mkdir).
+                    _FAST_SHELL_PREFIXES = (
+                        "eog ", "evince ", "xdg-open ", "wps ", "wpp ", "et ", "gimp ",
+                        "wmctrl ", "xdotool ", "cp ", "mv ", "rm ", "mkdir ", "cd ", "ls ",
+                        "ls", "pwd", "clear", "touch ", "chmod ", "pkill ", "kill ",
+                    )
+                    _ANALYTICAL_HINTS = (
+                        "python", "pdftotext", "pdfinfo", "sqlite", "awk ", "jq ", "diff ",
+                        "ffprobe", "ffmpeg", "pytest", "unittest", "node ", "gcc ", "g++ ",
+                        "grep ", "sed ", "cat ", "head ", "tail ", "find ", " | ", " && ",
+                    )
                     def _is_analytical_step(s: Any) -> bool:
                         if not isinstance(s, dict):
                             return False
                         if str(s.get("action", "")).lower() != "type" or s.get("submit") is not True:
                             return False
                         txt = str(s.get("text") or "").strip()
-                        return ("\n" in txt) or (len(txt) >= 14)
+                        if not txt:
+                            return False
+                        if "\n" in txt:
+                            return True
+                        low = txt.lower()
+                        if low.endswith("&") or any(low.startswith(p) for p in _FAST_SHELL_PREFIXES):
+                            return False
+                        return any(h in low for h in _ANALYTICAL_HINTS)
                     self._last_action_analytical = any(_is_analytical_step(s) for s in steps)
                     req_eff = str(args.get("next_effort") or "").strip().lower()
                     self._requested_next_effort = req_eff if req_eff in ("none", "low", "medium") else None
