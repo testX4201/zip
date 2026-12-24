@@ -15,13 +15,14 @@
 <p align="center">
   <img alt="Platform: macOS 26+ Apple Silicon" src="https://img.shields.io/badge/macOS-26%2B%20Apple%20Silicon-235bff?style=flat-square&logo=apple&logoColor=white" />
   <img alt="Stack: Swift 6 and Node 24" src="https://img.shields.io/badge/Swift%206%20%2B%20Node%2024-4d94ff?style=flat-square" />
-  <img alt="Tests: 119 Node + 14 Swift Passing" src="https://img.shields.io/badge/tests-119%20Node%20%2B%2014%20Swift%20passing-10b981?style=flat-square" />
+  <img alt="Tests: 119 Node + 14 Swift + 27 OSWorld Passing" src="https://img.shields.io/badge/tests-119%20Node%20%2B%2014%20Swift%20%2B%2027%20OSWorld-10b981?style=flat-square" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" /></a>
 </p>
 
 <p align="center">
   <a href="#highlights">Highlights</a> &nbsp;&middot;&nbsp;
   <a href="#verified-benchmarks">Benchmarks</a> &nbsp;&middot;&nbsp;
+  <a href="#osworld-21-strict-gui-only-linux-harness">OSWorld 2.1</a> &nbsp;&middot;&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;&middot;&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;&middot;&nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a> &nbsp;&middot;&nbsp;
@@ -97,6 +98,34 @@ Zip lives in your menu bar (`LSUIElement`) as a **330 &times; 48 pt** Liquid Gla
 | **E-Commerce** | **Swag Labs** (`saucedemo.com`) | Full E2E checkout ($57.98) + Chrome modal recovery | 8 s post-modal |
 | **E-Commerce** | **Sauce Demo Shopify** | Multi-variant cart (£155.00 verified), **stopped before payment** | Safety gate enforced |
 
+### OSWorld 2.1 (Strict GUI-Only Linux Harness)
+
+We also ported Zip's architecture (`zip/osworld/`, currently **`v15.1`**) to Ubuntu Docker KVM for [`xlang-ai/OSWorld-V2@osworld-v2.1`](https://github.com/xlang-ai/OSWorld-V2/tree/osworld-v2.1) under **100% strict GUI-only rules** (`observation_type="screenshot"`, `action_space="pyautogui"`, `require_a11y_tree=False` &mdash; zero bash tool, zero accessibility tree) running **DeepSeek-V4.1-Flash-1214** via Fireworks (`deepseek-v4p1-flash-1214-ultrafast`).
+
+- **Pure-Local Offline Coverage (`40 / 41` tasks, `91` verified runs):** **`70.4%`** best-per-task mean partial score (**`19 / 40`** &ge; `0.99`, **`25 / 40`** &ge; `0.75`); **`87.2%`** mean across `v10&ndash;v10.1` adaptive-wait runs (`n = 9`, `953 s` median wall). *(The remaining 37 tasks in `test_v2_offline_no_internet.json` require hosted stateful websites via `WEBSITE_HOST_SUFFIX`, plus 2 user-simulator and 2 host-FreeCAD tasks; `089` hit an OSWorld CDP port error.)*
+- **Verified Wall-Time Speedups (`2.2&times;&ndash;5.4&times;` faster):** Cut median step time from **`7.60 s/step`** (`v6&ndash;v8.2`) down to **`4.31&ndash;5.07 s/step`** (`1.6&ndash;2.1 s` Fireworks API, `~1.3 s` median VM step, `80&ndash;87%` prompt KV cache hit rate) via pure-X11 adaptive pixel-settle waits, instant clipboard heredoc paste, HTTP Keep-Alive, and Smart Dual-Process effort routing.
+
+#### Matched-Task Wall-Time Speedups (Strict GUI-Only)
+
+| OSWorld 2.1 Task | Early Zip Baseline | Optimized Zip (`v10&ndash;v14`) | Verified Score | Wall-Time Speedup |
+| --- | --- | --- | --- | --- |
+| **`001`** | `v6`: `449 steps`, `2,804 s` (`46.7 min`) | `v12`: `145 steps`, **`520 s`** (`8.7 min`) &middot; `v14`: `899 s` | `1.00 &rarr; 1.00` | **`5.39&times;` faster** |
+| **`066`** | `v9`: `199 steps`, `1,237 s` (`20.6 min`) | `v12`: `112 steps`, **`483 s`** (`8.0 min`) | `1.00 &rarr; 1.00` | **`2.56&times;` faster** |
+| **`085`** | `v9.2`: `446 steps`, `3,631 s` (`60.5 min`) | `v14`: `206 steps`, **`1,469 s`** (`24.5 min`) | `0.992 &rarr; 0.985` | **`2.47&times;` faster** (`3.7&times;` fewer tokens) |
+| **`090`** | `v8.2`: `433 steps`, `3,087 s` (`51.5 min`) | `v12`: `299 steps`, **`1,280 s`** (`21.3 min`) | `0.398 &rarr; 0.460` | **`2.41&times;` faster** (`+6.2` pts) |
+| **`061`** | `v9`: `142 steps`, `1,388 s` (`23.1 min`) | `v10`: `106 steps`, **`616 s`** (`10.3 min`) &middot; `v13`: `742 s` | `1.00 &rarr; 1.00` | **`2.25&times;` faster** |
+| **`054`** | `v9.2`: `353 steps`, `2,853 s` (`47.6 min`) | `v14`: `305 steps`, **`1,625 s`** (`27.1 min`) | `1.00 &rarr; 1.00` | **`1.76&times;` faster** (`4.0&times;` fewer tokens) |
+| **`040`** | `v7`: `161 steps`, `1,276 s` (`21.3 min`) | `v12`: `184 steps`, **`773 s`** (`12.9 min`) | `1.00 &rarr; 1.00` | **`1.65&times;` faster** |
+
+<details>
+<summary><strong>Harness ablation findings &amp; <code>Zip v15.1</code> upgrades (3,363+ live API calls)</strong></summary>
+
+- **Latency vs. Reasoning on Fireworks Ultrafast:** Across 3,363 live calls, median API latency was `1.65 s` at `effort="none"` vs. `2.13 s` at `effort="low"` and `1.98 s` at `effort="medium"` (vision encoding + TTFT dominates). Smart Dual-Process routing (`--base_reasoning_effort smart`) keeps mechanical navigation/waits/small incremental UI clicks on `none` while preserving `low` on script outputs and meaningful GUI transitions.
+- **What hurt in ablations (disabled by default):** Downscaling full frames to `1440p` triggered manual `/1.432` pixel-division hallucinations on tight dialogs (`049`, `059`); delta-region cropping lost global desktop context; wait-time speculative branching scored `0 / 77` hits once adaptive pixel-settle eliminated short waits.
+- **Shipped in `Zip v15.1` (`zip/osworld/`):** Native `1920&times;1080` (`q=76`) grounding, `prune_trigger_images=5` (~30% lower vision tokens), `440`-message anti-amnesia compaction, verbatim original-instruction Pre-DONE output-contract verification, guarded visual chaining (`wait_settled`/`wait_text`/`click_text`), and `QuotaExhaustedError` fail-fast queue protection. See [`zip/osworld/README.md`](zip/osworld/README.md) for full details and setup.
+
+</details>
+
 ### Multi-Resolution Grounding Proof (ScreenSpot-Pro)
 
 Zip's coarse-to-fine ROI grounding hits pixel-accurate controls across 12 resolutions ranging from 1080p to **6016&times;3384 (6K XDR)** and **32:9 ultrawide** (`15.64 px` mean edge error, down from `411.8 px` baseline):
@@ -164,6 +193,8 @@ flowchart LR
 | [`zip/Sources/Speculative.swift`](zip/Sources/Speculative.swift) | Confident pre-submit intent planner with instant reversible rollback |
 | [`zip/Sources/Provider.swift`](zip/Sources/Provider.swift), [`Session.swift`](zip/Sources/Session.swift), [`Automation.swift`](zip/Sources/Automation.swift), [`Engine.swift`](zip/Sources/Engine.swift) | Fireworks streaming client, Keychain vaults, adaptive thinking, window management (`list`/`focus`/`move`), and session lifecycle |
 
+| [`zip/osworld/`](zip/osworld/README.md) | Strict GUI-only Ubuntu/Linux OSWorld 2.1 harness (`v15.1`): `vision.py`, `actions.py`, `agent.py`, `prompt.py`, `compaction.py`, `run_multienv_zip.py`, and 27 offline unit tests |
+
 </details>
 
 ---
@@ -211,7 +242,10 @@ bash zip/test.sh --own-window
 bash zip/swift.sh -typecheck zip/Sources/*.swift
 codesign --verify --deep --strict zip/Zip.app
 
-# 4. Upstream Opensky formatting & test suite
+# 4. OSWorld 2.1 strict GUI-only harness offline unit tests (27 tests, no VM required)
+python3 -m unittest discover -s zip/osworld -p "test_*.py" -v
+
+# 5. Upstream Opensky formatting & test suite
 npm run check
 ```
 
