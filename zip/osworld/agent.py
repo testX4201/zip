@@ -252,7 +252,7 @@ class ZipOSWorldAgent:
         enable_verify_before_done: bool = True,
         enable_delta_vision: bool = False,
         enable_speculative_branching: bool = False,
-        milestone_interval: int = 50,
+        milestone_interval: int = 35,
         ocr_backend: str = "auto",
         full_max_dim: int = 1920,
         full_jpeg_quality: int = 76,
@@ -343,11 +343,16 @@ class ZipOSWorldAgent:
         self._recent_clicks: list[tuple[float, float]] = []
         self._recent_action_sigs: list[str] = []
         self._treadmill_warning: str = ""
+        self._batch_coach_note: str = ""
         self._last_treadmill_step: int = -99
         self._web_re_steps: list[int] = []
         self._last_web_re_step: int = -99
         self._viewer_launch_steps: list[int] = []
         self._last_viewer_tip_step: int = -99
+        self._single_gui_streak: int = 0
+        self._micro_shell_streak: int = 0
+        self._last_batch_coach_step: int = -99
+        self._last_diff_ratio: float = 1.0
         self._stagnant_streak: int = 0
         self._error_streak: int = 0
         self._had_error: bool = False
@@ -1018,7 +1023,8 @@ class ZipOSWorldAgent:
             if self.task_current_date:
                 header_lines.insert(0, f"Current date: {self.task_current_date}")
             header_lines.append(
-                f"Screen resolution: {sw}x{sh} (use 0..1000 global coordinates from yellow ticks). Step budget: {self.max_steps} steps."
+                f"Screen resolution: {sw}x{sh} (use 0..1000 global coordinates from yellow ticks). "
+                f"Efficiency target: <=60 steps (hard cap: {self.max_steps} steps)."
             )
             init_msg: dict[str, Any] = {
                 "role": "user",
@@ -1037,6 +1043,7 @@ class ZipOSWorldAgent:
                 if (self._prev_png is not None and self._prev_png == cur_png)
                 else frame_diff_ratio(self._prev_img if self._prev_img is not None else self._prev_png, cur_img)
             )
+            self._last_diff_ratio = diff_ratio
             major_screen_change = diff_ratio >= 0.45
             screen_transition = diff_ratio >= 0.12
             mechanical_reflex = bool(self._last_action_mechanical)
@@ -1058,7 +1065,9 @@ class ZipOSWorldAgent:
                 },
             )
 
-            note_parts = [f"Step {self.step_count}/{self.max_steps} observation (screen_diff={diff_ratio:.4f})."]
+            note_parts = [
+                f"Step {self.step_count} (target <=60, cap {self.max_steps}) observation (screen_diff={diff_ratio:.4f})."
+            ]
             if user_response:
                 note_parts.append(f"User response: {user_response}")
             if macro_plan:
@@ -1069,6 +1078,9 @@ class ZipOSWorldAgent:
                 had_treadmill = True
                 note_parts.append(self._treadmill_warning)
                 self._treadmill_warning = ""
+            if self._batch_coach_note:
+                note_parts.append(self._batch_coach_note)
+                self._batch_coach_note = ""
             is_milestone = (
                 self.milestone_interval > 0
                 and self.step_count > 0
@@ -1076,10 +1088,10 @@ class ZipOSWorldAgent:
             )
             if is_milestone:
                 note_parts.append(
-                    f"[Milestone check — step {self.step_count}/{self.max_steps}] Pause and compare against the original Instruction: "
+                    f"[Efficiency milestone — step {self.step_count}/{self.max_steps}] Pause and compare against the original Instruction: "
                     "(1) What concrete outputs/edits are already saved vs still remaining? "
-                    "(2) If you have been exploring/re-reading files or rewriting scripts repeatedly, STOP reading, store all extracted facts in memory(set), "
-                    "call reason(effort='high') if constraint solving is needed, and execute the actual target changes now."
+                    "(2) Collapse remaining work into high-density batches (5-20 visible GUI clicks/types per turn, or ONE complete Python script that computes & writes ALL outputs in one shot instead of tiny micro-peeks). "
+                    "Save key facts to memory(set), avoid unnecessary loops, and aim to finish cleanly in the next 15-25 steps."
                 )
             if self.max_steps >= 20:
                 rem = self.max_steps - self.step_count
@@ -1578,6 +1590,51 @@ class ZipOSWorldAgent:
                                     "images/frames into ONE dense labeled 1920x1080 grid contact-sheet PNG, open it once, and use "
                                     "zero-step vision(action='roi', x, y, w, h) to zoom cleanly on any dense tile or table column!"
                                 )
+                    # Reset same-page single-action streak whenever a full page reload / major screen switch happens
+                    if self._last_diff_ratio >= 0.35:
+                        self._single_gui_streak = 0
+                    # Real-time Batching Coach (v18.1): gently nudge when the agent drifts into
+                    # 6+ consecutive 1-action clicks/types on the same page OR 6+ tiny (<6 line)
+                    # terminal micro-peek commands in a row.
+                    _coach_ready = (self.step_count - self._last_batch_coach_step) >= 20 and not self._treadmill_warning
+                    _is_single_gui_click = (
+                        len(steps) == 1
+                        and isinstance(steps[0], dict)
+                        and str(steps[0].get("action", "")).lower() in ("click", "double_click", "type")
+                        and not typed_cmds
+                    )
+                    if _is_single_gui_click:
+                        self._single_gui_streak += 1
+                    else:
+                        self._single_gui_streak = 0
+                    _is_micro_shell = (
+                        bool(typed_cmds)
+                        and typed_cmds.count("\n") <= 4
+                        and len(typed_cmds) <= 220
+                        and not any(tok in typed_cmds for tok in ("<<", "cat >", "cat >>", "tee "))
+                        and any(
+                            tok in typed_cmds
+                            for tok in ("head ", "tail ", "sed ", "grep ", "cat ", "ls ", "wc ", "find ", "awk ", "python3 -c", "python -c")
+                        )
+                    )
+                    if _is_micro_shell:
+                        self._micro_shell_streak += 1
+                    else:
+                        self._micro_shell_streak = 0
+                    if _coach_ready and self._single_gui_streak >= 6:
+                        self._last_batch_coach_step = self.step_count
+                        self._single_gui_streak = 0
+                        self._batch_coach_note = (
+                            "[Batching coach] You sent 6+ single-action GUI turns in a row on the same screen. "
+                            "Combine remaining visible fields, checkboxes, dropdowns, and buttons on this page into ONE 5-20 step desktop(steps=[...]) burst!"
+                        )
+                    elif _coach_ready and self._micro_shell_streak >= 6:
+                        self._last_batch_coach_step = self.step_count
+                        self._micro_shell_streak = 0
+                        self._batch_coach_note = (
+                            "[Batching coach] You ran 6+ short shell micro-commands in a row. "
+                            "Stop peeking one snippet per turn — paste ONE 30-60 line comprehensive Python script via heredoc that parses ALL remaining data, solves, and prints one compact summary!"
+                        )
                     tool_msg = f"Dispatched {len(cmds)} GUI action(s): {summary_str}."
                     if deduped:
                         tool_msg += " (Collapsed repeated clicks at the same spot.)"

@@ -707,7 +707,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertEqual(efforts[3], "high")
         last_user = [m for m in agent.messages if m["role"] == "user"][-1]["content"][0]["text"]
         self.assertIn("[Treadmill guard]", last_user)
-        self.assertIn("Step 3/100", last_user)
+        self.assertIn("Step 3 (target <=60, cap 100)", last_user)
 
     def test_window_launch_and_focus_chords_auto_settle_before_typing(self) -> None:
         cmds, _ = compile_desktop_steps(
@@ -1849,6 +1849,122 @@ class TestAgentEndToEndMock(unittest.TestCase):
         joined_u = "\n".join(seen_eog_msgs)
         self.assertIn("[Direct-GUI guard]", joined_u)
         self.assertIn("[Visual batching guard]", joined_u)
+
+    def test_v18p1_batching_coach_and_efficiency_pacing(self) -> None:
+        # 1. 6+ consecutive single-action GUI clicks on the same screen trigger [Batching coach]
+        gui_msgs: list[str] = []
+        gui_i = [0]
+
+        def fake_single_gui(body: dict[str, Any]) -> dict[str, Any]:
+            i = gui_i[0]
+            gui_i[0] += 1
+            for m in body["messages"]:
+                if m.get("role") == "user":
+                    gui_msgs.append(str(m.get("content", "")))
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"g_{i}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "",
+                                                "note": f"click {i}",
+                                                "steps": [{"action": "click", "x": 200 + i * 40, "y": 400}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent_g = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_single_gui,
+            ocr_engine=_FakeOCR([]),
+        )
+        self.assertEqual(agent_g.milestone_interval, 35)
+        for i in range(7):
+            # Small box change (<35% diff) simulates staying on the same web form page
+            png = _make_png(640, 360, bg=(240, 240, 240), box=(100 + i * 30, 100, 140 + i * 30, 140))
+            agent_g.predict("Fill web form", {"screenshot": png})
+        self.assertIn("[Batching coach]", "\n".join(gui_msgs))
+        self.assertIn("6+ single-action GUI turns", "\n".join(gui_msgs))
+
+        # 2. 6+ consecutive tiny shell micro-commands trigger shell [Batching coach]
+        sh_msgs: list[str] = []
+        sh_i = [0]
+        micro_cmds = [
+            "head -n 20 a.txt",
+            "sed -n '21,40p' a.txt",
+            "sed -n '41,60p' a.txt",
+            "python3 -c 'print(1)'",
+            "python3 -c 'print(2)'",
+            "python3 -c 'print(3)'",
+            "ls",
+        ]
+
+        def fake_micro_sh(body: dict[str, Any]) -> dict[str, Any]:
+            i = sh_i[0]
+            sh_i[0] += 1
+            for m in body["messages"]:
+                if m.get("role") == "user":
+                    sh_msgs.append(str(m.get("content", "")))
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"sh_{i}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "",
+                                                "note": f"sh {i}",
+                                                "steps": [{"action": "type", "text": micro_cmds[i], "submit": True}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent_s = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_micro_sh,
+            ocr_engine=_FakeOCR([]),
+        )
+        for i in range(7):
+            png = _make_png(640, 360, bg=(20 + i * 10, 20, 30), box=(i * 40, 20, i * 40 + 80, 120))
+            agent_s.predict("Analyze files", {"screenshot": png})
+        self.assertIn("[Batching coach]", "\n".join(sh_msgs))
+        self.assertIn("6+ short shell micro-commands", "\n".join(sh_msgs))
 
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
