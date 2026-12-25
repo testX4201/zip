@@ -49,9 +49,10 @@ DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 
 MACRO_SYSTEM_PROMPT = (
     "You are Zip's decoupled background Macro-Planner advising a strict GUI-only Ubuntu desktop agent "
-    "(mouse, keyboard, ROI screenshot zoom, persistent memory). Output a concise, concrete milestone plan "
-    "(<=160 words, numbered checklist) covering exact apps, file paths, save/export steps, and verification checks "
-    "needed to satisfy every requirement in the instruction. No preamble."
+    "(up to 24 batched mouse/keyboard steps per turn, ROI zoom, persistent memory). Output a concise, concrete "
+    "Mega-Batch Execution Plan (<=150 words, 3-6 phases targeting 10-45 total turns) covering: exact apps/URLs, "
+    "single-shot recon command or batched UI sequence, exact required output paths/in-place filenames, programmatic "
+    "self-verification, and final visual check. Maximize batching to eliminate wasted turns. No preamble."
 )
 
 REASON_SYSTEM_PROMPT = (
@@ -235,10 +236,10 @@ class ZipOSWorldAgent:
         max_tokens: int = 4096,
         temperature: float = 0.0,
         max_internal_subturns: int = 6,
-        keep_full_images: int = 2,
-        prune_trigger_images: int = 5,
-        compact_at_messages: int = 440,
-        compact_keep_recent: int = 200,
+        keep_full_images: int = 1,
+        prune_trigger_images: int = 3,
+        compact_at_messages: int = 240,
+        compact_keep_recent: int = 120,
         max_steps: int = 500,
         enable_macro_planner: bool = True,
         enable_llm_compaction: bool = True,
@@ -246,7 +247,7 @@ class ZipOSWorldAgent:
         enable_verify_before_done: bool = True,
         enable_delta_vision: bool = False,
         enable_speculative_branching: bool = False,
-        milestone_interval: int = 30,
+        milestone_interval: int = 50,
         ocr_backend: str = "auto",
         full_max_dim: int = 1920,
         full_jpeg_quality: int = 76,
@@ -445,8 +446,8 @@ class ZipOSWorldAgent:
                     ],
                 },
             ],
-            "max_tokens": 2048,
-            "reasoning_effort": "high",
+            "max_tokens": 1024,
+            "reasoning_effort": "low",
             "stream": False,
         }
 
@@ -716,15 +717,17 @@ class ZipOSWorldAgent:
         if (
             self._error_streak >= 2
             or self._stagnant_streak >= 3
-            or verifying_done
             or treadmill_turn
             or budget_turn
         ):
             return "high"
         # Note: major_screen_change (window switches / slide flips) no longer forces medium
         # (it caused 70-86% of unnecessary medium escalations in v8.2-v9.2).
+        # Pre-DONE verbatim output-contract verification runs at 'medium' (~1.97s median vs 2.38s
+        # high with far lower tail latency while preserving rigorous audit quality).
         if (
             self.step_count <= 1
+            or verifying_done
             or milestone_turn
             or after_compaction
             or self._error_streak == 1

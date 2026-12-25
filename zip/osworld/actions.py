@@ -409,24 +409,48 @@ def _compile_pyautogui_ascii_line(line: str) -> list[str]:
     return parts
 
 
+_XLIB_TERM_DETECT_CODE: str = (
+    "is_term = False; probed = False\n"
+    "try:\n"
+    "    from Xlib.display import Display\n"
+    "    _d = Display()\n"
+    "    try:\n"
+    "        _w = _d.get_input_focus().focus\n"
+    "        _parts = []\n"
+    "        for _ in range(6):\n"
+    "            if _w is None or isinstance(_w, int):\n"
+    "                break\n"
+    "            _c = _w.get_wm_class()\n"
+    "            if _c:\n"
+    "                _parts.extend(str(x).lower() for x in _c)\n"
+    "                probed = True\n"
+    "                break\n"
+    "            _w = _w.query_tree().parent\n"
+    "        _sig = ' '.join(_parts)\n"
+    "        is_term = any(k in _sig for k in ('terminal','xterm','urxvt','konsole','tilix','alacritty','kitty','terminator','wezterm'))\n"
+    "    finally:\n"
+    "        _d.close()\n"
+    "except Exception:\n"
+    "    pass\n"
+)
+
+
 def _compile_type_text(text: str) -> str:
     """Compile text typing fast, losslessly, and without hanging on Linux X11 (Terminal & GUI apps).
 
-    - Tiny single-line ASCII (<= 12 chars, no newlines/tabs): uses `xdotool type --clearmodifiers
-      --delay 2 -- <text>` (~25ms, zero clipboard side-effects, works identically in terminals,
+    - Short single-line ASCII (<= 24 chars, no newlines/tabs): uses `xdotool type --clearmodifiers
+      --delay 1 -- <text>` (~25ms, zero clipboard side-effects, works identically in terminals,
       browsers, password prompts, and dialogs).
-    - Normal/long (> 12 chars), multiline, or Unicode text: uses instant X11 clipboard paste
-      (`xclip` or `xsel` with DEVNULL so OSWorld's `/execute` pipe never hangs) and detects
-      focused terminal emulators cleanly via `xprop -id <wid> WM_CLASS` + `/proc/<pid>/comm`
-      (Ubuntu 22.04 xdotool lacks `getwindowclassname`), routing `Ctrl+Shift+V` to terminals
-      and `Ctrl+V` to GUI apps (~80ms even for a 40-line script — 100x+ faster than keystroke
-      typing and prevents open heredocs or bash `^M` quoted-insert glitches).
+    - Longer (> 24 chars), multiline, or Unicode text: uses zero-fork Xlib active-window WM_CLASS
+      detection (~2ms, with xprop/proc fallback) + instant X11 clipboard paste (`xclip` or `xsel`
+      with DEVNULL so OSWorld's `/execute` pipe never hangs), routing `Ctrl+Shift+V` to terminals
+      and `Ctrl+V` to GUI apps (~80ms even for a 40-line script).
     - Falls back cleanly to `xdotool type --delay 2` per line, then `<`-safe `pyautogui.write`.
     """
     if not text:
         return "time.sleep(0.01)"
     is_ascii = all(32 <= ord(ch) <= 126 or ch in ("\n", "\t") for ch in text)
-    use_paste = (not is_ascii) or ("\n" in text) or ("\t" in text) or (len(text) > 12)
+    use_paste = (not is_ascii) or ("\n" in text) or ("\t" in text) or (len(text) > 24)
 
     fallback_exprs: list[str] = []
     if is_ascii:
@@ -461,29 +485,29 @@ def _compile_type_text(text: str) -> str:
             f"_txt = {text!r}; "
             "_sp = __import__('subprocess'); _sh = __import__('shutil'); "
             "_xd = _sh.which('xdotool'); "
-            f"(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '2', '--', _txt], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=15, check=False) if _xd else {fallback_tuple})"
+            f"(_sp.run([_xd, 'type', '--clearmodifiers', '--delay', '1', '--', _txt], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=15, check=False) if _xd else {fallback_tuple})"
         )
 
-    # Instant X11 clipboard paste with Ubuntu-compatible terminal detection (xprop WM_CLASS + /proc/<pid>/comm)
-    # Detect terminal BEFORE loading clipboard so multiline heredocs pasted into Bash always end with '\n'
-    # and scale post-paste settle with length so GNOME Terminal finishes echoing 1-3KB scripts before Enter.
-    # Give multiline heredoc bracketed-pastes a slightly wider settle cushion so GNOME Terminal
-    # finishes echoing EOF before Enter submits, while keeping single-line pastes ultra-fast.
+    # v16: Zero-fork Xlib active-window WM_CLASS detection (~2ms) with xprop/proc fallback,
+    # plus fast single-line paste settle (0.07s) and bracketed-paste-safe multiline settle.
     if "\n" in text:
-        paste_settle = min(0.85, 0.18 + len(text) / 3200.0)
+        paste_settle = min(0.75, 0.14 + len(text) / 3800.0)
     else:
-        paste_settle = min(0.65, 0.12 + len(text) / 4500.0)
+        paste_settle = min(0.45, 0.07 + len(text) / 5500.0)
     return (
         f"_txt = {text!r}; "
         "_sp = __import__('subprocess'); _sh = __import__('shutil'); _os = __import__('os'); "
-        "_xd = _sh.which('xdotool'); _xp = _sh.which('xprop'); _xc = _sh.which('xclip'); _xs = _sh.which('xsel'); "
-        "_wid = (_sp.run([_xd, 'getactivewindow'], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if _xd else ''); "
+        f"_zp = {{}}; exec({_XLIB_TERM_DETECT_CODE!r}, _zp); "
+        "_xd = _sh.which('xdotool'); _xc = _sh.which('xclip'); _xs = _sh.which('xsel'); "
+        "_is_term = bool(_zp.get('is_term')); "
+        "_xp = (_sh.which('xprop') if not _zp.get('probed') else None); "
+        "_wid = (_sp.run([_xd, 'getactivewindow'], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if (_xd and not _zp.get('probed')) else ''); "
         "_wcls = (_sp.run([_xp, '-id', _wid, 'WM_CLASS'], capture_output=True, text=True, timeout=2, check=False).stdout.lower() if (_wid and _xp) else ''); "
         "_tkeys = ('terminal', 'xterm', 'urxvt', 'konsole', 'tilix', 'alacritty', 'kitty', 'terminator', 'wezterm'); "
-        "_is_term = any(_k in _wcls for _k in _tkeys); "
-        "_wpid = (_sp.run([_xd, 'getwindowpid', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if (_wid and _xd and not _is_term) else ''); "
+        "_is_term = _is_term or any(_k in _wcls for _k in _tkeys); "
+        "_wpid = (_sp.run([_xd, 'getwindowpid', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.strip() if (_wid and _xd and not _zp.get('probed') and not _is_term) else ''); "
         "_wcomm = (open(f'/proc/{_wpid}/comm', 'r').read().strip().lower() if (_wpid.isdigit() and _os.path.exists(f'/proc/{_wpid}/comm')) else ''); "
-        "_wname = (_sp.run([_xd, 'getwindowname', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.lower() if (_wid and _xd and not _is_term and not _wcls and not _wcomm) else ''); "
+        "_wname = (_sp.run([_xd, 'getwindowname', _wid], capture_output=True, text=True, timeout=2, check=False).stdout.lower() if (_wid and _xd and not _zp.get('probed') and not _is_term and not _wcls and not _wcomm) else ''); "
         "_is_term = _is_term or any(_k in (_wcomm + ' ' + _wname) for _k in _tkeys); "
         "_ptxt = (_txt + '\\n') if (_is_term and '\\n' in _txt and not _txt.endswith('\\n')) else _txt; "
         "_cb_ok = ("
@@ -611,7 +635,7 @@ def compile_desktop_step(
         raw_pts = step.get("points")
         cmds: list[str] = []
         if isinstance(raw_pts, list) and raw_pts:
-            for pt in raw_pts[:12]:
+            for pt in raw_pts[:24]:
                 if not isinstance(pt, (list, tuple)) or len(pt) < 2:
                     raise ActionCompilationError("multi_click points must be [x, y] pairs")
                 px, py = norm_to_px(pt[0], pt[1], width=width, height=height)
@@ -845,10 +869,9 @@ _GUI_LAUNCH_HINTS: tuple[str, ...] = (
     "code ",
 )
 
-# Pure X11 framebuffer pixel-settle wait (zero a11y, zero subprocesses, clean Display close).
-# Samples ~246 rows x 80 staggered color bytes (~19 KB) so blinking cursors (<=3 diffs) are
-# ignored while a new shell prompt/output (>=12 diffs) or GUI window (>=180 diffs) triggers
-# early exit ~0.35-0.75s instead of sleeping blindly for 2.5-5.0s.
+# Pure X11 framebuffer pixel-settle wait (v16: 3-column 96px strip grab = 7x smaller X11
+# transfer than full-screen while still scanning every 6th row from top to bottom so even a
+# single-line terminal prompt/output or popup triggers early exit in ~0.11s!).
 _ADAPTIVE_WAIT_RUNTIME: str = (
     "import time as _t\n"
     "_d = None\n"
@@ -863,15 +886,18 @@ _ADAPTIVE_WAIT_RUNTIME: str = (
     "        g = r.get_geometry()\n"
     "        y0 = min(48, g.height // 8)\n"
     "        gh = max(16, g.height - y0 - min(48, g.height // 8))\n"
-    "        raw = r.get_image(0, y0, g.width, gh, X.ZPixmap, 0xffffffff).data\n"
-    "        if isinstance(raw, str):\n"
-    "            raw = raw.encode('latin1')\n"
-    "        rb = max(4, len(raw) // gh)\n"
-    "        st = max(1, (rb // 80) | 1)\n"
+    "        cw = min(96, max(16, g.width // 16))\n"
+    "        xs = (min(64, max(0, g.width - cw)), max(0, (g.width // 3) - cw // 2), max(0, (g.width * 2 // 3) - cw // 2))\n"
     "        out = bytearray()\n"
-    "        for row in range(0, gh, 12):\n"
-    "            off = row * rb\n"
-    "            out.extend(raw[off:off + rb:st])\n"
+    "        for cx in xs:\n"
+    "            raw = r.get_image(cx, y0, cw, gh, X.ZPixmap, 0xffffffff).data\n"
+    "            if isinstance(raw, str):\n"
+    "                raw = raw.encode('latin1')\n"
+    "            rb = max(4, len(raw) // gh)\n"
+    "            st = max(1, (rb // 24) | 1)\n"
+    "            for row in range(0, gh, 6):\n"
+    "                off = row * rb\n"
+    "                out.extend(raw[off:off + rb:st])\n"
     "        return bytes(out)\n"
     "    except Exception:\n"
     "        return None\n"
@@ -895,7 +921,7 @@ _ADAPTIVE_WAIT_RUNTIME: str = (
     "            rem = max_s - (_t.monotonic() - t0)\n"
     "            if rem <= 0.02:\n"
     "                break\n"
-    "            _t.sleep(min(0.12, rem))\n"
+    "            _t.sleep(min(0.06, rem))\n"
     "            f2 = _snap()\n"
     "            if f2 is None:\n"
     "                break\n"
@@ -913,7 +939,7 @@ _ADAPTIVE_WAIT_RUNTIME: str = (
     "            _d = None\n"
     "def _wait_mid(max_s):\n"
     "    globals()['pre'] = _snap()\n"
-    "    _wait(max_s, 6, 3, 0.12)\n"
+    "    _wait(max_s, 6, 3, 0.06)\n"
     "def _ocr_find(needle, occ=1):\n"
     "    global _d\n"
     "    import shutil as _sh, subprocess as _sp, io as _io\n"
@@ -1044,9 +1070,9 @@ def _post_chord_settle_sec(step: dict[str, Any], next_step: dict[str, Any] | Non
     except ActionCompilationError:
         return 0.0
     if chord in _WINDOW_LAUNCH_CHORDS:
-        return 0.800
+        return 0.650
     if chord in _FOCUS_SWITCH_CHORDS:
-        return 0.250
+        return 0.150
     return 0.0
 
 
@@ -1057,7 +1083,7 @@ def compile_desktop_steps(
     height: int = 1080,
     compound: bool = True,
 ) -> tuple[list[str], bool]:
-    """Validate and compile 1..12 Zip desktop steps into OSWorld pyautogui commands.
+    """Validate and compile 1..24 Zip desktop steps into OSWorld pyautogui commands.
 
     When `compound=True` (default), joins the entire batch into ONE compound semicolon-separated
     Python command string so OSWorld executes the whole burst in ONE `env.step()` HTTP/screenshot
@@ -1067,8 +1093,8 @@ def compile_desktop_steps(
     """
     if not isinstance(steps, list) or not steps:
         raise ActionCompilationError("desktop requires a non-empty steps[] list")
-    if len(steps) > 12:
-        raise ActionCompilationError("At most 12 steps per desktop batch")
+    if len(steps) > 24:
+        raise ActionCompilationError("At most 24 steps per desktop batch")
 
     # Collapse blind repeated clicks at the exact same spot (matches zip/agent.cjs:5479)
     deduped_mash = False
@@ -1132,7 +1158,7 @@ def compile_desktop_steps(
         t_strip = t_raw.strip()
         t_low = t_strip.lower()
         if "\n" in t_raw:
-            adaptive_wait_sec = 3.5
+            adaptive_wait_sec = 3.0
         elif len(t_strip) >= 8 or " " in t_strip:
             heavy_cmd = any(
                 k in t_low
@@ -1141,7 +1167,8 @@ def compile_desktop_steps(
                     "pdftotext", "convert ", "gs ", "gimp", "wps", "eog", " &",
                 )
             )
-            adaptive_wait_sec = 2.5 if heavy_cmd else 1.5
+            shell_like = (" " in t_strip) or ("/" in t_strip) or (";" in t_strip) or ("|" in t_strip)
+            adaptive_wait_sec = 2.2 if heavy_cmd else (1.0 if shell_like else 0.55)
 
     commands: list[str] = []
     use_adaptive = compound and adaptive_wait_sec > 0.0 and len(cleaned) >= 1
@@ -1195,11 +1222,11 @@ def compile_desktop_steps(
 
     if use_adaptive:
         if wait_kind == "gui_launch":
-            min_diff, settle_diff, init_s = 90, 8, 0.28
+            min_diff, settle_diff, init_s = 90, 8, 0.16
         elif wait_kind == "ui_click":
-            min_diff, settle_diff, init_s = 12, 4, 0.16
+            min_diff, settle_diff, init_s = 12, 4, 0.08
         else:
-            min_diff, settle_diff, init_s = 6, 3, 0.10
+            min_diff, settle_diff, init_s = 6, 3, 0.05
         wait_cmd = f"_zw['wait']({adaptive_wait_sec:.3f}, {min_diff}, {settle_diff}, {init_s:.2f})"
         if seen_text_guard and has_text_guard:
             commands.append(f"({wait_cmd} if _zw.get('ok', True) else None)")

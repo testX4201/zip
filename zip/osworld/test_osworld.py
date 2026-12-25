@@ -717,7 +717,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
             ]
         )
         self.assertEqual(len(cmds), 1)
-        self.assertIn("pyautogui.hotkey('ctrl', 'alt', 't'); time.sleep(0.800);", cmds[0])
+        self.assertIn("pyautogui.hotkey('ctrl', 'alt', 't'); time.sleep(0.650);", cmds[0])
 
         cmds2, _ = compile_desktop_steps(
             [
@@ -725,7 +725,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
                 {"action": "type", "text": "hello"},
             ]
         )
-        self.assertIn("pyautogui.hotkey('alt', 'tab'); time.sleep(0.250);", cmds2[0])
+        self.assertIn("pyautogui.hotkey('alt', 'tab'); time.sleep(0.150);", cmds2[0])
 
         # Explicit wait after chord must not add a duplicate auto-settle
         cmds3, _ = compile_desktop_steps(
@@ -735,7 +735,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
                 {"action": "type", "text": "ls"},
             ]
         )
-        self.assertNotIn("time.sleep(0.800)", cmds3[0])
+        self.assertNotIn("time.sleep(0.650)", cmds3[0])
         self.assertIn("time.sleep(1.200)", cmds3[0])
 
     def test_final_stretch_and_critical_deadline_budget_checks(self) -> None:
@@ -800,12 +800,12 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertIn("15 steps remaining", user_crit)
 
     def test_v8_turbo_clipboard_paste_and_resilient_env_wrapper(self) -> None:
-        # Tiny single-line ASCII (<= 12 chars) uses xdotool --delay 2 (no clipboard churn)
+        # Tiny single-line ASCII (<= 24 chars) uses xdotool --delay 1 (no clipboard churn)
         short_cmds, _ = compile_desktop_steps([{"action": "type", "text": "ls -la", "submit": True}])
         self.assertEqual(len(short_cmds), 1)
         compile(short_cmds[0], "<short_type>", "exec")
         self.assertTrue(short_cmds[0].startswith("pyautogui.PAUSE = 0.01;"))
-        self.assertIn("--delay', '2'", short_cmds[0])
+        self.assertIn("--delay', '1'", short_cmds[0])
         self.assertNotIn("WM_CLASS", short_cmds[0])
 
         # Normal/long/multiline script uses instant X11 clipboard paste with Ubuntu WM_CLASS + /proc/comm terminal routing
@@ -849,7 +849,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
         agent_eff._stagnant_streak = 0
         self.assertEqual(
             agent_eff._pick_reasoning_effort(just_used_roi=False, verifying_done=True, force_none=False),
-            "high",
+            "medium",
         )
         # Verify v9 Dual-Process System-1 'none' reflex & next_effort hint + safety override
         self.assertEqual(
@@ -894,7 +894,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
                 force_none=False,
                 requested_effort="none",
             ),
-            "high",
+            "medium",
         )
 
         # _ResilientEnvWrapper recovers from transient screenshot=None timeouts
@@ -1053,7 +1053,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertEqual(len(cmd_shell), 1)
         compile(cmd_shell[0], "<v10_shell_adaptive>", "exec")
         self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.press('enter')", cmd_shell[0])
-        self.assertIn("_zw['wait'](3.000, 6, 3, 0.10)", cmd_shell[0])
+        self.assertIn("_zw['wait'](3.000, 6, 3, 0.05)", cmd_shell[0])
 
         # 2. Chained wait after GUI app launch uses stricter window threshold (min_diff=90)
         cmd_gui, _ = compile_desktop_steps(
@@ -1063,7 +1063,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
             ]
         )
         compile(cmd_gui[0], "<v10_gui_adaptive>", "exec")
-        self.assertIn("_zw['wait'](4.000, 90, 8, 0.28)", cmd_gui[0])
+        self.assertIn("_zw['wait'](4.000, 90, 8, 0.16)", cmd_gui[0])
 
         # 3. Chained wait after UI click uses ui_click threshold (min_diff=12) and snaps before click
         cmd_click, _ = compile_desktop_steps(
@@ -1074,7 +1074,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
         )
         compile(cmd_click[0], "<v10_click_adaptive>", "exec")
         self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.click(", cmd_click[0])
-        self.assertIn("_zw['wait'](2.500, 12, 4, 0.16)", cmd_click[0])
+        self.assertIn("_zw['wait'](2.500, 12, 4, 0.08)", cmd_click[0])
 
         # 4. Standalone long wait supports up to 60s (clamped at 60.0s, not 15.0s!)
         long_wait, _ = compile_desktop_steps([{"action": "wait", "ms": 45000}])
@@ -1185,15 +1185,15 @@ class TestAgentEndToEndMock(unittest.TestCase):
         )
         compile(heredoc_cmds[0], "<v10p1_heredoc>", "exec")
         self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.press('enter')", heredoc_cmds[0])
-        self.assertIn("_zw['wait'](3.500, 6, 3, 0.10)", heredoc_cmds[0])
+        self.assertIn("_zw['wait'](3.000, 6, 3, 0.05)", heredoc_cmds[0])
 
-        # 2. Single-line python command auto-attaches 2.5s adaptive wait; fast shell cmd gets 1.5s; tiny cell value gets none
+        # 2. Single-line python command auto-attaches 2.2s adaptive wait; fast shell cmd gets 1.0s; tiny cell value gets none
         py_cmds, _ = compile_desktop_steps([{"action": "type", "text": "python3 /tmp/check.py", "submit": True}])
         compile(py_cmds[0], "<v10p1_py>", "exec")
-        self.assertIn("_zw['wait'](2.500, 6, 3, 0.10)", py_cmds[0])
+        self.assertIn("_zw['wait'](2.200, 6, 3, 0.05)", py_cmds[0])
 
         ls_cmds, _ = compile_desktop_steps([{"action": "type", "text": "ls -la", "submit": True}])
-        self.assertIn("_zw['wait'](1.500, 6, 3, 0.10)", ls_cmds[0])
+        self.assertIn("_zw['wait'](1.000, 6, 3, 0.05)", ls_cmds[0])
 
         cell_cmds, _ = compile_desktop_steps([{"action": "type", "text": "42", "submit": True}])
         self.assertNotIn("_zw['wait']", cell_cmds[0])
@@ -1506,8 +1506,9 @@ class TestAgentEndToEndMock(unittest.TestCase):
             client_fn=fake_smart,
             ocr_engine=_FakeOCR([]),
         )
-        self.assertEqual(agent.compact_at_messages, 440)
-        self.assertEqual(agent.compact_keep_recent, 200)
+        self.assertEqual(agent.compact_at_messages, 240)
+        self.assertEqual(agent.compact_keep_recent, 120)
+        self.assertEqual(agent.keep_full_images, 1)
         self.assertFalse(agent.enable_delta_vision)
         self.assertFalse(agent.enable_speculative_branching)
         # Frames 0..6 change only a small box (<12% diff); frames 7 & 8 flip full background (>=12% diff)
@@ -1591,7 +1592,55 @@ class TestAgentEndToEndMock(unittest.TestCase):
                 session=_FakeSess(),
             )
         self.assertEqual(calls[0], 1)
-        self.assertEqual(agent.prune_trigger_images, 5)
+        self.assertEqual(agent.prune_trigger_images, 3)
+
+    def test_v16_theoretical_limit_speed_engine(self) -> None:
+        # 1. Verify v16 zero blind post-step sleep and lean image/compaction defaults
+        args = runner_mod.parse_args([])
+        self.assertEqual(args.sleep_after_execution, 0.0)
+        self.assertEqual(args.full_max_dim, 1920)
+        self.assertEqual(args.jpeg_quality, 76)
+
+        # 2. Verify 24-step mega-batch compiles cleanly into ONE single compound command
+        form_steps: list[dict[str, Any]] = []
+        for i in range(10):
+            form_steps.append({"action": "click", "x": 200, "y": 150 + i * 60})
+            form_steps.append({"action": "type", "text": f"field_val_{i}"})
+        form_steps.append({"action": "click", "x": 500, "y": 880})
+        self.assertEqual(len(form_steps), 21)
+        mega_cmds, _ = compile_desktop_steps(form_steps)
+        self.assertEqual(len(mega_cmds), 1)
+        compile(mega_cmds[0], "<v16_mega_batch>", "exec")
+        with self.assertRaises(ActionCompilationError):
+            compile_desktop_steps([{"action": "press", "text": "tab"}] * 25)
+
+        # 3. Verify zero-fork Xlib active-window detection code & 3-column adaptive runtime compile cleanly
+        long_paste, _ = compile_desktop_steps(
+            [{"action": "type", "text": "https://expenseflow.site.hku.icu/claims/new", "submit": True}]
+        )
+        compile(long_paste[0], "<v16_xlib_paste>", "exec")
+        self.assertIn("get_input_focus", long_paste[0])
+        self.assertIn("get_wm_class", long_paste[0])
+        self.assertIn("_zw['wait'](1.000, 6, 3, 0.05)", long_paste[0])
+
+        # 4. Verify Pre-DONE verification runs at 'medium' (fast, low-tail audit) while stuck escalates to 'high'
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            ocr_engine=_FakeOCR([]),
+        )
+        agent.step_count = 10
+        self.assertEqual(
+            agent._pick_reasoning_effort(just_used_roi=False, verifying_done=True, force_none=False),
+            "medium",
+        )
+        agent._error_streak = 2
+        self.assertEqual(
+            agent._pick_reasoning_effort(just_used_roi=False, verifying_done=False, force_none=False),
+            "high",
+        )
 
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
