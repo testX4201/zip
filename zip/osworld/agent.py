@@ -346,6 +346,8 @@ class ZipOSWorldAgent:
         self._last_treadmill_step: int = -99
         self._web_re_hits: int = 0
         self._last_web_re_step: int = -99
+        self._viewer_launch_steps: list[int] = []
+        self._last_viewer_tip_step: int = -99
         self._stagnant_streak: int = 0
         self._error_streak: int = 0
         self._had_error: bool = False
@@ -1515,15 +1517,27 @@ class ZipOSWorldAgent:
                             "curl --cookie",
                         )
                         _is_localhost = ("localhost" in typed_cmds) or ("127.0.0.1" in typed_cmds)
+                        _has_http_client = any(
+                            tok in typed_cmds
+                            for tok in ("requests.", "urllib", "curl ", "wget ", "http.client", "aiohttp", "httpx")
+                        )
                         _remote_api_script = (
                             not _is_localhost
-                            and "/api/" in typed_cmds
-                            and any(
-                                tok in typed_cmds
-                                for tok in ("requests.", "urllib", "curl ", "http.client", "aiohttp", "httpx")
+                            and _has_http_client
+                            and (
+                                "/api/" in typed_cmds
+                                or "/assets/" in typed_cmds
+                                or bool(re.search(r"https?://[^\s'\"]+\.(js|html)\b", typed_cmds))
                             )
                         )
-                        _is_web_re = any(m in typed_cmds for m in _chrome_forensic_markers) or _remote_api_script
+                        _tmp_frontend_grep = bool(
+                            re.search(r"/tmp/[a-z0-9_.-]+\.(js|html)\b", typed_cmds)
+                        ) or ("assets/index-" in typed_cmds)
+                        _is_web_re = (
+                            any(m in typed_cmds for m in _chrome_forensic_markers)
+                            or _remote_api_script
+                            or _tmp_frontend_grep
+                        )
                         if _is_web_re:
                             self._web_re_hits += 1
                             if self._web_re_hits >= 2 and (self.step_count - self._last_web_re_step) >= 12:
@@ -1537,6 +1551,28 @@ class ZipOSWorldAgent:
                                 )
                         else:
                             self._web_re_hits = max(0, self._web_re_hits - 1)
+
+                        # Visual-batching guard (v17.1): catch opening eog/evince image viewers
+                        # 4+ times inside 12 steps (narrow-crop / single-frame spam) instead of
+                        # tiling into ONE labeled contact sheet + zero-step vision(action='roi').
+                        if any(tok in typed_cmds for tok in ("eog ", "feh ", "xdg-open ")):
+                            self._viewer_launch_steps.append(self.step_count)
+                            self._viewer_launch_steps = [
+                                st for st in self._viewer_launch_steps if (self.step_count - st) <= 12
+                            ]
+                            if (
+                                len(self._viewer_launch_steps) >= 4
+                                and (self.step_count - self._last_viewer_tip_step) >= 18
+                                and not self._treadmill_warning
+                            ):
+                                self._last_viewer_tip_step = self.step_count
+                                self._viewer_launch_steps.clear()
+                                self._treadmill_warning = (
+                                    "[Visual batching guard] You launched an image viewer 4+ times in the last 12 steps. "
+                                    "STOP opening one crop/frame per turn (which also steals Terminal focus) — stitch all remaining "
+                                    "images/frames into ONE dense labeled 1920x1080 grid contact-sheet PNG, open it once, and use "
+                                    "zero-step vision(action='roi', x, y, w, h) to zoom cleanly on any dense tile or table column!"
+                                )
                     tool_msg = f"Dispatched {len(cmds)} GUI action(s): {summary_str}."
                     if deduped:
                         tool_msg += " (Collapsed repeated clicks at the same spot.)"

@@ -1774,6 +1774,80 @@ class TestAgentEndToEndMock(unittest.TestCase):
         last_loc = [m for m in agent_loc.messages if m["role"] == "user"][-1]["content"][0]["text"]
         self.assertNotIn("[Direct-GUI guard]", last_loc)
 
+        # 4. Verify v17.1 native 48x48 micro-patch diff eliminates false stagnation on tiny 12x12 checkboxes!
+        png_unchecked = _make_png(1920, 1080, bg=(245, 245, 245))
+        # Draw a tiny 12x12 blue checkbox fill right at (350, 654) -> px (672, 706)
+        im_chk = Image.open(io.BytesIO(png_unchecked)).convert("RGB")
+        ImageDraw.Draw(im_chk).rectangle((666, 700, 678, 712), fill=(30, 100, 240))
+        buf_chk = io.BytesIO()
+        im_chk.save(buf_chk, format="PNG")
+        png_checked = buf_chk.getvalue()
+        self.assertLess(frame_diff_ratio(png_unchecked, png_checked), 0.0012)
+        self.assertGreater(local_patch_diff_ratio(png_unchecked, png_checked, (350, 654)), 0.03)
+        self.assertEqual(local_patch_diff_ratio(png_unchecked, png_checked, (100, 100)), 0.0)
+
+        # 5. Verify v17.1 catches hashed JS bundle fetches (assets/index-*.js) & 4x eog narrow-crop spam!
+        eog_cmds = [
+            "curl -s https://app.example.org/assets/index-jQ_5e3uT.js -o /tmp/a.js",
+            "grep -n nextStep /tmp/a.js",
+            "eog /tmp/crop1.png &",
+            "eog /tmp/crop2.png &",
+            "eog /tmp/crop3.png &",
+            "eog /tmp/crop4.png &",
+            "ls",
+        ]
+        seen_eog_msgs: list[str] = []
+        eog_idx = [0]
+
+        def fake_eog(body: dict[str, Any]) -> dict[str, Any]:
+            i = eog_idx[0]
+            eog_idx[0] += 1
+            for m in body["messages"]:
+                if m.get("role") == "user":
+                    seen_eog_msgs.append(str(m.get("content", "")))
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"eog_{i}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "",
+                                                "note": f"cmd {i}",
+                                                "steps": [{"action": "type", "text": eog_cmds[i], "submit": True}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent_eog = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_eog,
+            ocr_engine=_FakeOCR([]),
+        )
+        for i in range(len(eog_cmds)):
+            png = _make_png(640, 360, bg=(20 + i * 25, 40, 50), box=(i * 70, 30, i * 70 + 120, 260))
+            agent_eog.predict("Inspect table", {"screenshot": png})
+        joined_u = "\n".join(seen_eog_msgs)
+        self.assertIn("[Direct-GUI guard]", joined_u)
+        self.assertIn("[Visual batching guard]", joined_u)
+
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             meta_path = os.path.join(tmp, "meta.json")

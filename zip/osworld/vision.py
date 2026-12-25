@@ -394,12 +394,12 @@ def local_patch_diff_ratio(
     cur_png: Optional[bytes | Image.Image],
     point: Optional[tuple[float, float]],
     *,
-    radius_norm: float = 90.0,
+    radius_norm: float = 50.0,
 ) -> float:
-    """Return fraction of pixels changed inside a local patch around global 0..1000 `point`.
+    """Return max changed-pixel fraction around global 0..1000 `point` (neighborhood + native 48x48 micro-box).
 
-    Eliminates false-positive stagnation when a click toggles a small checkbox, pill, menu, or
-    types short text into a search input whose global full-screen diff is < 0.003.
+    Eliminates false-positive stagnation when a click toggles a tiny 12x12 checkbox, radio button,
+    pill, caret, or small menu icon whose global diff is <0.001 and downsampled patch diff is <0.003.
     """
     if prev_png is None or cur_png is None or point is None:
         return 1.0
@@ -419,15 +419,29 @@ def local_patch_diff_ratio(
     x2 = max(x1 + 4, min(sw, int(round(((gx + radius_norm) / 1000.0) * sw))))
     y2 = max(y1 + 4, min(sh, int(round(((gy + radius_norm) / 1000.0) * sh))))
 
-    pa = raw_a.crop((x1, y1, x2, y2)).convert("L").resize((80, 45), Image.Resampling.BILINEAR)
-    pb = raw_b.crop((x1, y1, x2, y2)).convert("L").resize((80, 45), Image.Resampling.BILINEAR)
+    pa = raw_a.crop((x1, y1, x2, y2)).convert("L").resize((96, 54), Image.Resampling.BILINEAR)
+    pb = raw_b.crop((x1, y1, x2, y2)).convert("L").resize((96, 54), Image.Resampling.BILINEAR)
+
+    # Native-resolution 48x48 micro-box right on the click target (zero downscaling):
+    # a 12x12 checkbox toggle changes ~5% of pixels here while a missed click on static bg changes 0%.
+    cx = max(0, min(sw - 1, int(round((gx / 1000.0) * sw))))
+    cy = max(0, min(sh - 1, int(round((gy / 1000.0) * sh))))
+    mx1, my1 = max(0, cx - 24), max(0, cy - 24)
+    mx2, my2 = min(sw, max(mx1 + 4, cx + 24)), min(sh, max(my1 + 4, cy + 24))
+    ma = raw_a.crop((mx1, my1, mx2, my2)).convert("L")
+    mb = raw_b.crop((mx1, my1, mx2, my2)).convert("L")
+
     if np is not None:
-        diff = np.abs(np.asarray(pa, dtype=np.int16) - np.asarray(pb, dtype=np.int16))
-        return round(float(np.mean(diff >= 10)), 5)
+        patch_diff = float(np.mean(np.abs(np.asarray(pa, dtype=np.int16) - np.asarray(pb, dtype=np.int16)) >= 10))
+        micro_diff = float(np.mean(np.abs(np.asarray(ma, dtype=np.int16) - np.asarray(mb, dtype=np.int16)) >= 12))
+        return round(max(patch_diff, micro_diff), 5)
     diff_img = ImageChops.difference(pa, pb)
     hist = diff_img.histogram()
-    total = sum(hist) or 1
-    return round(sum(hist[10:]) / float(total), 5)
+    patch_diff = sum(hist[10:]) / float(sum(hist) or 1)
+    mdiff_img = ImageChops.difference(ma, mb)
+    mhist = mdiff_img.histogram()
+    micro_diff = sum(mhist[12:]) / float(sum(mhist) or 1)
+    return round(max(patch_diff, micro_diff), 5)
 
 
 @dataclass
