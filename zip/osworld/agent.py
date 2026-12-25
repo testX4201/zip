@@ -237,7 +237,7 @@ class ZipOSWorldAgent:
         base_url: str = DEFAULT_FIREWORKS_BASE_URL,
         screen_width: int = 1920,
         screen_height: int = 1080,
-        base_reasoning_effort: str = "smart",
+        base_reasoning_effort: str = "low",
         max_tokens: int = 4096,
         temperature: float = 0.0,
         max_internal_subturns: int = 6,
@@ -344,7 +344,7 @@ class ZipOSWorldAgent:
         self._recent_action_sigs: list[str] = []
         self._treadmill_warning: str = ""
         self._last_treadmill_step: int = -99
-        self._web_re_hits: int = 0
+        self._web_re_steps: list[int] = []
         self._last_web_re_step: int = -99
         self._viewer_launch_steps: list[int] = []
         self._last_viewer_tip_step: int = -99
@@ -1485,9 +1485,9 @@ class ZipOSWorldAgent:
                         # Reset tail half so the guard re-arms cleanly after cooldown
                         self._recent_action_sigs = self._recent_action_sigs[-4:]
 
-                    # Direct-GUI guard (v17): catch Terminal rabbit holes trying to reverse-engineer
-                    # Chrome caches, cookies, IndexedDB, minified frontend JS, CDP, or remote web /api/
-                    # endpoints instead of operating the already-open web app directly in Chrome.
+                    # Direct-GUI guard (v18 rolling-window): catch Terminal rabbit holes trying to
+                    # reverse-engineer Chrome caches/cookies/IndexedDB, minified JS/HTML bundles, CDP,
+                    # or remote web /api/ endpoints instead of operating the open web app in Chrome.
                     typed_cmds = " ".join(
                         str(s.get("text") or "")
                         for s in steps
@@ -1496,7 +1496,12 @@ class ZipOSWorldAgent:
                         and s.get("submit") is True
                     ).lower()
                     if typed_cmds:
-                        _chrome_forensic_markers = (
+                        _instr_low = (self.instruction or "").lower()
+                        _is_web_dev_task = any(
+                            kw in _instr_low
+                            for kw in (".js", "javascript", ".html", "frontend", "react", "vue", "node.js", "webpack", "vite")
+                        )
+                        _blatant_re_markers = (
                             "google-chrome/default",
                             "chrome/default/cache",
                             "chrome/default/cookies",
@@ -1507,10 +1512,6 @@ class ZipOSWorldAgent:
                             "playwright",
                             "puppeteer",
                             "selenium",
-                            "app.js",
-                            "bundle.js",
-                            "main.js",
-                            "chunk.js",
                             "session cookie",
                             "session_cookie",
                             "curl -b",
@@ -1530,27 +1531,31 @@ class ZipOSWorldAgent:
                                 or bool(re.search(r"https?://[^\s'\"]+\.(js|html)\b", typed_cmds))
                             )
                         )
-                        _tmp_frontend_grep = bool(
-                            re.search(r"/tmp/[a-z0-9_.-]+\.(js|html)\b", typed_cmds)
-                        ) or ("assets/index-" in typed_cmds)
-                        _is_web_re = (
-                            any(m in typed_cmds for m in _chrome_forensic_markers)
-                            or _remote_api_script
-                            or _tmp_frontend_grep
+                        _blatant_hit = any(m in typed_cmds for m in _blatant_re_markers) or _remote_api_script
+                        _soft_bundle_hit = (
+                            not _is_web_dev_task
+                            and (
+                                "assets/index-" in typed_cmds
+                                or bool(re.search(r"\b[a-z0-9_.-]+\.js\b", typed_cmds))
+                                or ("index.html" in typed_cmds)
+                                or bool(re.search(r"/tmp/[a-z0-9_.-]+\.(js|html)\b", typed_cmds))
+                            )
                         )
-                        if _is_web_re:
-                            self._web_re_hits += 1
-                            if self._web_re_hits >= 2 and (self.step_count - self._last_web_re_step) >= 12:
+                        if _blatant_hit or _soft_bundle_hit:
+                            self._web_re_steps.append(self.step_count)
+                            self._web_re_steps = [
+                                st for st in self._web_re_steps if (self.step_count - st) <= 15
+                            ]
+                            _cooldown_ok = (self.step_count - self._last_web_re_step) >= 12
+                            if _cooldown_ok and (_blatant_hit or len(self._web_re_steps) >= 2):
                                 self._last_web_re_step = self.step_count
-                                self._web_re_hits = 0
+                                self._web_re_steps.clear()
                                 self._treadmill_warning = (
-                                    "[Direct-GUI guard] Detected repeated Terminal commands trying to inspect browser internals "
-                                    "(Chrome cache/cookies/IndexedDB/JS bundles/CDP) or script private remote web /api/ calls. "
+                                    "[Direct-GUI guard] Detected Terminal commands inspecting browser internals "
+                                    "(Chrome cache/cookies/IndexedDB/JS/HTML bundles/CDP) or scripting private remote web endpoints. "
                                     "STOP reverse-engineering the web app in Terminal — Alt+Tab back to Chrome and complete the workflow "
-                                    "directly in the visible web UI using mega-batched click/type/tab steps (10x faster and avoids broken auth/session state)!"
+                                    "directly in the visible web UI using mega-batched 5-20 step click/type/tab bursts (10x faster and avoids broken auth/session state)!"
                                 )
-                        else:
-                            self._web_re_hits = max(0, self._web_re_hits - 1)
 
                         # Visual-batching guard (v17.1): catch opening eog/evince image viewers
                         # 4+ times inside 12 steps (narrow-crop / single-frame spam) instead of

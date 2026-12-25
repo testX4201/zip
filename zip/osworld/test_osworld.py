@@ -93,15 +93,15 @@ class TestActions(unittest.TestCase):
             normalize_key("nonexistent_weird_key")
 
     def test_scroll_sign_inversion_and_modifiers(self) -> None:
-        # Zip dy > 0 = scroll DOWN -> pyautogui.vscroll(-N)
-        cmds_down = compile_desktop_step({"action": "scroll", "x": 500, "y": 500, "dy": 400})
+        # Zip dy > 0 = scroll DOWN -> pyautogui.vscroll(-N) (~45px/tick on Linux X11)
+        cmds_down = compile_desktop_step({"action": "scroll", "x": 500, "y": 500, "dy": 450})
         self.assertIn("pyautogui.moveTo(960, 540)", cmds_down[0])
-        self.assertIn("pyautogui.vscroll(-4)", cmds_down[0])
+        self.assertIn("pyautogui.vscroll(-10)", cmds_down[0])
 
         # Zip dy < 0 = scroll UP -> pyautogui.vscroll(+N)
-        cmds_up = compile_desktop_step({"action": "scroll", "dy": -300, "modifiers": ["ctrl"]})
+        cmds_up = compile_desktop_step({"action": "scroll", "dy": -315, "modifiers": ["ctrl"]})
         self.assertIn("pyautogui.keyDown('ctrl')", cmds_up[0])
-        self.assertIn("pyautogui.vscroll(3)", cmds_up[0])
+        self.assertIn("pyautogui.vscroll(7)", cmds_up[0])
         self.assertIn("pyautogui.keyUp('ctrl')", cmds_up[0])
 
     def test_type_ascii_multiline_and_unicode(self) -> None:
@@ -1444,9 +1444,9 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertIn("pyautogui.hotkey('alt', 'f4')", acts2[0])
 
     def test_v13_smart_dual_process_routing_and_safe_defaults(self) -> None:
-        # 1. Verify v13 safe defaults (smart effort, 1440p, delta & spec opt-in off by default)
+        # 1. Verify v18 safe defaults (low effort for high-accuracy mega-batching, 1920p, delta & spec off by default)
         args = runner_mod.parse_args([])
-        self.assertEqual(args.base_reasoning_effort, "smart")
+        self.assertEqual(args.base_reasoning_effort, "low")
         self.assertEqual(args.full_max_dim, 1920)
         self.assertEqual(args.jpeg_quality, 76)
         self.assertFalse(args.enable_delta_vision)
@@ -1643,10 +1643,11 @@ class TestAgentEndToEndMock(unittest.TestCase):
         )
 
     def test_v17_web_gui_first_and_compaction_balance(self) -> None:
-        # 1. Verify v17 prompt & macro planner enforce Direct-GUI-First, Write-Once scripts, and contact sheets
+        # 1. Verify v18 prompt & macro planner enforce Direct-GUI-First, Write-Once scripts, and contact sheets
         self.assertIn("Direct-GUI-First", SYSTEM_PROMPT_LINUX_GUI)
-        self.assertIn("Write-once comprehensive recon & solve", SYSTEM_PROMPT_LINUX_GUI)
+        self.assertIn("Write-Once Comprehensive Script", SYSTEM_PROMPT_LINUX_GUI)
         self.assertIn("labeled contact sheets", SYSTEM_PROMPT_LINUX_GUI)
+        self.assertIn("<select>", SYSTEM_PROMPT_LINUX_GUI)
         from osworld.agent import MACRO_SYSTEM_PROMPT
 
         self.assertIn("DIRECT CHROME GUI", MACRO_SYSTEM_PROMPT)
@@ -1664,12 +1665,13 @@ class TestAgentEndToEndMock(unittest.TestCase):
         self.assertEqual(agent0.keep_full_images, 1)
         self.assertEqual(agent0.prune_trigger_images, 3)
 
-        # 3. Verify Direct-GUI guard catches repeated browser-internal / remote web /api/ reverse-engineering
-        #    on turn 2 (and escalates effort to 'high'), while NEVER firing on localhost dev requests!
+        # 3. Verify rolling-window Direct-GUI guard catches blatant remote web /api/ calls on turn 1
+        #    AND catches soft JS-bundle grepping even across intermediate commands, while NEVER firing on localhost or JS dev tasks!
         effs: list[str] = []
         cmds = [
-            "curl -s https://portal.example.org/api/claims | head -c 500",
-            "grep -o '/api/[a-z/]*' /tmp/app.js | sort -u",
+            "grep -n populateStores confirm.js",
+            "python3 /tmp/parse.py",
+            "sed -n '1,80p' confirm.js",
             "ls -la",
         ]
 
@@ -1712,10 +1714,10 @@ class TestAgentEndToEndMock(unittest.TestCase):
             client_fn=fake_re,
             ocr_engine=_FakeOCR([]),
         )
-        for i in range(3):
+        for i in range(4):
             png = _make_png(640, 360, bg=(20 + i * 35, 30, 40), box=(i * 120, 40, i * 120 + 180, 320))
-            agent_re.predict("Submit form in Chrome", {"screenshot": png})
-        self.assertEqual(effs[2], "high")
+            agent_re.predict("Book appointments in Chrome", {"screenshot": png})
+        self.assertEqual(effs[3], "high")
         last_u = [m for m in agent_re.messages if m["role"] == "user"][-1]["content"][0]["text"]
         self.assertIn("[Direct-GUI guard]", last_u)
 

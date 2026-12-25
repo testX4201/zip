@@ -812,12 +812,14 @@ def compile_desktop_step(
             px, py = norm_to_px(step["x"], step["y"], width=width, height=height)
             parts.append(f"pyautogui.moveTo({px}, {py})")
         if dy != 0:
-            # Convert pixel-like delta (or explicit wheel clicks when |dy| <= 20)
-            clicks = int(round(dy)) if abs(dy) <= 20 else max(1, min(25, int(round(abs(dy) / 100.0)))) * (1 if dy > 0 else -1)
+            # Convert pixel-like delta (or explicit wheel clicks when |dy| <= 20).
+            # On Ubuntu X11 Chrome/GTK, 1 wheel tick moves ~45px (so dy=450 -> ~10 ticks = ~half page,
+            # dy=900 -> ~20 ticks = ~full page), avoiding 50-turn tiny-scroll loops.
+            clicks = int(round(dy)) if abs(dy) <= 20 else max(1, min(45, int(round(abs(dy) / 45.0)))) * (1 if dy > 0 else -1)
             # Invert sign for pyautogui.vscroll (negative = down, positive = up)
             parts.append(f"pyautogui.vscroll({-clicks})")
         if dx != 0:
-            hclicks = int(round(dx)) if abs(dx) <= 20 else max(1, min(25, int(round(abs(dx) / 100.0)))) * (1 if dx > 0 else -1)
+            hclicks = int(round(dx)) if abs(dx) <= 20 else max(1, min(45, int(round(abs(dx) / 45.0)))) * (1 if dx > 0 else -1)
             parts.append(f"pyautogui.hscroll({hclicks})")
         return [_wrap_modifiers("; ".join(parts), modifiers)]
 
