@@ -211,6 +211,19 @@ struct Approval: Identifiable {
     }
     return try await request(packet, handler: handler, onEvent: onEvent)
   }
+  /// Sends an incrementally parsed tool step from an active inference SSE stream to the helper
+  /// so safe Step 0..k actions can execute before the rest of the JSON batch finishes streaming.
+  func streamStep(id: String, seq: Int, tool: String, index: Int, step: Packet) {
+    guard running == id, handling[id]?[seq] != nil else { return }
+    send([
+      "op": "stream_step",
+      "id": id,
+      "seq": seq,
+      "tool": tool,
+      "index": index,
+      "step": step,
+    ])
+  }
   /// Adds an instruction to the running task. Typed text, dictation and live voice all use this.
   func steer(_ text: String) {
     if let id = running { send(["op": "steer", "id": id, "text": text]) }
@@ -780,6 +793,127 @@ extension CaptureTarget {
     ]
   }
 
+  /// Minimizes the frontmost or matching window via Accessibility (reversible, zero keystrokes).
+  static func minimize(_ m: Packet) async -> Packet {
+    guard AXIsProcessTrusted() else { return ["ok": false, "error": SightError.denied.localizedDescription] }
+    guard let target = matchWindow(m) else {
+      return ["ok": false, "error": "No matching window found to minimize."]
+    }
+    guard let axWin = findAXWindow(pid: target.pid, matching: target.bounds.width > 0 ? target.bounds : nil, title: target.title) else {
+      return ["ok": false, "error": "Could not access that window via Accessibility."]
+    }
+    let err = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+    return [
+      "ok": err == .success,
+      "id": target.id,
+      "pid": Int(target.pid),
+      "app": target.app,
+      "title": target.title,
+    ]
+  }
+
+  /// Fast native macOS Accessibility tree snapshot for AX-first everyday desktop control (~15-30ms).
+  /// Strictly skips AXSecureTextField and never reads password or private text field values.
+  static func axControls(bounds: CGRect, limit: Int = 72) -> [Packet] {
+    guard AXIsProcessTrusted(), bounds.width > 0, bounds.height > 0 else { return [] }
+    let own = ProcessInfo.processInfo.processIdentifier
+    guard let front = NSWorkspace.shared.frontmostApplication,
+      front.processIdentifier != own
+    else { return [] }
+    let pid = front.processIdentifier
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.04)
+    var winRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+      let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID()
+    else { return [] }
+    let win = winRef as! AXUIElement
+    AXUIElementSetMessagingTimeout(win, 0.04)
+    let winRect = axFrame(win) ?? bounds
+
+    let roleMap: [String: String] = [
+      "AXButton": "button", "AXMenuButton": "button", "AXDisclosureTriangle": "button",
+      "AXLink": "link", "AXCheckBox": "checkbox", "AXRadioButton": "radio",
+      "AXSwitch": "switch", "AXTab": "tab", "AXTabButton": "tab",
+      "AXMenuItem": "menuitem", "AXMenuBarItem": "menuitem",
+      "AXPopUpButton": "combobox", "AXComboBox": "combobox",
+      "AXTextField": "edit", "AXTextArea": "edit", "AXSearchField": "edit",
+      "AXSlider": "slider", "AXIncrementor": "spinner",
+      "AXStaticText": "text", "AXHeading": "text",
+    ]
+    let attrs: CFArray = [
+      kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+      kAXPlaceholderValueAttribute, kAXHelpAttribute, kAXEnabledAttribute, kAXSelectedAttribute,
+      kAXExpandedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
+    ] as CFArray
+
+    let deadline = ProcessInfo.processInfo.systemUptime + 0.14
+    var stack: [AXUIElement] = [win]
+    var visited = 0
+    var actionable: [Packet] = []
+    var texts: [Packet] = []
+    var seenKeys = Set<String>()
+
+    while let el = stack.popLast(), visited < 320, actionable.count < limit {
+      if ProcessInfo.processInfo.systemUptime >= deadline { break }
+      visited += 1
+      AXUIElementSetMessagingTimeout(el, 0.02)
+      var valuesRef: CFArray?
+      guard AXUIElementCopyMultipleAttributeValues(el, attrs, [], &valuesRef) == .success,
+        let arr = valuesRef as? [Any], arr.count >= 12
+      else { continue }
+
+      let rawRole = arr[0] as? String ?? ""
+      let subrole = arr[1] as? String ?? ""
+      if subrole == "AXSecureTextField" { continue }
+      if let enabled = arr[6] as? Bool, !enabled { continue }
+
+      if let kids = arr[11] as? [AXUIElement], !kids.isEmpty {
+        for k in kids.prefix(64).reversed() { stack.append(k) }
+      }
+
+      guard var canonical = roleMap[rawRole] else { continue }
+      if subrole == "AXTabButton" { canonical = "tab" }
+      if subrole == "AXSwitch" { canonical = "switch" }
+
+      var pos = CGPoint.zero
+      var sz = CGSize.zero
+      guard let pObj = arr[9] as AnyObject?, CFGetTypeID(pObj) == AXValueGetTypeID(),
+        let sObj = arr[10] as AnyObject?, CFGetTypeID(sObj) == AXValueGetTypeID(),
+        AXValueGetValue(pObj as! AXValue, .cgPoint, &pos),
+        AXValueGetValue(sObj as! AXValue, .cgSize, &sz),
+        sz.width >= 3, sz.height >= 3
+      else { continue }
+      let rect = CGRect(origin: pos, size: sz)
+      if !rect.intersects(winRect) || !rect.intersects(bounds) { continue }
+
+      let rawTitle = (arr[2] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let rawDesc = (arr[3] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let rawPh = (arr[4] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let rawHelp = (arr[5] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let name = [rawTitle, rawDesc, rawPh, rawHelp].first { !$0.isEmpty } ?? ""
+      if name.isEmpty || name.count > 96 { continue }
+
+      let cx = max(0, min(1000, Int(((rect.midX - bounds.minX) * 1000.0 / bounds.width).rounded())))
+      let cy = max(0, min(1000, Int(((rect.midY - bounds.minY) * 1000.0 / bounds.height).rounded())))
+      let key = "\(canonical)|\(name)|\(cx / 4)|\(cy / 4)"
+      if !seenKeys.insert(key).inserted { continue }
+
+      var item: Packet = ["role": canonical, "name": String(name.prefix(60)), "x": cx, "y": cy]
+      if let sel = arr[7] as? Bool, sel { item["state"] = "selected" }
+      else if let exp = arr[8] as? Bool { item["state"] = exp ? "expanded" : "collapsed" }
+      if canonical == "text" {
+        if texts.count < 16 { texts.append(item) }
+      } else {
+        actionable.append(item)
+      }
+    }
+    if actionable.count < limit && !texts.isEmpty {
+      actionable.append(contentsOf: texts.prefix(limit - actionable.count))
+    }
+    return actionable
+  }
+
   /// Moves and/or resizes a window, including moving it between displays.
   static func move(_ m: Packet) async -> Packet {
     guard AXIsProcessTrusted() else { return ["ok": false, "error": SightError.denied.localizedDescription] }
@@ -952,6 +1086,126 @@ extension Snapshot {
   }
 }
 
+/// Incrementally extracts completed JSON objects from a top-level `"steps": [ { ... }, ... ]`
+/// array while tool-call arguments are still streaming over SSE (ZeroDive-style incremental
+/// dispatch). Handles arbitrary nested objects/arrays and escaped quotes/braces inside strings.
+struct StreamStepScanner {
+  private var inString = false
+  private var escaped = false
+  private var depth = 0
+  private var topExpectingKey = false
+  private var capturingTopKey = false
+  private var currentTopKey = ""
+  private var lastTopKey = ""
+  private var expectStepsArray = false
+  private var inStepsArray = false
+  private var capturingStep = false
+  private var currentStep = ""
+  private(set) var emittedCount = 0
+  private(set) var finished = false
+
+  mutating func feed(_ chunk: String) -> [(index: Int, step: Packet)] {
+    guard !finished, !chunk.isEmpty else { return [] }
+    var out: [(Int, Packet)] = []
+    for ch in chunk {
+      if capturingStep {
+        currentStep.append(ch)
+      }
+      if inString {
+        if escaped {
+          escaped = false
+          if capturingTopKey { currentTopKey.append(ch) }
+        } else if ch == "\\" {
+          escaped = true
+        } else if ch == "\"" {
+          inString = false
+          if capturingTopKey {
+            capturingTopKey = false
+            lastTopKey = currentTopKey
+            currentTopKey = ""
+          }
+        } else if capturingTopKey {
+          currentTopKey.append(ch)
+        }
+        continue
+      }
+      if ch == "\"" {
+        inString = true
+        if depth == 1 && topExpectingKey && !inStepsArray {
+          capturingTopKey = true
+          currentTopKey = ""
+        } else if expectStepsArray {
+          expectStepsArray = false
+        }
+        continue
+      }
+      if ch == "{" {
+        depth += 1
+        if depth == 1 {
+          topExpectingKey = true
+          lastTopKey = ""
+        } else if inStepsArray && depth == 3 && !capturingStep {
+          capturingStep = true
+          currentStep = "{"
+        } else if expectStepsArray {
+          expectStepsArray = false
+        }
+        continue
+      }
+      if ch == "}" {
+        if inStepsArray && capturingStep && depth == 3 {
+          capturingStep = false
+          let raw = currentStep
+          currentStep = ""
+          if let data = raw.data(using: .utf8),
+            let obj = try? JSONSerialization.jsonObject(with: data) as? Packet
+          {
+            out.append((emittedCount, obj))
+            emittedCount += 1
+          }
+        }
+        depth = max(0, depth - 1)
+        if depth == 0 { finished = true }
+        continue
+      }
+      if ch == "[" {
+        if depth == 1 && expectStepsArray {
+          expectStepsArray = false
+          inStepsArray = true
+          depth = 2
+        } else {
+          depth += 1
+          if expectStepsArray { expectStepsArray = false }
+        }
+        continue
+      }
+      if ch == "]" {
+        if inStepsArray && depth == 2 {
+          inStepsArray = false
+          finished = true
+          depth = 1
+        } else {
+          depth = max(0, depth - 1)
+        }
+        continue
+      }
+      if depth == 1 && !inStepsArray {
+        if ch == ":" {
+          topExpectingKey = false
+          expectStepsArray = (lastTopKey == "steps")
+        } else if ch == "," {
+          topExpectingKey = true
+          lastTopKey = ""
+          expectStepsArray = false
+        } else if expectStepsArray && !ch.isWhitespace {
+          expectStepsArray = false
+        }
+      }
+    }
+    return out
+  }
+}
+
 // Only the native host can authenticate. The helper supplies messages and
 // the allowed tool schemas, never a destination, credential or HTTP header.
 extension Provider {
@@ -1011,9 +1265,12 @@ extension Provider {
   }
   /// One model turn. Asking has no side effects, so a dropped connection or a busy server is
   /// tried again instead of ending the person's task. `update` gets the answer as it grows.
+  /// When `onStep` is supplied, completed JSON step objects inside `desktop`/`browser` `"steps"`
+  /// arrays are emitted live as SSE tokens arrive.
   static func desktop(
     _ body: Packet, key: String, model: Model, session: URLSession,
-    update: (@MainActor (String) -> Void)? = nil
+    update: (@MainActor (String) -> Void)? = nil,
+    onStep: (@MainActor (String, Int, Packet) -> Void)? = nil
   ) async throws -> Packet {
     guard body["model"] as? String == model.rawValue, !key.isEmpty,
       let messages = body["messages"] as? [Packet]
@@ -1046,6 +1303,7 @@ extension Provider {
       req.httpBody = try JSONSerialization.data(
         withJSONObject: data, options: [.withoutEscapingSlashes])
       var wait = 0.25 * pow(3, Double(attempt))
+      var emittedAnyStep = false
       do {
         let (bytes, res) = try await session.bytes(for: req)
         let http = res as? HTTPURLResponse
@@ -1078,8 +1336,11 @@ extension Provider {
           return ["status": status, "json": object]
         }
         var answer = Assembly()
+        var stepScanner = StreamStepScanner()
+        var fedArgsOffset = 0
         var done = false
         for try await line in bytes.lines {
+          try Task.checkCancellation()
           guard line.hasPrefix("data:") else { continue }
           let text = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
           if text == "[DONE]" {
@@ -1091,6 +1352,22 @@ extension Provider {
           let before = answer.text.count
           try answer.add(chunk)
           if let update, answer.calls.isEmpty, answer.text.count > before { await update(answer.text) }
+          if let onStep, answer.calls.count == 1, let call0 = answer.calls[0],
+            (call0.name == "desktop" || call0.name == "browser"),
+            !stepScanner.finished
+          {
+            let totalCount = call0.arguments.utf8.count
+            if totalCount > fedArgsOffset {
+              let startIdx = call0.arguments.utf8.index(
+                call0.arguments.utf8.startIndex, offsetBy: fedArgsOffset)
+              let deltaStr = String(call0.arguments[startIdx...])
+              fedArgsOffset = totalCount
+              for item in stepScanner.feed(deltaStr) {
+                emittedAnyStep = true
+                await onStep(call0.name, item.index, item.step)
+              }
+            }
+          }
         }
         guard done || answer.finish != nil else { throw Problem.interrupted }
         return ["status": status, "json": answer.reply]
@@ -1098,7 +1375,8 @@ extension Provider {
         try Task.checkCancellation()
         var again = passing(error)
         if case Problem.interrupted = error { again = true }
-        guard again, attempt < 2 else { throw error }
+        // Never silently retry an HTTP stream if a streamed step already executed side effects.
+        guard again, attempt < 2, !emittedAnyStep else { throw error }
         attempt += 1
         try await Task.sleep(for: .seconds(wait))
       }

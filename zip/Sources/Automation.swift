@@ -126,7 +126,7 @@ extension Session {
     }
     let autoWholeScreen = (trust == .auto && kind == "agent")
     let autoLocal = (trust == .auto && kind == "local")
-    if !autoWholeScreen && !autoLocal && action != "label" && action != "open" && photo?.source == nil {
+    if !autoWholeScreen && !autoLocal && action != "label" && action != "open" && action != "window" && action != "url" && photo?.source == nil {
       pendingWindowCommand = q
       chooseWindow()
       return
@@ -537,7 +537,17 @@ extension Session {
         throw Problem.malformed
       }
       warmedAt = ProcessInfo.processInfo.systemUptime
-      return try await Provider.desktop(body, key: key, model: model, session: transport)
+      let wantSteps = m["stream_steps"] as? Bool == true
+      let stepHandler: (@MainActor (String, Int, Packet) -> Void)?
+      if wantSteps, let reqId = m["id"] as? String, let reqSeq = (m["seq"] as? NSNumber)?.intValue {
+        stepHandler = { [weak self] tool, idx, step in
+          self?.engine.streamStep(id: reqId, seq: reqSeq, tool: tool, index: idx, step: step)
+        }
+      } else {
+        stepHandler = nil
+      }
+      return try await Provider.desktop(
+        body, key: key, model: model, session: transport, onStep: stepHandler)
     case "paste":
       guard let text = m["text"] as? String else { throw Problem.malformed }
       _ = try await InputGate.pass(InputGate.instructions)
@@ -556,6 +566,8 @@ extension Session {
         res = WindowManager.list()
       case "focus":
         res = await WindowManager.focus(m)
+      case "minimize":
+        res = await WindowManager.minimize(m)
       case "move":
         res = await WindowManager.move(m)
       case "space":
@@ -579,6 +591,10 @@ extension Session {
         }
       }
       return res
+    case "ax_controls":
+      let b = source?.bounds ?? CaptureTarget.mainDisplayFallback(preferredPID: preferredCapturePID ?? 0).bounds
+      let lim = min(96, max(16, (m["limit"] as? NSNumber)?.intValue ?? 72))
+      return WindowManager.axControls(bounds: b, limit: lim)
     case "browser":
       return await BrowserLink.handle(m, preferredPID: preferredCapturePID)
     case "web":

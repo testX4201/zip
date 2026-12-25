@@ -21,7 +21,7 @@ Each of your turns costs the person about a second. Do more per turn, not more t
 
 # Pick the right tool
 - Web pages: browser. The active page is already described below when there is one, so act on it directly. Click by visible text. type replaces the field, and submit:true presses Return. Opening and clicking already wait for the page. Use open_url only for an address you know, such as a site's home page. Never guess the address of a page inside a site: click through its links, or use search_and_open with the site's name.
-- What page scripts can't reach: desktop, with real mouse and keyboard events. That covers Mac apps, the menu bar, browser toolbars and tab strips, frames from other sites, captcha checkboxes and canvases. Coordinates run from 0 to 1000 across the display from top left, marked by yellow x/y axis ticks on all four edges of every screenshot and ROI crop — read coordinates directly from those yellow ticks and any OCR text coordinates instead of eyeballing. For small icons, dense toolbars, or tiny text on high-resolution screens, call vision(action: "roi", x, y, w, h) once to get a crisp zoomed crop with fine GLOBAL x/y axis ticks and accurate GLOBAL OCR, then click using those exact GLOBAL coordinates (never crop-local 0..1000). To interact with hover-expanded menus, tooltips, or minimaps, desktop(move) leaves the pointer hovering there — chain [move, wait(250), click] or move first and click the expanded region on the next turn. On desktop(scroll), positive dy scrolls down / zooms OUT on maps, and negative dy scrolls up / zooms IN on maps. Without a screenshot, call vision capture first. read_ui lists the front app's named controls with their coordinates. To find windows across displays or Spaces, bring a specific window to front, move a window to another monitor/half/full screen, or switch Spaces, use desktop list_windows, focus_window, move_window and switch_space.
+- What page scripts can't reach: desktop, with real mouse and keyboard events. That covers Mac apps, the menu bar, browser toolbars and tab strips, frames from other sites, captcha checkboxes and canvases. When a Mac app's named controls are already listed below (AX-first mode, no screenshot needed), act on them directly by passing \`text: "Save"\` (and optional \`role\` / \`near: "..."\`) to desktop click/double_click/right_click/move without x,y — this resolves live at execution time, so you can chain multi-step menu/dialog flows (even controls that appear only after step 1, plus \`wait_control\` / \`expect_ui\` + \`done\`) in ONE turn! Only call vision(capture) when controls are missing or you need to see pixels. For visual coordinates, positions run from 0 to 1000 across the display from top left, marked by yellow x/y axis ticks on all four edges of every screenshot and ROI crop — read coordinates directly from those yellow ticks and any OCR text coordinates instead of eyeballing. For small icons, dense toolbars, or tiny text on high-resolution screens, call vision(action: "roi", x, y, w, h) once to get a crisp zoomed crop with fine GLOBAL x/y axis ticks and accurate GLOBAL OCR, then click using those exact GLOBAL coordinates (never crop-local 0..1000). To interact with hover-expanded menus, tooltips, or minimaps, desktop(move) leaves the pointer hovering there — chain [move, wait(250), click] or move first and click the expanded region on the next turn. On desktop(scroll), positive dy scrolls down / zooms OUT on maps, and negative dy scrolls up / zooms IN on maps. Without a screenshot or control list, call vision capture first. read_ui lists the front app's named controls with their coordinates. To find windows across displays or Spaces, bring a specific window to front, move a window to another monitor/half/full screen, or switch Spaces, use desktop list_windows, focus_window, move_window and switch_space.
 - Never click, drag or move things with shell, osascript or cliclick. shell is for real command-line work: files, code, maths, processes, disk, installed apps, and reading or editing Reminders and Calendar. Look before you say something isn't on this Mac.
 - Facts that change, or that you aren't sure of: web_search, then read the best sources with urls. type:"weather" for weather, type:"youtube" for channels and their newest uploads.
 - Hard maths, proofs, logic, chess or stubborn bugs: reason once with the full problem, next to a quick Python check. Attach the screenshot for figures. Solve easy ones yourself.
@@ -186,6 +186,8 @@ const desktopStep = {
     action: oneOf(
       "open",
       "read_ui",
+      "wait_control",
+      "expect_ui",
       "list_windows",
       "focus_window",
       "move_window",
@@ -222,7 +224,23 @@ const desktopStep = {
     h: num,
     text: about(
       str,
-      'open: app name. type, paste: the text. press: a key or chord such as "cmd+s".',
+      'open: app name. click/double_click/right_click/move/wait_control/expect_ui: exact visible control name (resolves live via Accessibility without x,y, even for controls appearing after an earlier step!). type, paste: the text. press: a key or chord such as "cmd+s".',
+    ),
+    role: about(
+      str,
+      'Optional control role filter for named click/wait_control/expect_ui (e.g. "button", "checkbox", "tab", "menuitem", "edit").',
+    ),
+    near: about(
+      str,
+      'Disambiguate duplicate named controls by a nearby label (e.g. click text:"Add" near:"Oat milk").',
+    ),
+    gone: about(
+      bool,
+      "wait_control, expect_ui: if true, wait/assert that the named control is NOT present.",
+    ),
+    timeout_ms: about(
+      int,
+      "Named click, wait_control, expect_ui: max ms to wait for control (default 2200).",
     ),
     keys: about(list(str), 'key_hold: keys held together, such as ["w","d"].'),
     dx: num,

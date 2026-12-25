@@ -505,7 +505,35 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
     precondition(
       !NativePointer.isRefusedSessionChord(keyCode: 9, flags: [.maskCommand]),
       "Cmd+V must be allowed")
-    print("PASS  Click-through cursor verify, fullscreen Chrome split-window guard, 120Hz ReflexEngine BGRA, ScreenWatch & session-chord guard")
+    // ZeroDive-style incremental SSE JSON step scanner (handles nested objects, escaped quotes/braces, and top-level decoy values)
+    var scanner = StreamStepScanner()
+    let streamedArgs =
+      #"{"note":"steps","steps":[{"action":"click","text":"Save \"Now\" {1}"},{"action":"type","text":"hi [2] }","canvas_roi":{"x":1,"y":2}},{"action":"press","text":"Return"}],"done":"All set."}"#
+    var extractedSteps: [(Int, Packet)] = []
+    var idxPos = streamedArgs.startIndex
+    while idxPos < streamedArgs.endIndex {
+      let nextPos = streamedArgs.index(idxPos, offsetBy: 7, limitedBy: streamedArgs.endIndex) ?? streamedArgs.endIndex
+      extractedSteps.append(contentsOf: scanner.feed(String(streamedArgs[idxPos..<nextPos])))
+      idxPos = nextPos
+    }
+    precondition(
+      extractedSteps.count == 3 && scanner.finished,
+      "StreamStepScanner must extract all 3 steps across arbitrary chunk splits")
+    precondition(
+      extractedSteps[0].0 == 0 && extractedSteps[0].1["action"] as? String == "click"
+        && extractedSteps[0].1["text"] as? String == #"Save "Now" {1}"#,
+      "StreamStepScanner must preserve escaped quotes and braces inside string values")
+    precondition(
+      extractedSteps[1].0 == 1 && (extractedSteps[1].1["canvas_roi"] as? Packet)?["y"] as? Int == 2,
+      "StreamStepScanner must handle nested objects inside steps")
+    precondition(
+      extractedSteps[2].0 == 2 && extractedSteps[2].1["action"] as? String == "press",
+      "StreamStepScanner must extract final step cleanly")
+    var flatScanner = StreamStepScanner()
+    precondition(
+      flatScanner.feed(#"{"action":"click","text":"OK"}"#).isEmpty,
+      "StreamStepScanner must emit 0 steps for flat single-step args without steps[]")
+    print("PASS  Click-through cursor verify, fullscreen Chrome split-window guard, 120Hz ReflexEngine BGRA, ScreenWatch, session-chord guard & StreamStepScanner")
     try await checkMenu(s)
     if CommandLine.arguments.contains("--render") {
       try await render(s, "home", dark: false)

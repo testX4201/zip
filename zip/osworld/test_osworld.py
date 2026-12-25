@@ -173,6 +173,46 @@ class TestActions(unittest.TestCase):
             with self.assertRaises(ActionCompilationError):
                 compile_desktop_step({"action": bad, "text": "ls"})
 
+    def test_mid_batch_x11_focus_steal_guard(self) -> None:
+        # Intentional focus switches (click -> type, ctrl+alt+t -> type, click -> wait -> type)
+        # must NOT inject X11 focus-steal checks.
+        for steps in (
+            [{"action": "click", "x": 100, "y": 100}, {"action": "type", "text": "hi"}],
+            [{"action": "press", "text": "ctrl+alt+t"}, {"action": "type", "text": "ls"}],
+            [{"action": "click", "x": 100, "y": 100}, {"action": "wait", "ms": 200}, {"action": "type", "text": "hi"}],
+        ):
+            cmds, _ = compile_desktop_steps(steps)
+            compile(cmds[0], "<no_focus_guard>", "exec")
+            self.assertNotIn("check_focus", cmds[0])
+
+        # Multi-command keyboard bursts (e.g. launching a GUI app then typing a second command)
+        # MUST capture X11 focus before Step 0 and guard subsequent unclicked `type` steps!
+        cmds_g, _ = compile_desktop_steps(
+            [
+                {"action": "type", "text": "eog img.png &", "submit": True},
+                {"action": "wait", "ms": 400},
+                {"action": "type", "text": "echo second", "submit": True},
+            ]
+        )
+        self.assertEqual(len(cmds_g), 1)
+        compile(cmds_g[0], "<focus_guard>", "exec")
+        self.assertIn("_zw['fw'] = _zw['focus_win']()", cmds_g[0])
+        self.assertIn("_zw['check_focus']()", cmds_g[0])
+
+        # Simulate live runtime execution: when active window changes from 101 -> 202 mid-batch,
+        # _check_focus() must flip ok=False and prevent Step 2 from typing into the wrong window!
+        from osworld.actions import _ADAPTIVE_WAIT_RUNTIME
+
+        ns: dict[str, Any] = {}
+        exec(_ADAPTIVE_WAIT_RUNTIME, ns)
+        win_seq = iter([101, 202])
+        ns["_focus_win"] = lambda: next(win_seq)
+        ns["focus_win"] = ns["_focus_win"]
+        ns["fw"] = ns["focus_win"]()
+        self.assertEqual(ns["fw"], 101)
+        self.assertFalse(ns["check_focus"]())
+        self.assertFalse(ns["ok"])
+
 
 class TestVisionAndCompaction(unittest.TestCase):
     def test_grid_and_roi_do_not_mutate_and_label_globally(self) -> None:

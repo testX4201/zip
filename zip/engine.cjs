@@ -8,7 +8,13 @@ const { question, visible, keyNames } = require("../app/controls/question");
 const { controlMap, hit, hints } = require("../app/controls/map");
 const ChatCompletions = require("../app/chat-completions");
 const { setTimeout: pause } = require("node:timers/promises");
-const { runAutonomous, createSteering } = require("./agent.cjs");
+const { runAutonomous, createSteering, resolveMacAppName } = require("./agent.cjs");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const execFileAsync = promisify(execFile);
 const { buildSystemPrompt, agentTools } = require("./prompt.cjs");
 const lock = require("./lock.cjs");
 const local = new LocalCommands();
@@ -49,15 +55,107 @@ const INSTANT_NUM = { a: 1, one: 1, 1: 1, two: 2, three: 3, four: 4, five: 5 };
 const INSTANT_FORBIDDEN =
   /\b(?:close|quit|exit|delete|remove|trash|send|submit|post|publish|pay|buy|purchase|clear|erase|format|kill|shutdown|restart|reboot)\b/i;
 
+const INSTANT_VAGUE_TARGETS = new Set([
+  "it",
+  "this",
+  "that",
+  "one",
+  "all",
+  "file",
+  "files",
+  "folder",
+  "tab",
+  "new tab",
+  "page",
+  "link",
+  "menu",
+  "window",
+  "app",
+  "application",
+  "browser",
+  "document",
+  "settings",
+]);
+
+const INSTANT_PLACES = {
+  "top left": [10, 10],
+  "upper left": [10, 10],
+  "top right": [990, 10],
+  "upper right": [990, 10],
+  "bottom left": [10, 990],
+  "lower left": [10, 990],
+  "bottom right": [990, 990],
+  "lower right": [990, 990],
+  top: [500, 10],
+  bottom: [500, 990],
+  dock: [500, 995],
+  left: [10, 500],
+  right: [990, 500],
+  middle: [500, 500],
+  center: [500, 500],
+  centre: [500, 500],
+};
+
+// Cached installed macOS .app lookup (ZeroDive-style zero-LLM app launch without touching disk every keystroke)
+let _installedAppCache = null;
+function findInstalledMacApp(rawName) {
+  const clean = String(rawName || "")
+    .trim()
+    .replace(/\.app$/i, "");
+  if (!clean || clean.length > 64 || /[/\\:\0]/.test(clean)) return null;
+  const resolved = resolveMacAppName(clean);
+  if (!resolved) return null;
+  const now = Date.now();
+  if (!_installedAppCache || now - _installedAppCache.at > 60000) {
+    const names = new Map();
+    const roots = [
+      "/Applications",
+      "/System/Applications",
+      "/System/Applications/Utilities",
+      path.join(os.homedir(), "Applications"),
+    ];
+    for (const root of roots) {
+      let entries;
+      try {
+        entries = fs.readdirSync(root);
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (!e.endsWith(".app")) continue;
+        const base = e.slice(0, -4);
+        names.set(base.toLowerCase().replace(/[^a-z0-9]+/g, ""), base);
+      }
+    }
+    _installedAppCache = { at: now, names };
+  }
+  const key = resolved.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (_installedAppCache.names.has(key)) return _installedAppCache.names.get(key);
+  const rawKey = clean.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (_installedAppCache.names.has(rawKey)) return _installedAppCache.names.get(rawKey);
+  return null;
+}
+
+function parseInstantUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s || /\s/.test(s)) return null;
+  if (/^https?:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s]*)?$/i.test(s)) return s;
+  if (/^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|ai|dev|edu|gov|co|app|gg|tv|me|xyz|au|uk|ca|de|jp)(?:\/[^\s]*)?$/i.test(s)) {
+    return "https://" + s;
+  }
+  return null;
+}
+
 function parseInstantCommand(rawText, opts = {}) {
   if (typeof rawText !== "string") return null;
   let s = commandText(rawText)
     .trim()
-    .replace(/^(?:please\s+|can you\s+|could you\s+)+/i, "")
-    .replace(/\s+please[.!]*$/i, "")
+    .replace(/^(?:(?:uh+|um+|okay|ok|please|can you|could you|would you|just)\s+)+/i, "")
+    .replace(/\s+(?:please|for me|now|right now)[.!]*$/i, "")
     .replace(/[.!]+$/, "")
     .trim();
   if (!s || s.length > 96 || INSTANT_FORBIDDEN.test(s)) return null;
+  if (/\b(?:and|then)\b|[;?]/.test(s)) return null;
   const low = s.toLowerCase();
   const winH = Math.max(400, Number(opts.windowHeight) || 900);
   const frontApp = opts.frontApp || "";
@@ -220,6 +318,147 @@ function parseInstantCommand(rawText, opts = {}) {
     }
   }
 
+  // ZeroDive-style instant cursor placement ("move cursor to top right", "hover dock")
+  const mouseM = low.match(
+    /^(?:move|put|place|hover|point)\s+(?:the\s+|my\s+)?(?:mouse|cursor|pointer)\s+(?:to\s+|at\s+|onto\s+|on\s+|in\s+)?(?:the\s+)?(top\s+left|upper\s+left|top\s+right|upper\s+right|bottom\s+left|lower\s+left|bottom\s+right|lower\s+right|top|bottom|left|right|middle|center|centre|dock)(?:\s+(?:corner|edge|side|of\s+(?:the\s+)?screen))?$/,
+  );
+  if (mouseM) {
+    const placeKey = mouseM[1].replace(/\s+/g, " ");
+    const coords = INSTANT_PLACES[placeKey];
+    if (coords) {
+      return {
+        description: `Move cursor to ${placeKey}`,
+        steps: [{ action: "move", x: coords[0], y: coords[1] }],
+      };
+    }
+  }
+
+  // ZeroDive-style zero-LLM window management (minimize, maximize, snap left/right/center, focus/switch)
+  const minM = s.match(
+    /^minimi[sz]e(?:\s+(?:the\s+|this\s+|current\s+)?(?:window|app))?(?:\s+(.+?))?$/i,
+  );
+  if (minM) {
+    const rawTarget = (minM[1] || "")
+      .replace(/^(?:the|my|this|current)\s+/i, "")
+      .replace(/\s+(?:app|application|window)$/i, "")
+      .trim();
+    if (!rawTarget || /^(?:this|current|window|it)$/i.test(rawTarget)) {
+      return {
+        description: "Minimize window",
+        windowOp: { do: "minimize" },
+        steps: [],
+      };
+    }
+    if (!INSTANT_VAGUE_TARGETS.has(rawTarget.toLowerCase())) {
+      const appName = opts.resolveApp ? opts.resolveApp(rawTarget) : findInstalledMacApp(rawTarget);
+      if (appName) {
+        return {
+          description: `Minimize ${appName}`,
+          windowOp: { do: "minimize", app: appName },
+          steps: [],
+        };
+      }
+    }
+  }
+
+  const maxM = s.match(
+    /^(?:maximi[sz]e|full\s*screen)(?:\s+(?:the\s+|this\s+|current\s+)?(?:window|app))?(?:\s+(.+?))?$/i,
+  );
+  if (maxM) {
+    const rawTarget = (maxM[1] || "")
+      .replace(/^(?:the|my|this|current)\s+/i, "")
+      .replace(/\s+(?:app|application|window)$/i, "")
+      .trim();
+    if (!rawTarget || /^(?:this|current|window|it)$/i.test(rawTarget)) {
+      return {
+        description: "Maximize window",
+        windowOp: { do: "move", place: "full" },
+        steps: [],
+      };
+    }
+    if (!INSTANT_VAGUE_TARGETS.has(rawTarget.toLowerCase())) {
+      const appName = opts.resolveApp ? opts.resolveApp(rawTarget) : findInstalledMacApp(rawTarget);
+      if (appName) {
+        return {
+          description: `Maximize ${appName}`,
+          windowOp: { do: "move", app: appName, place: "full" },
+          steps: [],
+        };
+      }
+    }
+  }
+
+  const snapM = s.match(
+    /^(?:snap|tile|move)\s+(?:(?:this|the|current)\s+window\s+|(.+?)\s+)?(?:to\s+(?:the\s+)?)?(left|right|center|centre)(?:\s+half|\s+side)?$/i,
+  );
+  if (snapM) {
+    const rawTarget = (snapM[1] || "")
+      .replace(/^(?:the|my|this|current)\s+/i, "")
+      .replace(/\s+(?:app|application|window)$/i, "")
+      .trim();
+    const place = snapM[2].toLowerCase() === "centre" ? "center" : snapM[2].toLowerCase();
+    if (!rawTarget || /^(?:this|current|window|it)$/i.test(rawTarget)) {
+      return {
+        description: `Snap window ${place}`,
+        windowOp: { do: "move", place },
+        steps: [],
+      };
+    }
+    if (!INSTANT_VAGUE_TARGETS.has(rawTarget.toLowerCase())) {
+      const appName = opts.resolveApp ? opts.resolveApp(rawTarget) : findInstalledMacApp(rawTarget);
+      if (appName) {
+        return {
+          description: `Snap ${appName} ${place}`,
+          windowOp: { do: "move", app: appName, place },
+          steps: [],
+        };
+      }
+    }
+  }
+
+  const focusM = s.match(
+    /^(?:focus|switch\s+to|bring\s+up|show)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|application|window))?$/i,
+  );
+  if (focusM) {
+    const rawTarget = focusM[1].trim();
+    if (rawTarget && !INSTANT_VAGUE_TARGETS.has(rawTarget.toLowerCase())) {
+      const appName = opts.resolveApp ? opts.resolveApp(rawTarget) : findInstalledMacApp(rawTarget);
+      if (appName) {
+        return {
+          description: `Switch to ${appName}`,
+          windowOp: { do: "focus", app: appName },
+          steps: [],
+        };
+      }
+    }
+  }
+
+  // ZeroDive-style instant open for any installed macOS app or direct URL (~20ms, 0 LLM tokens)
+  const openM = s.match(
+    /^(?:open|launch|start)\s+(?:up\s+)?(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|application))?$/i,
+  );
+  if (openM) {
+    const rawTarget = openM[1].trim();
+    const url = parseInstantUrl(rawTarget);
+    if (url) {
+      return {
+        description: `Open ${url}`,
+        url,
+        steps: [],
+      };
+    }
+    if (rawTarget && !INSTANT_VAGUE_TARGETS.has(rawTarget.toLowerCase())) {
+      const appName = opts.resolveApp ? opts.resolveApp(rawTarget) : findInstalledMacApp(rawTarget);
+      if (appName) {
+        return {
+          description: `Open ${appName}`,
+          macApp: appName,
+          steps: [{ action: "open", text: appName }],
+        };
+      }
+    }
+  }
+
   return null;
 }
 
@@ -276,7 +515,11 @@ function inspect(text, commands = local) {
     return {
       kind: "local",
       description: instant.description,
-      action: instant.steps[0]?.action || "instant",
+      action: instant.windowOp
+        ? "window"
+        : instant.url
+          ? "url"
+          : instant.steps[0]?.action || "instant",
     };
   }
   const q = withoutCommandPrefix(text.trim()).replace(/^zip[, ]+/i, "");
@@ -735,8 +978,49 @@ async function runJob(
     lastScroll: lastInstantScroll,
     windowHeight: bounds?.height || 900,
     frontApp: frontName,
+    ...(typeof native.resolveApp === "function"
+      ? { resolveApp: native.resolveApp }
+      : {}),
   });
   if (instant) {
+    if (instant.windowOp) {
+      emit("progress", { text: instant.description + "…", step: 1 });
+      const res = await host("windows", instant.windowOp);
+      if (res?.ok === false) throw Error(res.error || "Window action failed.");
+      reanchorLock();
+      applied++;
+      return { text: instant.description + ".", local: true, applied };
+    }
+    if (instant.url) {
+      emit("progress", { text: instant.description + "…", step: 1 });
+      if (typeof native.openUrl === "function") {
+        await native.openUrl(instant.url);
+      } else if (process.platform === "darwin") {
+        await execFileAsync("/usr/bin/open", [instant.url], {
+          timeout: 8000,
+          signal,
+        });
+      } else {
+        throw Error("Could not open URL.");
+      }
+      reanchorLock();
+      applied++;
+      return { text: instant.description + ".", local: true, applied };
+    }
+    if (instant.macApp && job.trust === "auto") {
+      emit("progress", { text: instant.description + "…", step: 1 });
+      if (typeof native.open === "function") {
+        await native.open(instant.macApp);
+      } else if (process.platform === "darwin") {
+        await execFileAsync("/usr/bin/open", ["-a", instant.macApp], {
+          timeout: 8000,
+          signal,
+        });
+      }
+      reanchorLock();
+      applied++;
+      return { text: instant.description + ".", local: true, applied };
+    }
     const text = await act(instant.steps, true);
     if (instant.scrollDelta) {
       lastInstantScroll = {
@@ -920,6 +1204,20 @@ function serve() {
       else item.resolve(m.value);
       return;
     }
+    if (m.op === "stream_step") {
+      const item = pending.get(m.seq);
+      if (item?.id !== m.id || !item) return;
+      if (typeof item.onStreamStep === "function") {
+        try {
+          item.onStreamStep({
+            tool: m.tool,
+            index: m.index,
+            step: m.step,
+          });
+        } catch {}
+      }
+      return;
+    }
     if (m.op === "cancel") {
       cancel();
       return;
@@ -966,11 +1264,17 @@ function serve() {
     c.steering = createSteering();
     m.steering = c.steering;
     current = c;
-    function host(op, payload) {
+    function host(op, payload, opts) {
       const seq = ++serial;
       const reply = new Promise((resolve, reject) => {
         if (current !== c) return reject(Error("Cancelled"));
-        pending.set(seq, { id, resolve, reject });
+        pending.set(seq, {
+          id,
+          resolve,
+          reject,
+          onStreamStep:
+            typeof opts?.onStreamStep === "function" ? opts.onStreamStep : null,
+        });
         send({ id, op, seq, ...payload });
       });
       // Nobody needs the answer any more, so the Mac app can stop working on it.

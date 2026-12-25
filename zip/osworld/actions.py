@@ -1006,12 +1006,36 @@ _ADAPTIVE_WAIT_RUNTIME: str = (
     "        _pg.click(x=pt[0], y=pt[1])\n"
     "        return True\n"
     "    return False\n"
+    "def _focus_win():\n"
+    "    global _d\n"
+    "    try:\n"
+    "        from Xlib.display import Display\n"
+    "        if _d is None:\n"
+    "            _d = Display()\n"
+    "        f = _d.get_input_focus().focus\n"
+    "        if f is None or isinstance(f, int):\n"
+    "            return None\n"
+    "        return getattr(f, 'id', None)\n"
+    "    except Exception:\n"
+    "        return None\n"
+    "def _check_focus():\n"
+    "    exp = globals().get('fw')\n"
+    "    if exp is None:\n"
+    "        return True\n"
+    "    cur = _focus_win()\n"
+    "    if cur is not None and cur != exp:\n"
+    "        globals()['ok'] = False\n"
+    "        return False\n"
+    "    return True\n"
     "ok = True\n"
+    "fw = None\n"
     "snap = _snap\n"
     "wait = _wait\n"
     "wait_mid = _wait_mid\n"
     "wait_text = _wait_text\n"
     "click_text = _click_text\n"
+    "focus_win = _focus_win\n"
+    "check_focus = _check_focus\n"
 )
 
 
@@ -1055,6 +1079,40 @@ _FOCUS_SWITCH_CHORDS: frozenset[tuple[str, ...]] = frozenset(
         ("ctrl", "shift", "n"),
     ]
 )
+
+
+def _is_focus_switch_step(step: dict[str, Any]) -> bool:
+    """True when a step intentionally focuses or switches to another window."""
+    if not isinstance(step, dict):
+        return True
+    act = str(step.get("action", "")).lower()
+    if act in (
+        "click",
+        "double_click",
+        "triple_click",
+        "right_click",
+        "middle_click",
+        "multi_click",
+        "drag",
+        "draw",
+        "click_text",
+        "mouse_down",
+        "mouse_hold",
+    ):
+        return True
+    if act == "type" and step.get("x") is not None and step.get("y") is not None:
+        return True
+    if act == "press":
+        raw_keys = step.get("text") if step.get("text") is not None else (step.get("keys") or step.get("key"))
+        try:
+            chord = tuple(parse_chord(raw_keys))
+        except ActionCompilationError:
+            return True
+        if chord in _WINDOW_LAUNCH_CHORDS or chord in _FOCUS_SWITCH_CHORDS:
+            return True
+        if any(k in ("alt", "altleft", "altright", "win", "winleft", "winright", "ctrl", "ctrlleft", "ctrlright") for k in chord):
+            return True
+    return False
 
 
 def _post_chord_settle_sec(step: dict[str, Any], next_step: dict[str, Any] | None) -> float:
@@ -1182,8 +1240,38 @@ def compile_desktop_steps(
         isinstance(s, dict) and str(s.get("action", "")).lower() in ("wait_text", "click_text")
         for s in cleaned
     )
+    # Mid-batch X11 focus-steal guard (ZeroDive Watch.typing() equivalent for OSWorld):
+    # If an unclicked `type` follows another non-switching keyboard step (e.g. `type(cmd1) ->
+    # [wait] -> type(cmd2)`), capture the X11 focused window ID before the keyboard run and
+    # skip subsequent `type` steps if an unexpected background window (like eog/wps) stole focus.
+    focus_guarded_indices: set[int] = set()
+    focus_capture_before: set[int] = set()
+    if compound and len(cleaned) >= 2:
+        last_real_idx: int | None = None
+        run_start_idx: int | None = None
+        for idx, step in enumerate(cleaned):
+            act = str(step.get("action", "")).lower() if isinstance(step, dict) else ""
+            if act in ("wait", "wait_settled"):
+                continue
+            if _is_focus_switch_step(step):
+                last_real_idx = idx
+                run_start_idx = None
+                continue
+            if (
+                act == "type"
+                and step.get("x") is None
+                and step.get("y") is None
+                and last_real_idx is not None
+                and not _is_focus_switch_step(cleaned[last_real_idx])
+            ):
+                focus_guarded_indices.add(idx)
+                focus_capture_before.add(run_start_idx if run_start_idx is not None else last_real_idx)
+            elif run_start_idx is None:
+                run_start_idx = idx
+            last_real_idx = idx
+    has_focus_guard = bool(focus_guarded_indices)
     wait_kind = _classify_wait_trigger(cleaned[-1]) if use_adaptive else "shell_cmd"
-    if use_adaptive or has_guard_step:
+    if use_adaptive or has_guard_step or has_focus_guard:
         commands.append(f"_zw = {{}}; exec({_ADAPTIVE_WAIT_RUNTIME!r}, _zw)")
 
     last_idx = len(cleaned) - 1
@@ -1197,6 +1285,8 @@ def compile_desktop_steps(
             and step.get("submit") is True
         )
         step_cmds: list[str] = []
+        if idx in focus_capture_before:
+            step_cmds.append("_zw['fw'] = _zw['focus_win']()")
         if is_trigger and not is_type_submit:
             step_cmds.append("_zw['pre'] = _zw['snap']()")
         step_cmds.extend(
@@ -1212,8 +1302,13 @@ def compile_desktop_steps(
         if settle > 0.0:
             step_cmds.append(f"time.sleep({settle:.3f})")
 
-        if seen_text_guard and has_text_guard:
-            # Guard every post-prediction step: if wait_text/click_text failed, abort remaining steps safely!
+        if idx in focus_guarded_indices:
+            joined = "; ".join(step_cmds)
+            commands.append(
+                f"(exec({joined!r}, globals(), locals()) if (_zw.get('ok', True) and _zw['check_focus']()) else None)"
+            )
+        elif (seen_text_guard and has_text_guard) or (has_focus_guard and any(i < idx for i in focus_guarded_indices)):
+            # Guard every post-prediction / post-focus-check step: abort remaining steps safely if guard tripped!
             joined = "; ".join(step_cmds)
             commands.append(f"(exec({joined!r}, globals(), locals()) if _zw.get('ok', True) else None)")
         else:
@@ -1230,7 +1325,7 @@ def compile_desktop_steps(
         else:
             min_diff, settle_diff, init_s = 6, 3, 0.05
         wait_cmd = f"_zw['wait']({adaptive_wait_sec:.3f}, {min_diff}, {settle_diff}, {init_s:.2f})"
-        if seen_text_guard and has_text_guard:
+        if (seen_text_guard and has_text_guard) or has_focus_guard:
             commands.append(f"({wait_cmd} if _zw.get('ok', True) else None)")
         else:
             commands.append(wait_cmd)

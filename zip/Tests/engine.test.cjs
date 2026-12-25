@@ -6270,3 +6270,679 @@ test("window management: list_windows, focus_window, move_window and switch_spac
   assert.equal(winCalls[0].do, "move");
   assert.equal(winCalls[0].display, 2);
 });
+
+test("ZeroDive everyday instant commands: open app/URL, minimize/maximize/snap, focus, move cursor (0 LLM calls + strict safety)", async () => {
+  const { parseInstantCommand } = require("../engine.cjs");
+  const resolveApp = (name) =>
+    ({ slack: "Slack", spotify: "Spotify", notes: "Notes", safari: "Safari", obsidian: "Obsidian" })[
+      String(name || "").toLowerCase()
+    ] || null;
+
+  // Safe instant commands resolve without LLM
+  const minCmd = parseInstantCommand("minimize this window");
+  assert.deepEqual(minCmd.windowOp, { do: "minimize" });
+
+  const minAppCmd = parseInstantCommand("minimize Spotify", { resolveApp });
+  assert.deepEqual(minAppCmd.windowOp, { do: "minimize", app: "Spotify" });
+
+  const maxCmd = parseInstantCommand("maximize");
+  assert.deepEqual(maxCmd.windowOp, { do: "move", place: "full" });
+
+  const snapCmd = parseInstantCommand("snap left");
+  assert.deepEqual(snapCmd.windowOp, { do: "move", place: "left" });
+
+  const snapAppCmd = parseInstantCommand("tile Safari right", { resolveApp });
+  assert.deepEqual(snapAppCmd.windowOp, {
+    do: "move",
+    app: "Safari",
+    place: "right",
+  });
+
+  const focusCmd = parseInstantCommand("switch to Slack", { resolveApp });
+  assert.deepEqual(focusCmd.windowOp, { do: "focus", app: "Slack" });
+
+  const urlCmd = parseInstantCommand("open example.com/docs");
+  assert.equal(urlCmd.url, "https://example.com/docs");
+
+  const appCmd = parseInstantCommand("open Slack", { resolveApp });
+  assert.equal(appCmd.macApp, "Slack");
+
+  const hoverCmd = parseInstantCommand("move cursor to top right");
+  assert.deepEqual(hoverCmd.steps, [{ action: "move", x: 990, y: 10 }]);
+
+  // Destructive, vague, or multi-clause commands MUST NOT auto-fire
+  for (const unsafe of [
+    "close Safari",
+    "quit Chrome",
+    "delete this window",
+    "open Slack and message Alice",
+    "open it",
+    "open settings",
+    "open Terminal",
+    "minimize and quit",
+    "open example.com?",
+  ]) {
+    assert.equal(
+      parseInstantCommand(unsafe, { resolveApp }),
+      null,
+      `Expected null for: ${unsafe}`,
+    );
+  }
+
+  // End-to-end runJob executes minimize, open URL, and open app with ZERO inference calls
+  const hostOps = [];
+  const openedUrls = [];
+  const openedApps = [];
+  const mkNative = () => ({
+    front: () => ({ pid: 22, name: "Notes" }),
+    focus: () => ({ window: "Notes", frame: displayTarget.bounds, field: null }),
+    controls: () => null,
+    cursor: () => ({ x: 1, y: 1 }),
+    permitted: () => true,
+    resolveApp,
+    openUrl: async (u) => openedUrls.push(u),
+    open: async (a) => openedApps.push(a),
+    driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+  });
+  const callStub = async (op, arg) => {
+    hostOps.push([op, arg]);
+    if (op === "windows") return { ok: true };
+    throw Error("Unexpected inference/host op: " + op);
+  };
+
+  const r1 = await runJob(
+    { text: "minimize", model: "live", trust: "auto", target: { ...displayTarget } },
+    mkNative(),
+    callStub,
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(r1.local, true);
+  assert.equal(r1.applied, 1);
+  assert.deepEqual(hostOps[0], ["windows", { do: "minimize" }]);
+
+  const r2 = await runJob(
+    { text: "open github.com", model: "live", trust: "auto", target: { ...displayTarget } },
+    mkNative(),
+    callStub,
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(r2.local, true);
+  assert.deepEqual(openedUrls, ["https://github.com"]);
+
+  const r3 = await runJob(
+    { text: "open Obsidian", model: "live", trust: "auto", target: { ...displayTarget } },
+    mkNative(),
+    callStub,
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(r3.local, true);
+  assert.deepEqual(openedApps, ["Obsidian"]);
+  assert.equal(hostOps.filter(([op]) => op === "inference").length, 0);
+});
+
+test("AX-tree-first mode skips Turn-0 screenshot on native Mac apps with 4+ controls and falls back when sparse or visual", async () => {
+  const richAx = [
+    { role: "button", name: "New Note", x: 120, y: 60, w: 80, h: 28 },
+    { role: "button", name: "Share", x: 860, y: 60, w: 60, h: 28 },
+    { role: "button", name: "Delete", x: 920, y: 60, w: 60, h: 28 },
+    { role: "edit", name: "Search", x: 250, y: 60, w: 180, h: 28 },
+  ];
+  const ops1 = [];
+  let seenUserMsg = "";
+  const out1 = await runJob(
+    {
+      text: "Create a new note in Notes",
+      model: "live",
+      trust: "auto",
+      nativePointer: true,
+      target: { ...displayTarget, name: "Notes" },
+      front: { pid: 50, name: "Notes", bundle: "com.apple.Notes" },
+      dualBrain: false,
+    },
+    {
+      front: () => ({ pid: 50, name: "Notes", bundle: "com.apple.Notes" }),
+      focus: () => ({ window: "Notes", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: { listTabs: async () => [] },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op, arg) => {
+      ops1.push(op);
+      if (op === "ax_controls") return richAx;
+      if (op === "inference") {
+        const u = arg.body.messages.find((m) => m.role === "user");
+        seenUserMsg = JSON.stringify(u.content);
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "Ready via AX." },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(out1.text, "Ready via AX.");
+  assert.ok(ops1.includes("ax_controls"));
+  assert.ok(!ops1.includes("frame"), "AX-first mode must skip Turn-0 frame capture");
+  assert.match(seenUserMsg, /AX-first mode/);
+  assert.match(seenUserMsg, /New Note/);
+
+  // Fallback 1: < 4 actionable controls -> must capture screenshot!
+  const opsSparse = [];
+  await runJob(
+    {
+      text: "Click something in CanvasApp",
+      model: "live",
+      trust: "auto",
+      nativePointer: true,
+      target: { ...displayTarget, name: "CanvasApp" },
+      front: { pid: 51, name: "CanvasApp", bundle: "com.example.CanvasApp" },
+      dualBrain: false,
+    },
+    {
+      front: () => ({ pid: 51, name: "CanvasApp", bundle: "com.example.CanvasApp" }),
+      focus: () => ({ window: "Canvas", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: { listTabs: async () => [] },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op) => {
+      opsSparse.push(op);
+      if (op === "ax_controls") return [{ role: "button", name: "OnlyOne", x: 100, y: 100 }];
+      if (op === "frame") return "data:image/jpeg;base64,ZmFrZQ==";
+      if (op === "ocr") return [];
+      if (op === "inference") {
+        return {
+          status: 200,
+          json: {
+            choices: [
+              { finish_reason: "stop", message: { role: "assistant", content: "Saw pixels." } },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.ok(opsSparse.includes("frame"), "Sparse AX tree must fall back to Turn-0 screenshot");
+
+  // Fallback 2: visual prompt ("what color...") -> must capture screenshot even with 4+ AX controls!
+  const opsVisual = [];
+  await runJob(
+    {
+      text: "What color is the icon in Notes?",
+      model: "live",
+      trust: "auto",
+      nativePointer: true,
+      target: { ...displayTarget, name: "Notes" },
+      front: { pid: 50, name: "Notes", bundle: "com.apple.Notes" },
+      dualBrain: false,
+    },
+    {
+      front: () => ({ pid: 50, name: "Notes", bundle: "com.apple.Notes" }),
+      focus: () => ({ window: "Notes", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: { listTabs: async () => [] },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op) => {
+      opsVisual.push(op);
+      if (op === "ax_controls") return richAx;
+      if (op === "frame") return "data:image/jpeg;base64,ZmFrZQ==";
+      if (op === "ocr") return [];
+      if (op === "inference") {
+        return {
+          status: 200,
+          json: {
+            choices: [
+              { finish_reason: "stop", message: { role: "assistant", content: "Yellow." } },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.ok(opsVisual.includes("frame"), "Visual prompt must capture Turn-0 screenshot");
+});
+
+test("Live click-by-control-name (near disambiguation), wait_control, expect_ui, risky review, and post-action AX-diff verification", async () => {
+  let state = "before";
+  let waitPolls = 0;
+  const pointerCalls = [];
+  const reviewCalls = [];
+  const frameCalls = [];
+  let turn = 0;
+  let seenAxDiffMsg = "";
+
+  const axByState = () => {
+    if (state === "before") {
+      return [
+        { role: "text", name: "Drafts", x: 150, y: 200, w: 60, h: 20 },
+        { role: "button", name: "Save", x: 150, y: 230, w: 60, h: 24 },
+        { role: "text", name: "Settings", x: 750, y: 200, w: 70, h: 20 },
+        { role: "button", name: "Save", x: 750, y: 230, w: 60, h: 24 },
+        { role: "button", name: "Delete Account", x: 750, y: 310, w: 120, h: 28 },
+        { role: "button", name: "Cancel", x: 650, y: 230, w: 60, h: 24 },
+        { role: "checkbox", name: "Auto-sync", x: 750, y: 170, w: 80, h: 22 },
+      ];
+    }
+    waitPolls++;
+    if (waitPolls < 2) {
+      return [
+        { role: "text", name: "Saving...", x: 750, y: 230, w: 80, h: 20 },
+        { role: "button", name: "Cancel", x: 650, y: 230, w: 60, h: 24 },
+        { role: "button", name: "Back", x: 100, y: 60, w: 60, h: 24 },
+        { role: "checkbox", name: "Auto-sync", x: 750, y: 170, w: 80, h: 22 },
+        { role: "button", name: "Delete Account", x: 750, y: 310, w: 120, h: 28 },
+      ];
+    }
+    return [
+      { role: "text", name: "Saved", x: 750, y: 230, w: 60, h: 20 },
+      { role: "button", name: "Done", x: 750, y: 270, w: 60, h: 24 },
+      { role: "button", name: "Back", x: 100, y: 60, w: 60, h: 24 },
+      { role: "checkbox", name: "Auto-sync", x: 750, y: 170, w: 80, h: 22 },
+      { role: "button", name: "Delete Account", x: 750, y: 310, w: 120, h: 28 },
+    ];
+  };
+
+  const out = await runJob(
+    {
+      text: "Save settings and then delete account",
+      model: "live",
+      trust: "auto",
+      nativePointer: true,
+      target: { ...displayTarget, name: "SettingsApp" },
+      front: { pid: 60, name: "SettingsApp", bundle: "com.example.SettingsApp" },
+      dualBrain: false,
+    },
+    {
+      front: () => ({ pid: 60, name: "SettingsApp", bundle: "com.example.SettingsApp" }),
+      focus: () => ({ window: "Settings", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: { listTabs: async () => [] },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op, arg) => {
+      if (op === "ax_controls") return axByState();
+      if (op === "frame") {
+        frameCalls.push(arg);
+        return "data:image/jpeg;base64,ZmFrZQ==";
+      }
+      if (op === "pixel_settle") return { changed: true, settled: true };
+      if (op === "pointer") {
+        pointerCalls.push(arg);
+        if (arg.x === 750 && arg.y === 230) state = "after";
+        return { ok: true, via: "cursor", action: arg.action };
+      }
+      if (op === "review") {
+        reviewCalls.push(arg);
+        return true;
+      }
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: "ax1",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [
+                              { action: "click", text: "Save", near: "Settings" },
+                              { action: "wait_control", text: "Saved", timeout_ms: 1500 },
+                              { action: "expect_ui", text: "Save", gone: true, timeout_ms: 800 },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (turn === 2) {
+          assert.equal(frameCalls.length, 0, "Turn 0 and post-action AX-diff verified Turn 1 must skip screenshots");
+          const lastUser = arg.body.messages.at(-1);
+          seenAxDiffMsg = typeof lastUser.content === "string" ? lastUser.content : JSON.stringify(lastUser.content);
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: "ax2",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [{ action: "click", text: "Delete Account" }],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          status: 200,
+          json: {
+            choices: [
+              { finish_reason: "stop", message: { role: "assistant", content: "Saved and deleted." } },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(out.text, "Saved and deleted.");
+  assert.equal(pointerCalls[0].x, 750, "Must click Save near Settings (750,230), not Drafts (150,230)");
+  assert.equal(pointerCalls[0].y, 230);
+  assert.match(seenAxDiffMsg, /\[AX verified change:/, "Post-action AX diff must verify change without screenshot");
+  assert.equal(frameCalls.length, 1, "Unchanged AX after Turn 2 must automatically fall back to 1 screenshot");
+  assert.equal(reviewCalls.length, 1, "Risky named control ('Delete Account') must still trigger review!");
+  assert.match(reviewCalls[0].title, /Delete/i);
+});
+
+test("Streaming incremental step dispatch executes Step 0 mid-stream and aborts SSE stream immediately on failure", async () => {
+  // 1. Happy path: Step 0 & Step 1 run BEFORE inference resolves, and are NOT re-executed when reply lands!
+  const browserLog = [];
+  let executedBeforeReply = false;
+  let replyResolved = false;
+
+  const outOk = await runJob(
+    {
+      text: "Fill the form in Chrome",
+      model: "live",
+      trust: "auto",
+      target: { ...displayTarget },
+      front: { pid: 70, name: "Google Chrome", bundle: "com.google.Chrome" },
+      dualBrain: false,
+    },
+    {
+      front: () => ({ pid: 70, name: "Google Chrome", bundle: "com.google.Chrome" }),
+      focus: () => ({ window: "Form", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: {
+        listTabs: async () => [{ id: 1, active: true, title: "Form", url: "https://example.com/form" }],
+        readPage: async () => ({ url: "https://example.com/form", title: "Form", text: "Form ready" }),
+        preview: async () => ({ url: "https://example.com/form", title: "Form", text: "Submitted!" }),
+        clickEl: async (a) => {
+          browserLog.push(["click", a.text || a.selector, replyResolved]);
+          if (!replyResolved) executedBeforeReply = true;
+          return { clicked: true, text: a.text || "Field" };
+        },
+        typeEl: async (a) => {
+          browserLog.push(["type", a.text, replyResolved]);
+          return { typed: true, text: a.text };
+        },
+      },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    (op, arg, opts) => {
+      if (op !== "inference") return Promise.resolve(true);
+      assert.equal(arg.stream_steps, true);
+      assert.equal(typeof opts?.onStreamStep, "function");
+      const p = new Promise((resolve) => {
+        setTimeout(() => {
+          opts.onStreamStep({ tool: "browser", index: 0, step: { action: "click", text: "Name" } });
+        }, 5);
+        setTimeout(() => {
+          opts.onStreamStep({ tool: "browser", index: 1, step: { action: "type", text: "Grace" } });
+        }, 25);
+        setTimeout(() => {
+          replyResolved = true;
+          resolve({
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: "st1",
+                        type: "function",
+                        function: {
+                          name: "browser",
+                          arguments: JSON.stringify({
+                            steps: [
+                              { action: "click", text: "Name" },
+                              { action: "type", text: "Grace" },
+                            ],
+                            done: "Filled Name with Grace.",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          });
+        }, 90);
+      });
+      p.drop = () => {};
+      return p;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(outOk.text, "Filled Name with Grace.");
+  assert.equal(executedBeforeReply, true, "Step 0 must execute while inference SSE stream is still in flight");
+  assert.equal(browserLog.length, 2, "Streamed steps must NOT be double-executed after reply resolves");
+  assert.equal(browserLog[0][0], "click");
+  assert.equal(browserLog[1][0], "type");
+
+  // 2. Failure path: Step 0 fails mid-stream -> asked.drop() fires immediately and Turn 2 recovers cleanly!
+  let droppedTurn1 = false;
+  let infTurn = 0;
+  let turn2SawAbortNote = false;
+  const outAbort = await runJob(
+    {
+      text: "Click submit in Chrome",
+      model: "live",
+      trust: "auto",
+      target: { ...displayTarget },
+      front: { pid: 70, name: "Google Chrome", bundle: "com.google.Chrome" },
+      dualBrain: false,
+    },
+    {
+      front: () => ({ pid: 70, name: "Google Chrome", bundle: "com.google.Chrome" }),
+      focus: () => ({ window: "Form", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: {
+        listTabs: async () => [{ id: 1, active: true, title: "Form", url: "https://example.com/form" }],
+        readPage: async () => ({ url: "https://example.com/form", title: "Form", text: "Use Continue button" }),
+        clickEl: async (a) => {
+          if (a.text === "Missing") return { clicked: false, error: "Element Missing not found" };
+          return { clicked: true, text: a.text };
+        },
+      },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    (op, arg, opts) => {
+      if (op !== "inference") return Promise.resolve(true);
+      infTurn++;
+      if (infTurn === 1) {
+        // Never resolves on its own — MUST be aborted early via asked.drop() when Step 0 fails!
+        const p = new Promise(() => {});
+        p.drop = () => {
+          droppedTurn1 = true;
+        };
+        setTimeout(() => {
+          opts?.onStreamStep?.({ tool: "browser", index: 0, step: { action: "click", text: "Missing" } });
+        }, 5);
+        return p;
+      }
+      const toolMsg = arg.body.messages.find((m) => m.role === "tool");
+      turn2SawAbortNote = String(toolMsg?.content || "").includes("Stream aborted early");
+      return Promise.resolve({
+        status: 200,
+        json: {
+          choices: [
+            {
+              finish_reason: "stop",
+              message: { role: "assistant", content: "Recovered after early stream abort." },
+            },
+          ],
+        },
+      });
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(droppedTurn1, true, "asked.drop() must cancel SSE stream immediately when Step 0 fails");
+  assert.equal(turn2SawAbortNote, true, "Recovery turn must see early stream abort diagnostic");
+  assert.equal(outAbort.text, "Recovered after early stream abort.");
+});
+
+test("Mid-execution focus_stolen guard aborts batch cleanly, requests fresh frame, and lets model recover", async () => {
+  let turn = 0;
+  let capturedFrameAfterSteal = false;
+  let seenFocusErr = "";
+  const out = await runJob(
+    {
+      text: "Write a reminder in Notes",
+      model: "live",
+      trust: "auto",
+      nativePointer: true,
+      target: { ...displayTarget, name: "Notes" },
+      front: { pid: 80, name: "Notes", bundle: "com.apple.Notes" },
+      dualBrain: false,
+    },
+    {
+      front: () => ({ pid: 80, name: "Notes", bundle: "com.apple.Notes" }),
+      focus: () => ({ window: "Notes", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: { listTabs: async () => [] },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op, arg) => {
+      if (op === "ax_controls") return [];
+      if (op === "frame") {
+        if (turn >= 1) capturedFrameAfterSteal = true;
+        return "data:image/jpeg;base64,ZmFrZQ==";
+      }
+      if (op === "ocr") return [];
+      if (op === "pixel_settle") return { changed: true, settled: true };
+      if (op === "pointer_batch") {
+        return {
+          ok: false,
+          focus_stolen: true,
+          stolen_by: "NotificationCenter",
+          count: 1,
+          results: [{ ok: true }],
+        };
+      }
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: "fs1",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [
+                              { action: "click", x: 300, y: 300 },
+                              { action: "type", text: "secret note" },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        const toolMsg = arg.body.messages.find((m) => m.role === "tool");
+        seenFocusErr = String(toolMsg?.content || "");
+        return {
+          status: 200,
+          json: {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "Stopped safely on focus steal." },
+              },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(out.text, "Stopped safely on focus steal.");
+  assert.match(seenFocusErr, /Focus changed to NotificationCenter mid-batch/);
+  assert.equal(capturedFrameAfterSteal, true, "Focus steal must force a fresh screenshot for recovery");
+});

@@ -1715,6 +1715,8 @@ enum NativePointer {
 
     let mark = InputGate.instructions
     let anchorPID = (request["anchor_pid"] as? NSNumber).map { pid_t($0.int32Value) }
+    var expectedFrontPID: pid_t? = anchorPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+    if expectedFrontPID == own { expectedFrontPID = nil }
     let anchorFrame: CGRect? = (request["anchor_frame"] as? Packet).flatMap { f in
       guard let x = (f["x"] as? NSNumber)?.doubleValue,
         let y = (f["y"] as? NSNumber)?.doubleValue,
@@ -1726,6 +1728,7 @@ enum NativePointer {
     var results: [Packet] = []
     results.reserveCapacity(steps.count)
     var prevAction = ""
+    var prevWasFocusSwitch = false
     for (idx, rawStep) in steps.enumerated() {
       guard try await InputGate.pass(mark) else {
         return ["ok": true, "interrupted": true, "count": idx, "results": results]
@@ -1752,12 +1755,36 @@ enum NativePointer {
       var step = rawStep
       if step["fast"] == nil { step["fast"] = true }
       let act = (step["action"] as? String ?? "click").lowercased()
+      if anchorPID == nil && idx > 0 {
+        let isKeyStep =
+          act == "type" || act == "paste" || act == "press" || act == "key_hold"
+          || act == "key_repeat"
+        if prevWasFocusSwitch {
+          let curPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+          if let curPID, curPID != own { expectedFrontPID = curPID }
+        } else if isKeyStep, let expected = expectedFrontPID,
+          let frontApp = NSWorkspace.shared.frontmostApplication,
+          frontApp.processIdentifier != expected, frontApp.processIdentifier != own
+        {
+          return [
+            "ok": false,
+            "focus_stolen": true,
+            "stolen_by": frontApp.localizedName ?? "another window",
+            "count": idx,
+            "results": results,
+          ]
+        }
+      }
       if idx > 0 {
         // Brief settle when transitioning from a click to keyboard/paste so focus updates cleanly
         let wasMouse = prevAction.contains("click") || prevAction == "drag" || prevAction == "mouse_up"
         let isKey = act == "paste" || act == "type" || act == "press" || act == "key_hold" || act == "key_repeat"
         if wasMouse && isKey {
           try await Task.sleep(for: .milliseconds(12))
+          if anchorPID == nil {
+            let curPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if let curPID, curPID != own { expectedFrontPID = curPID }
+          }
         } else if act != "wait" && prevAction != "wait" {
           try await Task.sleep(for: .milliseconds(4))
         }
@@ -1766,10 +1793,38 @@ enum NativePointer {
         step, source: source, cursor: cursor, enterHUD: nil,
         skipActivation: true, skipRestore: true, suppressHUD: true, burst: true)
       results.append(r)
+      if r["focus_stolen"] as? Bool == true {
+        return [
+          "ok": false,
+          "focus_stolen": true,
+          "stolen_by": r["stolen_by"] as? String ?? "another window",
+          "count": idx,
+          "results": results,
+        ]
+      }
       if r["interrupted"] as? Bool == true {
         return ["ok": true, "interrupted": true, "count": idx, "results": results]
       }
       prevAction = act
+      if act == "wait" {
+        // Keep previous focus-switch flag across wait so click -> wait -> type adopts clicked app
+      } else if act.contains("click") || act == "drag" || act == "mouse_up" || act == "mouse_down"
+        || act == "mouse_hold" || act == "draw"
+      {
+        prevWasFocusSwitch = true
+      } else if act == "press" {
+        let chordStr = (step["text"] as? String ?? step["key"] as? String ?? "").lowercased()
+        let hasMod =
+          chordStr.contains("cmd") || chordStr.contains("command") || chordStr.contains("ctrl")
+          || chordStr.contains("control") || chordStr.contains("alt") || chordStr.contains("opt")
+        prevWasFocusSwitch = hasMod
+      } else {
+        prevWasFocusSwitch = false
+        if anchorPID == nil, expectedFrontPID == nil {
+          let curPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+          if let curPID, curPID != own { expectedFrontPID = curPID }
+        }
+      }
     }
     return ["ok": true, "via": "cursor_batch", "count": steps.count, "results": results]
   }
@@ -2198,11 +2253,37 @@ enum NativePointer {
     case "type":
       let text = request["text"] as? String ?? ""
       guard !text.isEmpty else { return ["ok": true, "via": "keyboard", "action": action] }
+      let ownPID = ProcessInfo.processInfo.processIdentifier
+      let initialFrontPID: pid_t? = {
+        let p = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        return (p != nil && p != ownPID) ? p : nil
+      }()
+      var lastFocusCheckAt = ProcessInfo.processInfo.systemUptime
       let utf16 = Array(text.utf16)
       var idx = 0
       while idx < utf16.count {
         guard try await InputGate.pass(mark) else {
           return ["ok": true, "interrupted": true, "action": action, "typed": idx]
+        }
+        // Mid-typing focus-steal guard (ZeroDive Watch.typing() equivalent): if a surprise popup
+        // or background app steals focus while typing, stop immediately instead of leaking text.
+        if let expectedPID = initialFrontPID, idx > 0 {
+          let nowCheck = ProcessInfo.processInfo.systemUptime
+          if nowCheck - lastFocusCheckAt >= 0.08 || utf16[idx] == 10 || utf16[idx] == 13 {
+            lastFocusCheckAt = nowCheck
+            if let frontNow = NSWorkspace.shared.frontmostApplication,
+              frontNow.processIdentifier != expectedPID,
+              frontNow.processIdentifier != ownPID
+            {
+              return [
+                "ok": false,
+                "focus_stolen": true,
+                "stolen_by": frontNow.localizedName ?? "another window",
+                "action": action,
+                "typed": idx,
+              ]
+            }
+          }
         }
         let ch = utf16[idx]
         if ch == 10 || ch == 13 {

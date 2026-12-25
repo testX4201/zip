@@ -4880,11 +4880,355 @@ function readControls(native, bounds, max = 36) {
         name: String(c.name || "").slice(0, 60),
         x: Math.round(c.x),
         y: Math.round(c.y),
+        ...(c.target?.control?.state != null
+          ? { state: c.target.control.state }
+          : {}),
       }));
     return mapped.length || !Array.isArray(snap) ? mapped : snap.slice(0, 20);
   } catch {
     return [];
   }
+}
+
+// ZeroDive-inspired Accessibility matching & local diff helpers (100% general, zero site specifics).
+function normalizeControlText(raw) {
+  return String(raw || "")
+    .replace(/&/g, "")
+    .replace(/…|\.\.\./g, "")
+    .replace(/(?<=\d),(?=\d{3})/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function controlsSignature(controls) {
+  if (!Array.isArray(controls) || !controls.length) return "";
+  return controls
+    .slice(0, 72)
+    .map(
+      (c) =>
+        `${c.role || ""}:${normalizeControlText(c.name)}:${c.state ?? ""}:${Math.round((Number(c.x) || 0) / 10)},${Math.round((Number(c.y) || 0) / 10)}`,
+    )
+    .sort()
+    .join("|");
+}
+
+function diffControls(before, after) {
+  const keyOf = (c) =>
+    `${c.role || ""}|${normalizeControlText(c.name)}|${c.state ?? ""}`;
+  const prevSet = new Set((before || []).map(keyOf));
+  const nextSet = new Set((after || []).map(keyOf));
+  const added = (after || [])
+    .filter((c) => !prevSet.has(keyOf(c)))
+    .slice(0, 6)
+    .map(
+      (c) =>
+        `+${c.role || "control"} "${String(c.name || "").slice(0, 36)}"${c.state != null ? `(${c.state})` : ""}`,
+    );
+  const removed = (before || [])
+    .filter((c) => !nextSet.has(keyOf(c)))
+    .slice(0, 4)
+    .map((c) => `-${c.role || "control"} "${String(c.name || "").slice(0, 36)}"`);
+  const parts = [...added, ...removed];
+  return parts.length ? parts.join(", ") : "controls updated";
+}
+
+function matchControlByName(controls, query, { role = "", near = "", strict = false } = {}) {
+  const want = normalizeControlText(query);
+  if (!want || !Array.isArray(controls) || !controls.length) {
+    return { control: null, matches: [], similar: [] };
+  }
+  const wantRole = String(role || "").trim().toLowerCase();
+  const pool = controls.filter((c) => {
+    if (!c || typeof c !== "object") return false;
+    if (!wantRole) return true;
+    const r = String(c.role || "").toLowerCase();
+    return r === wantRole || (wantRole === "edit" && (r === "combobox" || r === "document"));
+  });
+  const esc = want.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const wordRx = new RegExp(`(?<!\\w)${esc}(?!\\w)`, "i");
+  const tiers = [[], [], [], [], []];
+  for (const c of pool) {
+    const have = normalizeControlText(c.name);
+    if (!have) continue;
+    const act = String(c.role || "").toLowerCase() !== "text";
+    if (have === want) tiers[act ? 0 : 1].push(c);
+    else if (wordRx.test(have)) tiers[act ? 2 : 3].push(c);
+    else if (!strict && have.includes(want)) tiers[4].push(c);
+  }
+  let found = tiers.find((t) => t.length > 0) || [];
+  if (found.length > 1 && near) {
+    const wantNear = normalizeControlText(near);
+    const anchors = controls.filter((c) =>
+      normalizeControlText(c?.name).includes(wantNear),
+    );
+    if (anchors.length) {
+      let best = null;
+      let bestDist = Infinity;
+      for (const c of found) {
+        const cx = Number(c.x) || 0;
+        const cy = Number(c.y) || 0;
+        for (const a of anchors) {
+          const d = (cx - (Number(a.x) || 0)) ** 2 + (cy - (Number(a.y) || 0)) ** 2;
+          if (d < bestDist) {
+            bestDist = d;
+            best = c;
+          }
+        }
+      }
+      if (best) return { control: best, matches: [best], similar: [] };
+    }
+  }
+  if (found.length === 1) {
+    return { control: found[0], matches: found, similar: [] };
+  }
+  if (found.length > 1) {
+    return { control: null, matches: found, similar: [] };
+  }
+  const tokens = want.split(/\s+/).filter((w) => w.length >= 3);
+  const similar = [];
+  if (tokens.length) {
+    for (const c of controls) {
+      const h = normalizeControlText(c?.name);
+      if (tokens.some((tok) => h.includes(tok)) && !similar.includes(c.name)) {
+        similar.push(c.name);
+        if (similar.length >= 5) break;
+      }
+    }
+  }
+  return { control: null, matches: [], similar };
+}
+
+async function findControlLive(
+  readFn,
+  { text, role = "", near = "", gone = false, timeoutMs = 2200, pollMs = 35, signal = null } = {},
+) {
+  const lim = Math.min(15000, Math.max(150, Number(timeoutMs) || 2200));
+  const start = Date.now();
+  let lastSig = null;
+  let stillSince = start;
+  let lastMatch = { control: null, matches: [], similar: [] };
+  let lastControls = [];
+
+  while (true) {
+    if (signal?.aborted) throw Error("Cancelled");
+    const controls = (await readFn()) || [];
+    lastControls = controls;
+    const sig = controlsSignature(controls);
+    if (sig !== lastSig) {
+      lastSig = sig;
+      stillSince = Date.now();
+    }
+    const res = matchControlByName(controls, text, { role, near, strict: gone });
+    lastMatch = res;
+    if (gone) {
+      if (!res.control && res.matches.length === 0) {
+        return { gone: true, controls };
+      }
+    } else if (res.control) {
+      return { control: res.control, controls };
+    }
+    const now = Date.now();
+    // Early-exit if the screen controls have been completely static for >= 850ms (ZeroDive still_since optimization)
+    const elapsed = now - start;
+    const staticEnough = !gone && controls.length > 0 && now - stillSince >= 850 && elapsed >= 850;
+    if (elapsed >= lim || staticEnough) break;
+    await pause(pollMs, undefined, { signal }).catch(() => {});
+  }
+  if (gone) {
+    throw Error(`Control "${text}" is still visible on screen after ${lim}ms.`);
+  }
+  if (lastMatch.matches.length > 1) {
+    const desc = lastMatch.matches
+      .slice(0, 6)
+      .map((c) => `${c.role} "${c.name}" (${c.x},${c.y})`)
+      .join("; ");
+    throw Error(
+      `Multiple controls match "${text}": ${desc}. Specify role, near: "<nearby label>", or exact x,y.`,
+    );
+  }
+  const sim = lastMatch.similar.length
+    ? ` Similar: ${lastMatch.similar.map((s) => `"${s}"`).join(", ")}.`
+    : lastControls.length
+      ? ` Available (${lastControls.length}): ${lastControls
+          .slice(0, 8)
+          .map((c) => `"${c.name}"`)
+          .join(", ")}.`
+      : " No Accessibility controls reported by this app — call vision(capture) and click by x,y.";
+  throw Error(`No control named "${text}" found on screen.${sim}`);
+}
+
+const STREAM_SAFE_BROWSER_ACTIONS = new Set([
+  "click",
+  "type",
+  "keys",
+  "scroll",
+  "wait_for",
+  "wait",
+  "read_page",
+  "open_url",
+  "switch_tab",
+  "reload",
+  "focus",
+]);
+const STREAM_SAFE_DESKTOP_ACTIONS = new Set([
+  "click",
+  "double_click",
+  "right_click",
+  "move",
+  "scroll",
+  "smooth_scroll",
+  "type",
+  "press",
+  "paste",
+  "wait",
+  "wait_control",
+  "expect_ui",
+  "read_ui",
+]);
+const RISKY_NAMED_CONTROL_RE =
+  /\b(?:delete|remove|trash|erase|send|submit|post|publish|pay|buy|purchase|confirm order|place order|checkout|quit|close all|format|reset|uninstall)\b/i;
+
+/**
+ * Incrementally dispatches safe tool steps as Fireworks SSE JSON fragments finish,
+ * executing Step 0 while Steps 1..N are still streaming and aborting the SSE stream
+ * immediately via `onAbort()` if any streamed step fails.
+ */
+function createStreamingStepExecutor({ canStream, runStep, onAbort }) {
+  let tool = null;
+  let expectedIndex = 0;
+  let stopped = false;
+  let abortedEarly = false;
+  let abortError = null;
+  let fatalError = null;
+  const attemptedSteps = [];
+  const results = [];
+  let resolveEarlyAbort = null;
+  const earlyAbortPromise = new Promise((resolve) => {
+    resolveEarlyAbort = resolve;
+  });
+  let chain = Promise.resolve();
+
+  function onStreamStep(evt) {
+    if (stopped || abortedEarly || fatalError) return;
+    if (!evt || typeof evt !== "object") return;
+    const t = String(evt.tool || "");
+    const idx = Number(evt.index);
+    const step = evt.step;
+    if (
+      !t ||
+      !Number.isInteger(idx) ||
+      idx !== expectedIndex ||
+      !step ||
+      typeof step !== "object"
+    ) {
+      stopped = true;
+      return;
+    }
+    if (tool === null) tool = t;
+    else if (tool !== t) {
+      stopped = true;
+      return;
+    }
+    if (!canStream(t, step, idx)) {
+      stopped = true;
+      return;
+    }
+    expectedIndex++;
+    const stepCopy = { ...step };
+    chain = chain.then(async () => {
+      if (abortedEarly || fatalError) return;
+      attemptedSteps.push(stepCopy);
+      try {
+        const res = await runStep(t, stepCopy, idx);
+        if (res?.error) {
+          abortedEarly = true;
+          stopped = true;
+          abortError = {
+            index: idx,
+            action: stepCopy.action || "",
+            error: String(res.error),
+          };
+          results.push({
+            index: idx,
+            action: stepCopy.action || "",
+            error: String(res.error),
+            raw: res.raw ?? null,
+          });
+          try {
+            onAbort?.(abortError);
+          } catch {}
+          resolveEarlyAbort?.(abortError);
+          return;
+        }
+        results.push({
+          index: idx,
+          action: stepCopy.action || "",
+          out: res?.out ?? "",
+          raw: res?.raw ?? null,
+          stopped: res?.stopped || null,
+        });
+        if (res?.stopped) {
+          stopped = true;
+        }
+      } catch (err) {
+        if (err?.lockLost || err?.message === "Cancelled") {
+          fatalError = err;
+          abortedEarly = true;
+          stopped = true;
+          try {
+            onAbort?.(err);
+          } catch {}
+          resolveEarlyAbort?.({ fatal: err });
+          return;
+        }
+        const msg = err?.message || String(err);
+        abortedEarly = true;
+        stopped = true;
+        abortError = { index: idx, action: stepCopy.action || "", error: msg };
+        results.push({
+          index: idx,
+          action: stepCopy.action || "",
+          error: msg,
+          raw: null,
+        });
+        try {
+          onAbort?.(abortError);
+        } catch {}
+        resolveEarlyAbort?.(abortError);
+      }
+    });
+  }
+
+  return {
+    onStreamStep,
+    earlyAbortPromise,
+    stopAccepting: () => {
+      stopped = true;
+    },
+    settled: async () => {
+      await chain;
+      if (fatalError) throw fatalError;
+    },
+    get tool() {
+      return tool;
+    },
+    get count() {
+      return results.length;
+    },
+    get attemptedSteps() {
+      return attemptedSteps;
+    },
+    get results() {
+      return results;
+    },
+    get abortedEarly() {
+      return abortedEarly;
+    },
+    get abortError() {
+      return abortError;
+    },
+  };
 }
 
 function describePreview(page, target) {
@@ -5161,18 +5505,67 @@ async function runAutonomous(
       pause(900, null, { signal }).catch(() => null),
     ]);
   let pageScriptsOff = false;
+  const readRichControls = async (limit = 72) => {
+    const localCtrls = readControls(native, target?.bounds, limit);
+    if (job.nativePointer === true && job.model !== "fixture") {
+      const swiftCtrls = await host("ax_controls", { limit }).catch(() => null);
+      if (Array.isArray(swiftCtrls) && swiftCtrls.length) {
+        if (!localCtrls.length) return swiftCtrls.slice(0, limit);
+        const seen = new Set(
+          localCtrls.map(
+            (c) =>
+              `${c.role}|${normalizeControlText(c.name)}|${Math.round((Number(c.x) || 0) / 8)}|${Math.round((Number(c.y) || 0) / 8)}`,
+          ),
+        );
+        const merged = [...localCtrls];
+        for (const sc of swiftCtrls) {
+          const k = `${sc.role}|${normalizeControlText(sc.name)}|${Math.round((Number(sc.x) || 0) / 8)}|${Math.round((Number(sc.y) || 0) / 8)}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            merged.push(sc);
+            if (merged.length >= limit) break;
+          }
+        }
+        return merged;
+      }
+    }
+    return localCtrls;
+  };
   const tabsPromise = Array.isArray(job.tabs)
     ? Promise.resolve(job.tabs)
     : chrome.listTabs().catch(() => []);
   const wantsScreen =
     job.forceInitialFrame === true || needsInitialScreen(job.text);
   const inBrowser = !frontApp || isBrowserApp(frontApp, job.browsers);
-  // Known before the page is read: a Mac app is in front, or the words need eyes.
+  const canSee = target && !screenLocked;
+  // ZeroDive-inspired AX-Tree-First fast path: for native Mac apps whose prompt does NOT need pixels,
+  // read the Accessibility tree first (~20ms). If >= 4 actionable controls are exposed, skip the Turn-0
+  // screenshot & OCR completely (~800-1200ms latency saved, 0 vision tokens!).
+  let earlyAxControls = [];
+  let axFirstMode = false;
+  if (
+    canSee &&
+    !inBrowser &&
+    !preCapturedFrame &&
+    job.forceInitialFrame !== true &&
+    !initialSystemPopup &&
+    !needsEyes(job.text) &&
+    !job.attachment
+  ) {
+    earlyAxControls = await readRichControls(72);
+    const actionableCount = earlyAxControls.filter(
+      (c) => String(c?.role || "").toLowerCase() !== "text",
+    ).length;
+    if (actionableCount >= 4) {
+      axFirstMode = true;
+    }
+  }
+  // Known before the page is read: a Mac app is in front (without rich AX controls), or the words need eyes.
   const certainlyVisual =
     job.forceInitialFrame === true ||
     initialSystemPopup ||
-    (!job.attachment && (needsEyes(job.text) || (wantsScreen && !inBrowser)));
-  const canSee = target && !screenLocked;
+    (!job.attachment &&
+      (needsEyes(job.text) || (wantsScreen && !inBrowser && !axFirstMode)));
   const framePromise = preCapturedFrame
     ? Promise.resolve(preCapturedFrame)
     : canSee && certainlyVisual
@@ -5240,7 +5633,7 @@ async function runAutonomous(
     activeTabPreview?.iframes > 0;
   const initialFrame =
     earlyFrame ||
-    (canSee && !preCapturedFrame && !certainlyVisual && wantsScreen
+    (canSee && !preCapturedFrame && !certainlyVisual && !axFirstMode && wantsScreen
       ? !pageReadable || pageIsPicture
         ? await capture()
         : null
@@ -5336,17 +5729,21 @@ async function runAutonomous(
     );
   }
   // Names and places of the controls in the Mac app in front, so a click can
-  // land without guessing from pixels.
+  // land without guessing from pixels (and skip screenshots altogether in AX-first mode).
   const needControls =
-    initialSystemPopup || (canSee && !inBrowser && certainlyVisual);
+    axFirstMode || initialSystemPopup || (canSee && !inBrowser && certainlyVisual);
   if (needControls) {
-    const controls = readControls(native, target?.bounds);
+    const controls = earlyAxControls.length
+      ? earlyAxControls
+      : await readRichControls(64);
     if (initialSystemPopup || controls.length) {
       ctxParts.push(
         (initialSystemPopup
           ? `[macOS system popup/dialog detected on screen: ${initialFront.name || initialFront.bundle}]`
-          : `Controls in ${frontApp.name} (desktop coordinates):`) +
-          (controls.length ? `\n${JSON.stringify(controls)}` : ""),
+          : axFirstMode
+            ? `Controls in ${frontApp.name} (AX-first mode — screenshot skipped for speed; click directly by name via desktop(click, text:"...") or 0..1000 coords; call vision(capture) only if you need pixels):`
+            : `Controls in ${frontApp.name} (desktop coordinates):`) +
+          (controls.length ? `\n${JSON.stringify(controls.slice(0, 60))}` : ""),
       );
     }
   }
@@ -5533,6 +5930,15 @@ async function runAutonomous(
       ["list_windows", "focus_window", "move_window", "switch_space"].includes(
         s?.action,
       );
+    const isNamedPointerStep = (s) =>
+      ["click", "double_click", "right_click", "move"].includes(s?.action) &&
+      typeof s?.text === "string" &&
+      s.text.trim().length > 0 &&
+      s?.x == null &&
+      s?.y == null &&
+      !Array.isArray(s?.points);
+    const isControlCheckStep = (s) =>
+      s?.action === "wait_control" || s?.action === "expect_ui";
 
     // Validate the ENTIRE batch upfront before posting any real input.
     const stdSteps = steps.filter(
@@ -5542,6 +5948,8 @@ async function runAutonomous(
         s.action !== "read_ui" &&
         s.action !== "file_drop" &&
         !isWindowOp(s) &&
+        !isNamedPointerStep(s) &&
+        !isControlCheckStep(s) &&
         !isContinuous(s) &&
         !isCustomWait(s) &&
         !isLongType(s) &&
@@ -5563,7 +5971,13 @@ async function runAutonomous(
       const s = steps[idx];
       if (!s || typeof s.action !== "string")
         throw Error("Unsupported action.");
-      if (s.action === "paste") {
+      if (isControlCheckStep(s)) {
+        if (typeof s.text !== "string" || !s.text.trim())
+          throw Error(`${s.action} requires non-empty text.`);
+      } else if (isNamedPointerStep(s)) {
+        if (s.text.length > 160)
+          throw Error(`${s.action} control name is too long.`);
+      } else if (s.action === "paste") {
         if (typeof s.text !== "string" || !s.text || s.text.length > 50000)
           throw Error("Invalid paste text.");
       } else if (
@@ -5741,25 +6155,7 @@ async function runAutonomous(
           const front = native.front?.() || null;
           const foc =
             typeof native.focus === "function" ? native.focus() : null;
-          const b = target?.bounds ||
-            foc?.frame || {
-              x: 0,
-              y: 0,
-              width: 1440,
-              height: 900,
-            };
-          const rawControls =
-            typeof native.controls === "function" ? native.controls() : null;
-          const mapped = rawControls
-            ? controlMap(rawControls, b)
-                .slice(0, 40)
-                .map((c) => ({
-                  role: c.role,
-                  name: String(c.name || "").slice(0, 60),
-                  x: Math.round(c.x),
-                  y: Math.round(c.y),
-                }))
-            : [];
+          const mapped = await readRichControls(60);
           done.push(
             JSON.stringify({
               app: front?.name || front?.bundle || target?.name || "unknown",
@@ -5768,6 +6164,23 @@ async function runAutonomous(
               focused_field: foc?.field || null,
               controls: mapped,
             }),
+          );
+          continue;
+        }
+        if (a === "wait_control" || a === "expect_ui") {
+          const found = await findControlLive(() => readRichControls(96), {
+            text: s.text,
+            role: s.role || "",
+            near: s.near || "",
+            gone: s.gone === true,
+            timeoutMs:
+              s.timeout_ms ?? (a === "wait_control" ? 3500 : 2000),
+            signal,
+          });
+          done.push(
+            s.gone === true
+              ? `${a}(gone:"${s.text}")`
+              : `${a}("${found.control?.name || s.text}" @${found.control?.x},${found.control?.y})`,
           );
           continue;
         }
@@ -5897,7 +6310,26 @@ async function runAutonomous(
         }
         if (!target) throw Error("No screen target available.");
         const app = { id: target?.bundle || "", name: target?.name || "" };
-        const kind = cost(s, { item: null, app, platform: "darwin" });
+        // Live Accessibility click-by-name resolution (ZeroDive find() pattern): resolves even
+        // menus/dialogs opened by an earlier step in the exact same batch!
+        let resolvedControl = null;
+        if (isNamedPointerStep(s)) {
+          const found = await findControlLive(() => readRichControls(96), {
+            text: s.text,
+            role: s.role || "",
+            near: s.near || "",
+            timeoutMs: s.timeout_ms ?? 2200,
+            signal,
+          });
+          resolvedControl = found.control;
+          s.x = resolvedControl.x;
+          s.y = resolvedControl.y;
+          delete s.text;
+          delete s.role;
+          delete s.near;
+          delete s.timeout_ms;
+        }
+        const kind = cost(s, { item: resolvedControl, app, platform: "darwin" });
         const needsReview = HIGH_RISK_COSTS.has(kind);
         const useNativePointer = job.nativePointer === true;
 
@@ -5926,6 +6358,7 @@ async function runAutonomous(
         if (
           useNativePointer &&
           !needsReview &&
+          !resolvedControl &&
           steps.length - stepIdx >= 2 &&
           BATCHABLE_NATIVE.has(a) &&
           !isLongType(s)
@@ -5940,6 +6373,8 @@ async function runAutonomous(
               !BATCHABLE_NATIVE.has(stAct) ||
               annotations.has(stAct) ||
               isLongType(st) ||
+              isNamedPointerStep(st) ||
+              isControlCheckStep(st) ||
               stAct === "open" ||
               stAct === "read_ui" ||
               stAct === "file_drop"
@@ -5995,6 +6430,15 @@ async function runAutonomous(
               lost.lockLost = true;
               throw lost;
             }
+            if (burst?.focus_stolen === true) {
+              const ran = Math.max(0, Number(burst.count) || 0);
+              applied += ran;
+              needsFreshFrame = true;
+              const by = burst.stolen_by || "another window";
+              throw Error(
+                `Focus changed to ${by} mid-batch after ${ran} step(s) — stopped remaining steps; inspect the front window before continuing.`,
+              );
+            }
             if (burst?.interrupted === true) {
               const ran = Math.max(0, Number(burst.count) || 0);
               applied += ran;
@@ -6017,10 +6461,10 @@ async function runAutonomous(
             if (a !== "scroll") throw Error("Missing x,y for click.");
             Object.assign(s, middle());
           }
-          const stepLabel = describeStep(s, null);
+          const stepLabel = describeStep(s, resolvedControl);
           emit("progress", { text: stepLabel, step: applied + 1 });
           if (needsReview) {
-            await review(s, null);
+            await review(s, resolvedControl);
           }
           await host("activate", { step: s, fast: true });
           const payload = { ...s, action: a, label: stepLabel };
@@ -6036,6 +6480,16 @@ async function runAutonomous(
             );
           }
           const acted = await host("pointer", payload);
+          if (acted?.focus_stolen === true) {
+            needsFreshFrame = true;
+            const by = acted.stolen_by || "another window";
+            const typedNote = acted.typed
+              ? ` after typing ${acted.typed} chars`
+              : "";
+            throw Error(
+              `Focus changed to ${by}${typedNote} — stopped remaining steps; inspect the front window before continuing.`,
+            );
+          }
           if (acted?.interrupted === true) {
             if (acted.typed) done.push(`typed ${acted.typed} characters`);
             done.push(INTERRUPTED);
@@ -6070,16 +6524,16 @@ async function runAutonomous(
           if (a !== "scroll") throw Error("Missing x,y for click.");
           Object.assign(s, middle());
         }
-        emit("progress", { text: describeStep(s, null), step: applied + 1 });
+        emit("progress", { text: describeStep(s, resolvedControl), step: applied + 1 });
         await host("activate", { step: s, fast: true });
         if (needsReview) {
-          await review(s, null);
+          await review(s, resolvedControl);
           await host("activate", { step: s, fast: true });
         } else if (
           s.x != null &&
           (a.includes("click") || a === "scroll" || a === "move")
         ) {
-          const stepLabel = describeStep(s, null);
+          const stepLabel = describeStep(s, resolvedControl);
           if (a.includes("click") && job.model !== "fixture") {
             // Glide ZipCursor visibly onto the click target first, then burst the click ripple right as input fires!
             emit("pulse", {
@@ -6120,7 +6574,12 @@ async function runAutonomous(
     } finally {
       if (motion) await motion.releaseAll();
     }
-    needsFreshFrame = steps.some((s) => s.action !== "read_ui");
+    needsFreshFrame = steps.some(
+      (s) =>
+        s.action !== "read_ui" &&
+        s.action !== "wait_control" &&
+        s.action !== "expect_ui",
+    );
     return (
       "Executed: " +
       done.join(", ") +
@@ -7198,14 +7657,221 @@ async function runAutonomous(
       turn--;
       continue;
     }
-    const asked = call("inference", { body });
-    const result = await steering.unless(asked, () => asked.drop?.());
+    // Streaming incremental step dispatch + early stream abort (ZeroDive-style):
+    // execute safe Step 0..k as Fireworks SSE JSON objects complete, and call asked.drop()
+    // immediately if a streamed step fails so we don't wait for doomed follow-up tokens.
+    const canStreamThisTurn = job.streamSteps !== false && !isGame();
+    let streamedDesktopMarked = false;
+    let streamedPreDesktopControls = [];
+    let asked = null;
+    const streamExec = canStreamThisTurn
+      ? createStreamingStepExecutor({
+          canStream: (toolName, step, idx) => {
+            if (signal.aborted || steering.pending || steering.held) return false;
+            if (idx >= 12) return false;
+            const act = String(step?.action || "").toLowerCase();
+            if (!act) return false;
+            if (violatesNoCommitGuard(noCommitGoal(), toolName, { steps: [step] })) {
+              return false;
+            }
+            if (toolName === "browser") {
+              return STREAM_SAFE_BROWSER_ACTIONS.has(act);
+            }
+            if (toolName === "desktop") {
+              if (!STREAM_SAFE_DESKTOP_ACTIONS.has(act)) return false;
+              if (!target && act !== "read_ui" && act !== "wait") return false;
+              if (
+                lock.review([step], {
+                  game: false,
+                  browser: true,
+                  lock: windowLock,
+                  bounds: target?.bounds || null,
+                })
+              ) {
+                return false;
+              }
+              const app = { id: target?.bundle || "", name: target?.name || "" };
+              if (HIGH_RISK_COSTS.has(cost(step, { item: null, app, platform: "darwin" }))) {
+                return false;
+              }
+              if (
+                ["click", "double_click", "right_click", "move"].includes(act) &&
+                typeof step.text === "string" &&
+                step.x == null &&
+                step.y == null &&
+                RISKY_NAMED_CONTROL_RE.test(step.text)
+              ) {
+                return false;
+              }
+              return true;
+            }
+            return false;
+          },
+          runStep: async (toolName, step, idx) => {
+            check();
+            if (await interrupted()) {
+              return { stopped: INTERRUPTED };
+            }
+            if (toolName === "browser") {
+              if (
+                idx > 0 &&
+                streamExec.results[idx - 1]?.action === "type" &&
+                step.action === "click"
+              ) {
+                await pause(65, undefined, { signal });
+              }
+              emit("progress", {
+                text: describeBrowserStep(step),
+                step: applied + 1,
+              });
+              const r = await runSingleBrowserAction(step.action, {
+                ...step,
+                _inBatch: true,
+                skipPreview: true,
+              });
+              const problem = stepProblem(step.action, r);
+              if (problem) return { error: problem, raw: r };
+              if (
+                ["click", "reload", "open_url", "switch_tab"].includes(step.action)
+              ) {
+                measured = false;
+              }
+              return { raw: r };
+            }
+            if (toolName === "desktop") {
+              if (idx === 0) {
+                const frontBeforeDesk = native.front?.() || frontApp;
+                const inBrowserBefore =
+                  !frontBeforeDesk || isBrowserApp(frontBeforeDesk, job.browsers);
+                if (!inBrowserBefore && !needsEyes(job.text)) {
+                  streamedPreDesktopControls = await readRichControls(72);
+                }
+                if (job.nativePointer === true) {
+                  streamedDesktopMarked =
+                    (await host("screen_mark", {}).catch((err) => {
+                      if (signal.aborted) throw err;
+                      return null;
+                    })) === true;
+                }
+              }
+              const out = await executeDesktopSteps([step]);
+              if (
+                ["click", "double_click", "multi_click", "press", "keys"].includes(
+                  String(step.action || "").toLowerCase(),
+                )
+              ) {
+                measured = false;
+              }
+              return { out };
+            }
+            return { error: `Unsupported streamed tool: ${toolName}` };
+          },
+          onAbort: () => {
+            asked?.drop?.();
+          },
+        })
+      : null;
+
+    asked = call(
+      "inference",
+      { body, ...(canStreamThisTurn ? { stream_steps: true } : {}) },
+      streamExec ? { onStreamStep: streamExec.onStreamStep } : undefined,
+    );
+    const raced = streamExec
+      ? Promise.race([
+          asked.then((r) => ({ kind: "reply", value: r })),
+          streamExec.earlyAbortPromise.then((e) => ({
+            kind: "stream_abort",
+            error: e,
+          })),
+        ])
+      : asked.then((r) => ({ kind: "reply", value: r }));
+    const racedOut = await steering.unless(raced, () => {
+      streamExec?.stopAccepting();
+      asked.drop?.();
+    });
     check();
-    if (!result) {
+    if (streamExec) {
+      streamExec.stopAccepting();
+      await streamExec.settled();
+    }
+    if (!racedOut) {
       // Out of date before it arrived. Ask again with the new instruction.
       listen();
       continue;
     }
+    if (racedOut.kind === "stream_abort" && streamExec) {
+      // Early SSE stream abort: Step k failed mid-stream, asked.drop() cancelled the rest
+      // of generation. Emit a schema-valid synthetic tool_call + error + fresh state so the
+      // next turn recovers immediately without waiting for doomed trailing tokens.
+      const synthId = `call_stream_${turn}`;
+      const synthTool = streamExec.tool || "desktop";
+      messages.push({
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: synthId,
+            type: "function",
+            function: {
+              name: synthTool,
+              arguments: JSON.stringify({ steps: streamExec.attemptedSteps }),
+            },
+          },
+        ],
+      });
+      let abortOut = "";
+      if (synthTool === "browser") {
+        const formatted = streamExec.results.map((r) => {
+          if (r.error) return { step: r.index, action: r.action, error: r.error };
+          const { text, links: _l, buttons: _b, inputs: _i, preview: _p, ...brief } =
+            r.raw && typeof r.raw === "object" ? tidyResult(r.raw) : { result: r.raw };
+          return { step: r.index, action: r.action, ...brief };
+        });
+        const page =
+          typeof chrome.readPage === "function"
+            ? await chrome
+                .readPage(target?.bounds || null)
+                .then(briefPage)
+                .catch(() => null)
+            : null;
+        abortOut =
+          formatted.length === 1 && formatted[0].error
+            ? `ERROR: ${formatted[0].error}`
+            : JSON.stringify({ batch: formatted });
+        abortOut += `\n[Stream aborted early after step ${streamExec.abortError?.index ?? 0} failed — remaining unstreamed steps were cancelled.]`;
+        if (page) abortOut += `\nPage now: ${JSON.stringify(page)}`;
+      } else {
+        const parts = streamExec.results.map((r) =>
+          r.error ? `ERROR: ${r.error}` : r.out || r.action,
+        );
+        abortOut =
+          parts.join("\n") +
+          `\n[Stream aborted early after step ${streamExec.abortError?.index ?? 0} failed — remaining unstreamed steps were cancelled.]`;
+        needsFreshFrame = true;
+      }
+      messages.push({ role: "tool", tool_call_id: synthId, content: abortOut });
+      hadError = true;
+      errorStreak += 1;
+      if (needsFreshFrame && target) {
+        const fresh = await look({ max_dim: 1280 }).catch((err) => {
+          if (signal.aborted) throw err;
+          return null;
+        });
+        if (typeof fresh === "string" && fresh.startsWith(JPEG_URL)) {
+          lastImageUrl = fresh;
+          messages.push({
+            role: "user",
+            content: [
+              { type: "text", text: lastFrameSpace === "window" ? WINDOW_NOTE : SCREEN_NOTE },
+              { type: "image_url", image_url: { url: fresh } },
+            ],
+          });
+        }
+      }
+      continue;
+    }
+    const result = racedOut.value;
     // Finished thinking while the person was typing: hear them out first.
     if (await interrupted()) {
       listen();
@@ -7298,6 +7964,8 @@ async function runAutonomous(
 
     messages.push(msg);
     needsFreshFrame = false;
+    let preDesktopControls = [];
+    let lastDesktopVisualOnly = false;
     const capturedInTurn = [];
 
     const executeOneToolCall = async (tc) => {
@@ -7334,15 +8002,59 @@ async function runAutonomous(
         if (name === "shell" && goals.some((g) => GAME_RX.test(g)))
           throw Error("The shell is off while playing. Use live.");
         if (name === "desktop") {
+          const isStreamMatched =
+            streamExec &&
+            tc === msg.tool_calls[0] &&
+            streamExec.tool === "desktop" &&
+            streamExec.count > 0 &&
+            Array.isArray(args.steps) &&
+            streamExec.count <= args.steps.length;
+          if (isStreamMatched) {
+            preDesktopControls = streamedPreDesktopControls;
+          } else {
+            const frontBeforeDesk = native.front?.() || frontApp;
+            const inBrowserBefore =
+              !frontBeforeDesk || isBrowserApp(frontBeforeDesk, job.browsers);
+            if (!inBrowserBefore && !needsEyes(job.text)) {
+              preDesktopControls = await readRichControls(72);
+            }
+          }
+          if (
+            Array.isArray(args.steps) &&
+            args.steps.some((s) =>
+              ["draw", "drag", "file_drop", "move_path"].includes(
+                String(s?.action || "").toLowerCase(),
+              ),
+            )
+          ) {
+            lastDesktopVisualOnly = true;
+          }
           // `done` needs proof. Compare the screen before and after.
           const prove = Boolean(closing) && job.nativePointer === true;
-          const marked =
-            prove &&
-            (await host("screen_mark", {}).catch((err) => {
-              if (signal.aborted) throw err;
-              return null;
-            })) === true;
-          out = await executeDesktopSteps(args.steps);
+          const marked = isStreamMatched
+            ? prove && streamedDesktopMarked
+            : prove &&
+              (await host("screen_mark", {}).catch((err) => {
+                if (signal.aborted) throw err;
+                return null;
+              })) === true;
+          if (isStreamMatched) {
+            const preOuts = streamExec.results.map((r) =>
+              r.error ? `ERROR: ${r.error}` : r.out || r.action,
+            );
+            if (streamExec.abortedEarly) {
+              localErr = true;
+              out = preOuts.join("\n");
+            } else {
+              const remaining = args.steps.slice(streamExec.count);
+              const remOut = remaining.length
+                ? await executeDesktopSteps(remaining)
+                : "";
+              out = [...preOuts, ...(remOut ? [remOut] : [])].join("; ");
+            }
+          } else {
+            out = await executeDesktopSteps(args.steps);
+          }
           if (
             Array.isArray(args.steps) &&
             args.steps.some((s) =>
@@ -7366,8 +8078,66 @@ async function runAutonomous(
         } else if (name === "browser") {
           const steps = browserSteps(args).slice(0, 12);
           if (!steps.length) throw Error("browser needs steps[].");
+          const isStreamMatched =
+            streamExec &&
+            tc === msg.tool_calls[0] &&
+            streamExec.tool === "browser" &&
+            streamExec.count > 0 &&
+            streamExec.count <= steps.length;
           const results = [];
-          for (let si = 0; si < steps.length; si++) {
+          let startSi = 0;
+          if (isStreamMatched) {
+            startSi = streamExec.count;
+            for (let pi = 0; pi < streamExec.results.length; pi++) {
+              const pr = streamExec.results[pi];
+              const isLastStreamed = pi === steps.length - 1;
+              if (pr.error) {
+                localErr = true;
+                results.push({ step: pi, action: pr.action, error: pr.error });
+                startSi = steps.length;
+                break;
+              }
+              if (pr.stopped) {
+                results.push({ step: pi, stopped: pr.stopped });
+                startSi = steps.length;
+                break;
+              }
+              if (isLastStreamed) {
+                const finalRaw =
+                  !closing && typeof chrome.preview === "function"
+                    ? {
+                        ...(pr.raw && typeof pr.raw === "object" ? pr.raw : {}),
+                        ...((await readPreview().catch(() => null)) || {}),
+                      }
+                    : pr.raw;
+                results.push({
+                  step: pi,
+                  action: pr.action,
+                  result: tidyResult(finalRaw),
+                });
+              } else {
+                const {
+                  text,
+                  links: _l,
+                  buttons: _b,
+                  inputs: _i,
+                  preview: _p,
+                  ...brief
+                } = pr.raw && typeof pr.raw === "object"
+                  ? tidyResult(pr.raw)
+                  : { result: pr.raw };
+                results.push({
+                  step: pi,
+                  action: pr.action,
+                  ...brief,
+                  ...(pr.action === "read_page" && typeof text === "string"
+                    ? { text: text.slice(0, 1200) }
+                    : {}),
+                });
+              }
+            }
+          }
+          for (let si = startSi; si < steps.length; si++) {
             check();
             if (await interrupted()) {
               results.push({ step: si, stopped: INTERRUPTED });
@@ -8268,29 +9038,62 @@ async function runAutonomous(
     if (capturedInTurn.length) {
       show(capturedInTurn, systemPopupNote);
     } else if (needsFreshFrame && target) {
-      const fresh = await look({
-        max_dim: systemPopupNote ? 1440 : 1280,
-      }).catch((err) => {
-        if (signal.aborted) throw err;
-        return null;
-      });
-      if (typeof fresh === "string" && fresh.startsWith(JPEG_URL)) {
-        let ocrPrefix = "";
+      // ZeroDive-inspired Post-Action AX-Diff Verification: when operating a native Mac app
+      // with rich Accessibility controls (and no visual/error/popup trigger), verify the state
+      // transition via AX diff (~25ms, 0 vision tokens!) and skip the post-action screenshot.
+      const frontNowPost = native.front?.() || frontApp;
+      const inBrowserNow =
+        !frontNowPost || isBrowserApp(frontNowPost, job.browsers);
+      let handledByAx = false;
+      if (
+        !inBrowserNow &&
+        !needsEyes(job.text) &&
+        !hadError &&
+        !systemPopupNote &&
+        !lastDesktopVisualOnly &&
+        preDesktopControls.length >= 4
+      ) {
+        const postControls = await readRichControls(72);
+        const postActionable = postControls.filter(
+          (c) => String(c?.role || "").toLowerCase() !== "text",
+        ).length;
         if (
-          job.model !== "fixture" &&
-          (!pageReadable || pageIsPicture || pageScriptsOff || !inBrowser)
+          postActionable >= 4 &&
+          controlsSignature(postControls) !== controlsSignature(preDesktopControls)
         ) {
-          const labels = await host("ocr", { fast: isReflexPrompt }).catch(
-            () => null,
-          );
-          const ranked = rankOcrLabels(labels, goals.join(" "), 50);
-          if (ranked.length) {
-            ocrPrefix = `Visible on-screen text (exact GLOBAL 0..1000 coordinates — trust these over eyeballing): ${JSON.stringify(ranked)}\n`;
-          }
+          const delta = diffControls(preDesktopControls, postControls);
+          messages.push({
+            role: "user",
+            content: `[AX verified change: ${delta}]\nControls in ${frontNowPost?.name || activeAppName} (screenshot skipped — click directly by name via desktop(click, text:"...") or 0..1000 coords; call vision(capture) if you need pixels):\n${JSON.stringify(postControls.slice(0, 60))}`,
+          });
+          handledByAx = true;
         }
-        show([fresh], systemPopupNote + ocrPrefix);
-      } else if (systemPopupNote)
-        messages.push({ role: "user", content: systemPopupNote.trim() });
+      }
+      if (!handledByAx) {
+        const fresh = await look({
+          max_dim: systemPopupNote ? 1440 : 1280,
+        }).catch((err) => {
+          if (signal.aborted) throw err;
+          return null;
+        });
+        if (typeof fresh === "string" && fresh.startsWith(JPEG_URL)) {
+          let ocrPrefix = "";
+          if (
+            job.model !== "fixture" &&
+            (!pageReadable || pageIsPicture || pageScriptsOff || !inBrowser)
+          ) {
+            const labels = await host("ocr", { fast: isReflexPrompt }).catch(
+              () => null,
+            );
+            const ranked = rankOcrLabels(labels, goals.join(" "), 50);
+            if (ranked.length) {
+              ocrPrefix = `Visible on-screen text (exact GLOBAL 0..1000 coordinates — trust these over eyeballing): ${JSON.stringify(ranked)}\n`;
+            }
+          }
+          show([fresh], systemPopupNote + ocrPrefix);
+        } else if (systemPopupNote)
+          messages.push({ role: "user", content: systemPopupNote.trim() });
+      }
     } else if (systemPopupNote) {
       messages.push({ role: "user", content: systemPopupNote.trim() });
     }
@@ -8368,4 +9171,10 @@ module.exports = {
   checkAnswerSanity,
   isNoCommitGoal,
   violatesNoCommitGuard,
+  normalizeControlText,
+  matchControlByName,
+  controlsSignature,
+  diffControls,
+  findControlLive,
+  createStreamingStepExecutor,
 };
