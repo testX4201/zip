@@ -50,9 +50,14 @@ DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 MACRO_SYSTEM_PROMPT = (
     "You are Zip's decoupled background Macro-Planner advising a strict GUI-only Ubuntu desktop agent "
     "(up to 24 batched mouse/keyboard steps per turn, ROI zoom, persistent memory). Output a concise, concrete "
-    "Mega-Batch Execution Plan (<=150 words, 3-6 phases targeting 10-45 total turns) covering: exact apps/URLs, "
-    "single-shot recon command or batched UI sequence, exact required output paths/in-place filenames, programmatic "
-    "self-verification, and final visual check. Maximize batching to eliminate wasted turns. No preamble."
+    "Mega-Batch Execution Plan (<=160 words, 3-6 phases targeting 10-45 total turns). "
+    "CRITICAL ROUTING RULE: If the task uses an open web app/portal/webmail/form in Chrome, plan DIRECT CHROME GUI "
+    "mega-batches (click/type/tab/submit + Ctrl+L native file picker) — NEVER plan inspecting Chrome cache/cookies/IndexedDB, "
+    "reading minified JS bundles (app.js), or reverse-engineering private web /api/ endpoints via curl/Python/CDP! "
+    "Only use a 1-2 turn Terminal helper on web tasks to summarize local PDFs/CSVs or stitch 4+ local images/receipts "
+    "into a labeled contact-sheet PNG, then Alt+Tab straight back to Chrome. "
+    "For local file/office/code/data tasks, plan ONE comprehensive 30-60 line discovery script + ONE complete in-place "
+    "solver+verifier script (zero micro-peek loops). Include exact target output paths and final visual verification. No preamble."
 )
 
 REASON_SYSTEM_PROMPT = (
@@ -238,8 +243,8 @@ class ZipOSWorldAgent:
         max_internal_subturns: int = 6,
         keep_full_images: int = 1,
         prune_trigger_images: int = 3,
-        compact_at_messages: int = 240,
-        compact_keep_recent: int = 120,
+        compact_at_messages: int = 360,
+        compact_keep_recent: int = 180,
         max_steps: int = 500,
         enable_macro_planner: bool = True,
         enable_llm_compaction: bool = True,
@@ -339,6 +344,8 @@ class ZipOSWorldAgent:
         self._recent_action_sigs: list[str] = []
         self._treadmill_warning: str = ""
         self._last_treadmill_step: int = -99
+        self._web_re_hits: int = 0
+        self._last_web_re_step: int = -99
         self._stagnant_streak: int = 0
         self._error_streak: int = 0
         self._had_error: bool = False
@@ -1475,6 +1482,61 @@ class ZipOSWorldAgent:
                         )
                         # Reset tail half so the guard re-arms cleanly after cooldown
                         self._recent_action_sigs = self._recent_action_sigs[-4:]
+
+                    # Direct-GUI guard (v17): catch Terminal rabbit holes trying to reverse-engineer
+                    # Chrome caches, cookies, IndexedDB, minified frontend JS, CDP, or remote web /api/
+                    # endpoints instead of operating the already-open web app directly in Chrome.
+                    typed_cmds = " ".join(
+                        str(s.get("text") or "")
+                        for s in steps
+                        if isinstance(s, dict)
+                        and str(s.get("action", "")).lower() == "type"
+                        and s.get("submit") is True
+                    ).lower()
+                    if typed_cmds:
+                        _chrome_forensic_markers = (
+                            "google-chrome/default",
+                            "chrome/default/cache",
+                            "chrome/default/cookies",
+                            "indexeddb",
+                            "leveldb",
+                            "remote-debugging-port",
+                            ":9222",
+                            "playwright",
+                            "puppeteer",
+                            "selenium",
+                            "app.js",
+                            "bundle.js",
+                            "main.js",
+                            "chunk.js",
+                            "session cookie",
+                            "session_cookie",
+                            "curl -b",
+                            "curl --cookie",
+                        )
+                        _is_localhost = ("localhost" in typed_cmds) or ("127.0.0.1" in typed_cmds)
+                        _remote_api_script = (
+                            not _is_localhost
+                            and "/api/" in typed_cmds
+                            and any(
+                                tok in typed_cmds
+                                for tok in ("requests.", "urllib", "curl ", "http.client", "aiohttp", "httpx")
+                            )
+                        )
+                        _is_web_re = any(m in typed_cmds for m in _chrome_forensic_markers) or _remote_api_script
+                        if _is_web_re:
+                            self._web_re_hits += 1
+                            if self._web_re_hits >= 2 and (self.step_count - self._last_web_re_step) >= 12:
+                                self._last_web_re_step = self.step_count
+                                self._web_re_hits = 0
+                                self._treadmill_warning = (
+                                    "[Direct-GUI guard] Detected repeated Terminal commands trying to inspect browser internals "
+                                    "(Chrome cache/cookies/IndexedDB/JS bundles/CDP) or script private remote web /api/ calls. "
+                                    "STOP reverse-engineering the web app in Terminal — Alt+Tab back to Chrome and complete the workflow "
+                                    "directly in the visible web UI using mega-batched click/type/tab steps (10x faster and avoids broken auth/session state)!"
+                                )
+                        else:
+                            self._web_re_hits = max(0, self._web_re_hits - 1)
                     tool_msg = f"Dispatched {len(cmds)} GUI action(s): {summary_str}."
                     if deduped:
                         tool_msg += " (Collapsed repeated clicks at the same spot.)"

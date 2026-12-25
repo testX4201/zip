@@ -1506,8 +1506,8 @@ class TestAgentEndToEndMock(unittest.TestCase):
             client_fn=fake_smart,
             ocr_engine=_FakeOCR([]),
         )
-        self.assertEqual(agent.compact_at_messages, 240)
-        self.assertEqual(agent.compact_keep_recent, 120)
+        self.assertEqual(agent.compact_at_messages, 360)
+        self.assertEqual(agent.compact_keep_recent, 180)
         self.assertEqual(agent.keep_full_images, 1)
         self.assertFalse(agent.enable_delta_vision)
         self.assertFalse(agent.enable_speculative_branching)
@@ -1641,6 +1641,138 @@ class TestAgentEndToEndMock(unittest.TestCase):
             agent._pick_reasoning_effort(just_used_roi=False, verifying_done=False, force_none=False),
             "high",
         )
+
+    def test_v17_web_gui_first_and_compaction_balance(self) -> None:
+        # 1. Verify v17 prompt & macro planner enforce Direct-GUI-First, Write-Once scripts, and contact sheets
+        self.assertIn("Direct-GUI-First", SYSTEM_PROMPT_LINUX_GUI)
+        self.assertIn("Write-once comprehensive recon & solve", SYSTEM_PROMPT_LINUX_GUI)
+        self.assertIn("labeled contact sheets", SYSTEM_PROMPT_LINUX_GUI)
+        from osworld.agent import MACRO_SYSTEM_PROMPT
+
+        self.assertIn("DIRECT CHROME GUI", MACRO_SYSTEM_PROMPT)
+
+        # 2. Verify restored compaction balance (360 / 180) alongside lean 1-img / trigger=3 vision window
+        agent0 = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            ocr_engine=_FakeOCR([]),
+        )
+        self.assertEqual(agent0.compact_at_messages, 360)
+        self.assertEqual(agent0.compact_keep_recent, 180)
+        self.assertEqual(agent0.keep_full_images, 1)
+        self.assertEqual(agent0.prune_trigger_images, 3)
+
+        # 3. Verify Direct-GUI guard catches repeated browser-internal / remote web /api/ reverse-engineering
+        #    on turn 2 (and escalates effort to 'high'), while NEVER firing on localhost dev requests!
+        effs: list[str] = []
+        cmds = [
+            "curl -s https://portal.example.org/api/claims | head -c 500",
+            "grep -o '/api/[a-z/]*' /tmp/app.js | sort -u",
+            "ls -la",
+        ]
+
+        def fake_re(body: dict[str, Any]) -> dict[str, Any]:
+            idx = len(effs)
+            effs.append(body.get("reasoning_effort", ""))
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"re_{idx}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "",
+                                                "note": f"re {idx}",
+                                                "steps": [{"action": "type", "text": cmds[idx], "submit": True}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent_re = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_re,
+            ocr_engine=_FakeOCR([]),
+        )
+        for i in range(3):
+            png = _make_png(640, 360, bg=(20 + i * 35, 30, 40), box=(i * 120, 40, i * 120 + 180, 320))
+            agent_re.predict("Submit form in Chrome", {"screenshot": png})
+        self.assertEqual(effs[2], "high")
+        last_u = [m for m in agent_re.messages if m["role"] == "user"][-1]["content"][0]["text"]
+        self.assertIn("[Direct-GUI guard]", last_u)
+
+        # Localhost API testing must NOT trigger Direct-GUI guard!
+        local_effs: list[str] = []
+
+        def fake_local(body: dict[str, Any]) -> dict[str, Any]:
+            idx = len(local_effs)
+            local_effs.append(body.get("reasoning_effort", ""))
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"loc_{idx}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "",
+                                                "note": f"local {idx}",
+                                                "steps": [
+                                                    {
+                                                        "action": "type",
+                                                        "text": f"curl -s http://localhost:5000/api/v{idx}",
+                                                        "submit": True,
+                                                    }
+                                                ],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent_loc = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_local,
+            ocr_engine=_FakeOCR([]),
+        )
+        for i in range(3):
+            png = _make_png(640, 360, bg=(30 + i * 35, 25, 45), box=(i * 100, 40, i * 100 + 160, 300))
+            agent_loc.predict("Test local Flask API", {"screenshot": png})
+        self.assertNotIn("high", local_effs)
+        last_loc = [m for m in agent_loc.messages if m["role"] == "user"][-1]["content"][0]["text"]
+        self.assertNotIn("[Direct-GUI guard]", last_loc)
 
     def test_runner_meta_filter_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
