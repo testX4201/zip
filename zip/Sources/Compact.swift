@@ -27,7 +27,7 @@ struct ZipSurface: View {
           ActionHUD(s: s)
         } else if s.prefs {
           Connect(
-            model: s.model, testEngine: s.verifyConnection ? s.engine : nil,
+            session: s, model: s.model, testEngine: s.verifyConnection ? s.engine : nil,
             connected: s.isConnected, pasted: s.pastedKey, onGemini: { s.hasGemini = $0 },
             onUse: s.connect,
             back: { s.prefs = false })
@@ -69,6 +69,74 @@ private struct MiniIcon: View {
         .background(.primary.opacity(hovered ? 0.10 : 0), in: Circle())
         .contentShape(Circle())
     }.buttonStyle(.plain).onHover { hovered = $0 }.help(help).accessibilityLabel(help)
+  }
+}
+
+private struct DictateIcon: View {
+  let listening: Bool
+  let action: () -> Void
+  @State private var hovered = false
+  @State private var pulse = false
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: "mic.fill")
+        .font(.system(size: 13.5, weight: listening ? .semibold : .medium))
+        .foregroundStyle(listening ? Color.white : .primary.opacity(hovered ? 0.96 : 0.68))
+        .frame(width: 25, height: 25)
+        .background(
+          listening
+            ? Color.red.opacity(pulse ? 0.95 : 0.68)
+            : .primary.opacity(hovered ? 0.10 : 0),
+          in: Circle()
+        )
+        .scaleEffect(listening && pulse ? 1.07 : 1.0)
+        .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hovered = $0 }
+    .onChange(of: listening) { _, active in
+      if active {
+        withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
+          pulse = true
+        }
+      } else {
+        withAnimation(.easeOut(duration: 0.15)) { pulse = false }
+      }
+    }
+    .onAppear {
+      if listening {
+        withAnimation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true)) {
+          pulse = true
+        }
+      }
+    }
+    .help(listening ? "Finish dictation (⌥⇧D)" : "Dictate (⌥⇧D)")
+    .accessibilityLabel(listening ? "Finish dictation" : "Dictate")
+  }
+}
+
+private struct TalkIcon: View {
+  let active: Bool
+  let action: () -> Void
+  @State private var hovered = false
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: "waveform")
+        .font(.system(size: 13, weight: active ? .semibold : .medium))
+        .foregroundStyle(active ? Color.orange : .primary.opacity(hovered ? 0.96 : 0.68))
+        .frame(width: 25, height: 25)
+        .background(
+          active
+            ? Color.orange.opacity(0.16)
+            : .primary.opacity(hovered ? 0.10 : 0),
+          in: Circle()
+        )
+        .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hovered = $0 }
+    .help(active ? "End Talk (⌥⇧T)" : "Talk to Zip (⌥⇧T)")
+    .accessibilityLabel(active ? "End Talk" : "Talk to Zip")
   }
 }
 
@@ -252,6 +320,19 @@ struct QuickPrompt: View {
   private var overflowMenu: some View {
     Menu {
       if busy || s.listening || live.waiting { Button("Stop") { s.stop() } }
+      Button(
+        s.listening ? "Finish dictation (⌥⇧D)" : "Dictate here (⌥⇧D)", systemImage: "mic.fill"
+      ) {
+        s.dictate()
+      }
+      if s.hasGemini {
+        Button(
+          s.talk.active ? "End Talk (⌥⇧T)" : "Talk to Zip (⌥⇧T)", systemImage: "waveform"
+        ) {
+          s.toggleTalk()
+        }
+      }
+      Divider()
       Menu("Context") {
         Button("Whole screen", systemImage: "rectangle.inset.filled") { s.captureWholeScreen() }
         Button("Active window", systemImage: "macwindow.onmacwindow") {
@@ -291,6 +372,15 @@ struct QuickPrompt: View {
       Toggle("Live answers while typing", isOn: $s.liveTypingEnabled)
       Toggle("Auto-see active window", isOn: $s.autoVision)
       Toggle("Speak replies", isOn: $s.speakReplies)
+      Menu("Voice · \(s.geminiVoice)") {
+        ForEach(Gemini.voices, id: \.self) { voice in
+          Button {
+            s.geminiVoice = voice
+          } label: {
+            Label(voice, systemImage: voice == s.geminiVoice ? "checkmark" : "circle")
+          }
+        }
+      }
       Toggle("Keep open", isOn: $s.pinned)
       Divider()
       Menu("Permissions") {
@@ -300,9 +390,6 @@ struct QuickPrompt: View {
         Button("Reset & Open Screen Recording…") { s.fixPermission(.screenRecording) }
         Button("Reset & Open Accessibility…") { s.fixPermission(.accessibility) }
         Button("Reopen Zip") { s.reopenApp() }
-      }
-      Button(s.talk.active ? "End conversation" : "Talk to Zip", systemImage: "waveform") {
-        s.toggleTalk()
       }
       Button("Open workspace", systemImage: "arrow.up.left.and.arrow.down.right") {
         s.expanded = true
@@ -320,7 +407,11 @@ struct QuickPrompt: View {
         Button("Connect Fireworks…") { openSettings() }
       }
       Divider()
-      if s.hotkey.enabled { Text("Toggle / stop     ⌥⇧Space") }
+      if s.hotkey.enabled {
+        Text("Toggle / stop     ⌥⇧Space")
+        Text("Dictate anywhere  ⌥⇧D")
+        Text("Live Talk         ⌥⇧T")
+      }
       Text("Emergency stop   Esc × 2")
       Button("Quit Zip") { NSApp.terminate(nil) }
     } label: {
@@ -365,24 +456,20 @@ struct QuickPrompt: View {
       if s.canSteer && hasInput { primary("arrow.up", "Send", color: tone) { s.run() } }
       if busy {
         primary("stop.fill", "Stop", color: tone) { s.stop() }
-      } else if s.listening || !hasInput {
-        voiceButton
+      } else if s.listening {
+        DictateIcon(listening: true) { s.dictate() }
+      } else if !hasInput {
+        HStack(spacing: 2) {
+          DictateIcon(listening: false) { s.dictate() }
+          if s.hasGemini && (s.isConnected || s.talk.active) {
+            TalkIcon(active: s.talk.active) { s.toggleTalk() }
+          }
+        }
       } else {
         primary("arrow.up", live.active ? "Keep reply" : "Run", color: tone) { s.run() }
       }
       overflowMenu
     }.padding(.horizontal, 2).frame(minHeight: 32)
-  }
-  private var voiceSymbol: String {
-    s.talk.active ? "waveform" : s.listening ? "waveform.circle.fill" : "mic.fill"
-  }
-  private var voiceHelp: String {
-    if s.talk.active { return "End the conversation" }
-    if s.listening { return "Finish dictation" }
-    return s.hasGemini ? "Talk to Zip" : "Dictate"
-  }
-  private var voiceButton: some View {
-    MiniIcon(voiceSymbol, voiceHelp) { s.toggleVoice() }
   }
   @ViewBuilder private var speculativeStrip: some View {
     if !s.speculativeStatus.isEmpty {
@@ -523,5 +610,65 @@ struct QuickPrompt: View {
       }
       .onChange(of: s.focusTick) { focused = true }
       .onChange(of: s.mode) { focused = true }
+  }
+}
+
+struct GlobalDictationPill: View {
+  @ObservedObject var s: Session
+  var resize: ((CGSize) -> Void)? = nil
+  @State private var pulse = false
+  private var preview: String {
+    s.globalDictationText.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  private var backendTag: String {
+    switch s.dictationEngine {
+    case .onDevice: return "On-Device"
+    case .gemini: return "Gemini STT"
+    case .auto: return s.hasGemini ? "Gemini STT" : "Apple STT"
+    }
+  }
+  var body: some View {
+    GlassEffectContainer {
+      VStack(alignment: .leading, spacing: 5) {
+        HStack(spacing: 8) {
+          Circle()
+            .fill(Color.red)
+            .frame(width: 8, height: 8)
+            .scaleEffect(pulse ? 1.2 : 0.85)
+            .opacity(pulse ? 1 : 0.65)
+            .animation(.easeInOut(duration: 0.65).repeatForever(autoreverses: true), value: pulse)
+            .onAppear { pulse = true }
+          MicWaveform(level: s.voiceLevel)
+          Text(preview.isEmpty ? "Listening…" : preview)
+            .font(.system(size: 13.5, weight: preview.isEmpty ? .medium : .regular))
+            .foregroundStyle(preview.isEmpty ? .secondary : .primary)
+            .lineLimit(2)
+            .truncationMode(.head)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        HStack(spacing: 6) {
+          Text("⌥⇧D to paste · Esc to cancel")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+          Spacer(minLength: 4)
+          Text(backendTag)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(.primary.opacity(0.08), in: Capsule())
+        }
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 9)
+      .frame(width: 344)
+      .fixedSize(horizontal: false, vertical: true)
+      .glassEffect(.regular, in: .rect(cornerRadius: 20))
+    }
+    .onGeometryChange(for: CGSize.self) {
+      $0.size
+    } action: { size in
+      resize?(size)
+    }
   }
 }

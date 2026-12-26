@@ -818,7 +818,9 @@ extension CaptureTarget {
     guard AXIsProcessTrusted(), bounds.width > 0, bounds.height > 0 else { return [] }
     let own = ProcessInfo.processInfo.processIdentifier
     guard let front = NSWorkspace.shared.frontmostApplication,
-      front.processIdentifier != own
+      front.processIdentifier != own,
+      !PrivacyShield.isSensitiveApp(
+        bundleID: front.bundleIdentifier ?? "", name: front.localizedName ?? "")
     else { return [] }
     let pid = front.processIdentifier
     let app = AXUIElementCreateApplication(pid)
@@ -865,7 +867,7 @@ extension CaptureTarget {
 
       let rawRole = arr[0] as? String ?? ""
       let subrole = arr[1] as? String ?? ""
-      if subrole == "AXSecureTextField" { continue }
+      if rawRole == "AXSecureTextField" || subrole == "AXSecureTextField" { continue }
       if let enabled = arr[6] as? Bool, !enabled { continue }
 
       if let kids = arr[11] as? [AXUIElement], !kids.isEmpty {
@@ -891,7 +893,9 @@ extension CaptureTarget {
       let rawDesc = (arr[3] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let rawPh = (arr[4] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let rawHelp = (arr[5] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      let name = [rawTitle, rawDesc, rawPh, rawHelp].first { !$0.isEmpty } ?? ""
+      let rawName = [rawTitle, rawDesc, rawPh, rawHelp].first { !$0.isEmpty } ?? ""
+      if rawName.isEmpty || rawName.count > 160 { continue }
+      let name = PrivacyShield.redact(rawName)
       if name.isEmpty || name.count > 96 { continue }
 
       let cx = max(0, min(1000, Int(((rect.midX - bounds.minX) * 1000.0 / bounds.width).rounded())))
@@ -912,6 +916,133 @@ extension CaptureTarget {
       actionable.append(contentsOf: texts.prefix(limit - actionable.count))
     }
     return actionable
+  }
+
+  /// Fast (~2 ms) AX hit-test at global top-left `screenPoint` returning a clear actionable control
+  /// role & label (button/link/menuitem/tab/checkbox/etc.), ignoring unlabeled containers, web areas,
+  /// text fields, canvases, and sensitive password-manager apps.
+  static func axActionableLabel(at screenPoint: CGPoint) -> (role: String, label: String)? {
+    guard AXIsProcessTrusted(), screenPoint.x.isFinite, screenPoint.y.isFinite else { return nil }
+    let sys = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(sys, 0.03)
+    var hitRef: AXUIElement?
+    guard
+      AXUIElementCopyElementAtPosition(sys, Float(screenPoint.x), Float(screenPoint.y), &hitRef)
+        == .success,
+      let hit = hitRef
+    else { return nil }
+
+    let own = ProcessInfo.processInfo.processIdentifier
+    var hitPID: pid_t = 0
+    if AXUIElementGetPid(hit, &hitPID) == .success {
+      if hitPID == own { return nil }
+      if let app = NSRunningApplication(processIdentifier: hitPID),
+        PrivacyShield.isSensitiveApp(
+          bundleID: app.bundleIdentifier ?? "", name: app.localizedName ?? "")
+      {
+        return nil
+      }
+    }
+
+    let actionableRoles: [String: String] = [
+      "AXButton": "button", "AXMenuButton": "button", "AXToolbarButton": "button",
+      "AXDisclosureTriangle": "button", "AXDockItem": "button", "AXApplicationDockItem": "button",
+      "AXLink": "link", "AXCheckBox": "checkbox", "AXRadioButton": "radio",
+      "AXSwitch": "switch", "AXTab": "tab", "AXTabButton": "tab",
+      "AXMenuItem": "menuitem", "AXMenuBarItem": "menuitem",
+      "AXPopUpButton": "combobox",
+    ]
+    let transparentInnerRoles: Set<String> = [
+      "AXStaticText", "AXImage", "AXGroup", "AXHeading",
+    ]
+    let ignoredContainerRoles: Set<String> = [
+      "AXWindow", "AXWebArea", "AXScrollArea", "AXSplitGroup", "AXLayoutArea",
+      "AXApplication", "AXSheet", "AXDialog", "AXUnknown", "AXCanvas",
+      "AXTextField", "AXTextArea", "AXSearchField", "AXSecureTextField",
+    ]
+    let attrs: CFArray = [
+      kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+      kAXHelpAttribute, kAXParentAttribute,
+    ] as CFArray
+
+    func trimmedString(_ raw: Any?) -> String {
+      (raw as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func staticTextValue(_ el: AXUIElement) -> String {
+      var valRef: CFTypeRef?
+      if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success {
+        let v = trimmedString(valRef)
+        if !v.isEmpty { return v }
+      }
+      return ""
+    }
+
+    func firstChildText(_ el: AXUIElement) -> String {
+      var kidsRef: CFTypeRef?
+      guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+        let kids = kidsRef as? [AXUIElement]
+      else { return "" }
+      for child in kids.prefix(6) {
+        AXUIElementSetMessagingTimeout(child, 0.015)
+        var roleRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
+          let role = roleRef as? String,
+          role == "AXStaticText" || role == "AXHeading"
+        else { continue }
+        var titleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleRef) == .success {
+          let t = trimmedString(titleRef)
+          if !t.isEmpty { return t }
+        }
+        let v = staticTextValue(child)
+        if !v.isEmpty { return v }
+      }
+      return ""
+    }
+
+    var cur: AXUIElement? = hit
+    var innerText = ""
+    for _ in 0..<4 {
+      guard let node = cur else { break }
+      AXUIElementSetMessagingTimeout(node, 0.02)
+      var valuesRef: CFArray?
+      guard AXUIElementCopyMultipleAttributeValues(node, attrs, [], &valuesRef) == .success,
+        let arr = valuesRef as? [Any], arr.count >= 6
+      else { break }
+
+      let role = arr[0] as? String ?? ""
+      let subrole = arr[1] as? String ?? ""
+      if role == "AXSecureTextField" || subrole == "AXSecureTextField" { return nil }
+      if ignoredContainerRoles.contains(role) { return nil }
+
+      let title = trimmedString(arr[2])
+      let desc = trimmedString(arr[3])
+      let help = trimmedString(arr[4])
+
+      if let canonical = actionableRoles[subrole] ?? actionableRoles[role] {
+        var rawLabel = [title, desc, help, innerText].first { !$0.isEmpty } ?? ""
+        if rawLabel.isEmpty {
+          rawLabel = firstChildText(node)
+        }
+        guard !rawLabel.isEmpty else { return nil }
+        let clean = PrivacyShield.redact(rawLabel).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        return (canonical, String(clean.prefix(96)))
+      }
+
+      if transparentInnerRoles.contains(role) {
+        if innerText.isEmpty && (role == "AXStaticText" || role == "AXHeading") {
+          innerText = [title, desc, staticTextValue(node)].first { !$0.isEmpty } ?? ""
+        }
+        if let parentObj = arr[5] as AnyObject?, CFGetTypeID(parentObj) == AXUIElementGetTypeID() {
+          cur = (parentObj as! AXUIElement)
+          continue
+        }
+      }
+      break
+    }
+    return nil
   }
 
   /// Moves and/or resizes a window, including moving it between displays.

@@ -95,6 +95,7 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
   }
   @MainActor static func checks() async throws {
     if CommandLine.arguments.contains("--menu-only") {
+      _ = try? Snapshot.read(fixture())
       try await checkMenu(Session())
       return
     }
@@ -175,10 +176,16 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
     let s = Session()
     s.sample()
     s.liveEdit()
-    try await Task.sleep(for: .milliseconds(900))
+    for _ in 0..<120 {
+      if s.point?.text == "14 Jan" { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
     precondition(s.point?.text == "14 Jan")
     s.run()
-    try await Task.sleep(for: .milliseconds(1000))
+    for _ in 0..<100 {
+      if s.turns.last?.answer == "14 Jan" { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
     precondition(s.turns.last?.answer == "14 Jan")
     print("PASS  Invoice → offline Point → verified selection")
     s.clear()
@@ -652,6 +659,275 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
     let badOp = await SystemControl.handle(["do": "nonexistent_op"])
     precondition(badOp["ok"] as? Bool == false, "unknown system op must fail cleanly")
     print("PASS  SystemControl helpers (escapeHTML, formatDuration, quadrantFrame), clipboard API-key guard, battery & validation")
+
+    // Voice, Gemini Streaming STT, Gemini TTS, Speaker sanitization & Talk voice setup checks
+    let sttSetup = Gemini.transcribeSetup(mode: "SMART", vocabulary: ["Zip", "Antigravity"])
+    let sttInner = sttSetup["setup"] as? Packet
+    precondition(
+      sttInner?["model"] as? String == "models/gemini-transcribe-live-1",
+      "transcribeSetup must target models/gemini-transcribe-live-1")
+    precondition(
+      (sttInner?["generationConfig"] as? Packet)?["responseModalities"] as? [String] == ["TEXT"],
+      "transcribeSetup must request TEXT response modality")
+    let sttConfig = sttInner?["inputAudioTranscription"] as? Packet
+    precondition(
+      sttConfig?["mode"] as? String == "SMART",
+      "transcribeSetup must preserve SMART mode")
+    let sttVocab = sttConfig?["customVocabulary"] as? [String] ?? []
+    precondition(
+      sttVocab.contains("Zip") && sttVocab.contains("Antigravity"),
+      "transcribeSetup must include customVocabulary entries")
+
+    let ttsReq = try Gemini.ttsRequest(
+      text: "Hello world", voice: "Puck", style: "warm", key: sandboxKey)
+    let ttsURL = ttsReq.url?.absoluteString ?? ""
+    precondition(
+      ttsURL.contains("/v1beta/") && ttsURL.contains("gemini-3.8-flash-lite-tts"),
+      "ttsRequest must hit v1beta gemini-3.8-flash-lite-tts endpoint")
+    precondition(
+      ttsReq.value(forHTTPHeaderField: "x-goog-api-key") == sandboxKey,
+      "ttsRequest must authenticate with x-goog-api-key header")
+    precondition(
+      !ttsURL.contains(sandboxKey),
+      "ttsRequest must never put API key in URL")
+    let ttsBodyData = ttsReq.httpBody ?? Data()
+    let ttsBodyStr = String(decoding: ttsBodyData, as: UTF8.self)
+    precondition(
+      !ttsBodyStr.contains(sandboxKey),
+      "ttsRequest must never put API key in request body")
+    let ttsJSON = try JSONSerialization.jsonObject(with: ttsBodyData) as? Packet
+    let ttsContents = ttsJSON?["contents"] as? [Packet]
+    let ttsParts = ttsContents?.first?["parts"] as? [Packet]
+    let ttsPart = ttsParts?.first
+    precondition(
+      ttsPart?["text"] as? String == "Hello world",
+      "ttsRequest must pass text verbatim without prepending style")
+    precondition(
+      (ttsPart?["speechMetadata"] as? Packet)?["style"] as? String == "warm",
+      "ttsRequest must pass style via speechMetadata.style")
+    let ttsGenCfg = ttsJSON?["generationConfig"] as? Packet
+    let ttsSpeechCfg = ttsGenCfg?["speechConfig"] as? Packet
+    let ttsVoiceCfg = ttsSpeechCfg?["voiceConfig"] as? Packet
+    let ttsPrebuilt = ttsVoiceCfg?["prebuiltVoiceConfig"] as? Packet
+    precondition(
+      ttsPrebuilt?["voiceName"] as? String == "Puck",
+      "ttsRequest must set generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName")
+    do {
+      _ = try Gemini.ttsRequest(text: "   ", voice: "Kore", key: sandboxKey)
+      fatalError("ttsRequest should reject empty text")
+    } catch {}
+    do {
+      _ = try Gemini.ttsRequest(
+        text: "Hello", voice: "Kore", key: "fw_" + String(repeating: "x", count: 24))
+      fatalError("ttsRequest should reject Fireworks keys")
+    } catch {}
+
+    let sanitized = Speaker.sanitizeForSpeech(
+      "**Hello** `world`! See [Google Docs](https://docs.google.com/document/d/12345/edit) and https://example.org/very/long/path.\n```swift\nlet secret = 42\n```\nAll done.")
+    precondition(
+      !sanitized.contains("**") && !sanitized.contains("`")
+        && !sanitized.contains("](") && !sanitized.contains("/document/d/")
+        && !sanitized.contains("let secret = 42")
+        && sanitized.contains("Hello") && sanitized.contains("world")
+        && sanitized.contains("Google Docs") && sanitized.contains("example.org")
+        && sanitized.contains("All done."),
+      "Speaker.sanitizeForSpeech must strip markdown/code/links, simplify URLs, and keep readable text")
+    precondition(
+      Speaker.sanitizeForSpeech("Meeting at 3:30 PM tomorrow.") == "Meeting at 3:30 PM tomorrow.",
+      "Speaker.sanitizeForSpeech must preserve plain text")
+
+    let talkSetup = Talk.setup(nil, voice: "Aoede")
+    let talkInner = talkSetup["setup"] as? Packet
+    let talkGen = talkInner?["generationConfig"] as? Packet
+    let talkVoiceName =
+      (((talkGen?["speechConfig"] as? Packet)?["voiceConfig"] as? Packet)?[
+        "prebuiltVoiceConfig"] as? Packet)?["voiceName"] as? String
+    precondition(
+      talkVoiceName == "Aoede",
+      "Talk.setup must include speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName")
+    let talkTools = (talkInner?["tools"] as? [Packet])?.first?["functionDeclarations"] as? [Packet]
+    precondition(
+      talkTools?.contains(where: { $0["name"] as? String == "do_on_mac" }) == true,
+      "Talk.setup must expose do_on_mac tool")
+
+    precondition(s.geminiVoice == "Kore" && s.dictationEngine == .auto && s.dictationSmartMode)
+    s.geminiVoice = "Puck"
+    precondition(s.geminiVoice == "Puck")
+    s.geminiVoice = "InvalidVoiceName"
+    precondition(s.geminiVoice == "Kore")
+    print("PASS  Gemini transcribeSetup, TTS request & key hygiene, Speaker markdown sanitizer, Talk voice setup & voice prefs")
+
+    // PrivacyShield: fast ASCII prefilter, secret & Luhn card redaction, sensitive apps/hosts, and maskRects
+    precondition(!PrivacyShield.mightContainSecret("Save Changes"))
+    precondition(!PrivacyShield.mightContainSecret("Year 2026"))
+    precondition(!PrivacyShield.mightContainSecret("1920x1080"))
+    precondition(!PrivacyShield.mightContainSecret("total $1,234.56"))
+    let synthSK = "sk-1234567890abcdef1234"
+    let synthAnt = "sk-ant-api03-1234567890abcdef"
+    let synthProj = "sk-proj-1234567890abcdef"
+    let synthGHP = "ghp_1234567890abcdefghij"
+    let synthGHPat = "github_pat_11ABCDEF1234567890abcdef"
+    let synthAIza = "AIza" + String(repeating: "A", count: 35)
+    let synthFW = "fw_" + String(repeating: "B", count: 24)
+    let synthAQ = "AQ." + String(repeating: "C", count: 30)
+    let synthSlack = "xoxb-123456789012-123456789012-abcdef"
+    let synthAWS = "AKIAIOSFODNN7EXAMPLE"
+    let synthJWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    let synthPEM = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----"
+    for secret in [synthSK, synthAnt, synthProj, synthGHP, synthGHPat, synthAIza, synthFW, synthAQ, synthSlack, synthAWS, synthJWT] {
+      precondition(
+        PrivacyShield.redact("val=" + secret + " end") == "val=[REDACTED] end",
+        "PrivacyShield.redact must mask synthetic secret: \(secret.prefix(8))")
+    }
+    precondition(
+      PrivacyShield.redact("hdr: Bearer abcdefghijklmnopqrstuvwxyz1234 ok") == "hdr: [REDACTED] ok",
+      "PrivacyShield.redact must mask Bearer tokens")
+    precondition(
+      PrivacyShield.redact("pem:\n" + synthPEM + "\ndone") == "pem:\n[REDACTED]\ndone",
+      "PrivacyShield.redact must mask PEM private keys")
+    precondition(
+      PrivacyShield.redact("SSN 123-45-6789 confirmed") == "SSN [REDACTED] confirmed",
+      "PrivacyShield.redact must mask SSNs")
+    precondition(
+      PrivacyShield.redact("Card 4111-1111-1111-1111 charged") == "Card [REDACTED] charged",
+      "PrivacyShield.redact must mask Luhn-valid Visa test card")
+    precondition(
+      PrivacyShield.redact("Amex 3782-822463-10005 ok") == "Amex [REDACTED] ok",
+      "PrivacyShield.redact must mask Luhn-valid 15-digit Amex card")
+    precondition(
+      PrivacyShield.redact("Card19 6221-2600-0000-0000-001 ok") == "Card19 [REDACTED] ok",
+      "PrivacyShield.redact must mask Luhn-valid 19-digit card")
+    // False-positive guards: normal prose, years, resolutions, prices, decimals, plain IDs, Luhn-invalid
+    let cleanProse = "Year 2026, screen 1920x1080, total $1,234.56, task-management-overview, open fw_notes"
+    precondition(PrivacyShield.redact(cleanProse) == cleanProse)
+    let invalidCard = "Card 4111-1111-1111-1112 invalid"
+    precondition(
+      PrivacyShield.redact(invalidCard) == invalidCard,
+      "PrivacyShield.redact must preserve Luhn-invalid card numbers")
+    let decimalAndIDs = "pi 3.4111111111111111 order_4111111111111111 year 2026123456789012 ts 1766721171000"
+    precondition(
+      PrivacyShield.redact(decimalAndIDs) == decimalAndIDs,
+      "PrivacyShield.redact must preserve decimals, word-bound IDs, year prefixes, and unix timestamps")
+    let calendarRow = "Calendar: 23 24 25 26 27 28 29"
+    let twoDigitTable = "41 11 11 11 11 11 11 11"
+    let repeatedCard = "8888-8888-8888-8888"
+    precondition(
+      PrivacyShield.redact(calendarRow) == calendarRow
+        && PrivacyShield.redact(twoDigitTable) == twoDigitTable
+        && PrivacyShield.redact(repeatedCard) == repeatedCard,
+      "PrivacyShield.redact must preserve calendar week rows, 2-digit tables, and repeated-digit strings")
+
+    // PrivacyShield.isSensitiveApp & sensitiveBundleIDs
+    precondition(PrivacyShield.sensitiveBundleIDs.contains("com.1password.1password"))
+    precondition(PrivacyShield.sensitiveBundleIDs.contains("com.apple.Passwords"))
+    precondition(PrivacyShield.isSensitiveApp(bundleID: "com.1password.1password", name: "1Password"))
+    precondition(PrivacyShield.isSensitiveApp(bundleID: "com.bitwarden.desktop", name: "Bitwarden"))
+    precondition(PrivacyShield.isSensitiveApp(bundleID: "org.keepassxc.keepassxc", name: "KeePassXC"))
+    precondition(PrivacyShield.isSensitiveApp(bundleID: "com.dashlane.Dashlane", name: "Dashlane"))
+    precondition(PrivacyShield.isSensitiveApp(bundleID: "com.lastpass.LastPass", name: "LastPass"))
+    precondition(PrivacyShield.isSensitiveApp(bundleID: "com.apple.Passwords", name: "Passwords"))
+    precondition(PrivacyShield.isSensitiveApp(bundleID: "com.apple.keychainaccess", name: "Keychain Access"))
+    precondition(PrivacyShield.isSensitiveApp(bundleID: "me.proton.pass.electron", name: "Proton Pass"))
+    precondition(PrivacyShield.isSensitiveApp(bundleID: "in.sinew.Enpass-Desktop", name: "Enpass"))
+    precondition(!PrivacyShield.isSensitiveApp(bundleID: "com.apple.Safari", name: "Safari"))
+    precondition(!PrivacyShield.isSensitiveApp(bundleID: "com.google.Chrome", name: "Google Chrome"))
+    precondition(!PrivacyShield.isSensitiveApp(bundleID: "com.apple.Notes", name: "Notes"))
+    precondition(!PrivacyShield.isSensitiveApp(bundleID: "com.apple.Terminal", name: "Terminal"))
+
+    // PrivacyShield.isSensitiveHost
+    precondition(PrivacyShield.isSensitiveHost("https://online.chase.com/web/auth"))
+    precondition(PrivacyShield.isSensitiveHost("https://vault.bitwarden.com/#/vault"))
+    precondition(PrivacyShield.isSensitiveHost("https://my.1password.com/vaults"))
+    precondition(PrivacyShield.isSensitiveHost("https://checkout.stripe.com/c/pay/cs_test_123"))
+    precondition(PrivacyShield.isSensitiveHost("https://www.wellsfargo.com/"))
+    precondition(PrivacyShield.isSensitiveHost("https://passwords.google.com/"))
+    precondition(!PrivacyShield.isSensitiveHost("https://github.com/org/repo"))
+    precondition(!PrivacyShield.isSensitiveHost("https://www.amazon.com/dp/B09XYZ123"))
+    precondition(!PrivacyShield.isSensitiveHost("https://docs.google.com/document/d/123"))
+    precondition(!PrivacyShield.isSensitiveHost("https://stripe.com/docs/api"))
+    precondition(!PrivacyShield.isSensitiveHost("https://notchase.com/login"))
+
+    // PrivacyShield.maskRects fast no-op & opaque pixel masking
+    do {
+      let w = 100, h = 100
+      let ctx = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+      ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+      ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+      let whiteImg = ctx.makeImage()!
+      let untouched = PrivacyShield.maskRects(
+        [], on: whiteImg, displayBounds: CGRect(x: 0, y: 0, width: 100, height: 100), roi: nil)
+      precondition(untouched === whiteImg, "maskRects must no-op when rects is empty")
+      let masked = PrivacyShield.maskRects(
+        [CGRect(x: 10, y: 10, width: 30, height: 20)], on: whiteImg,
+        displayBounds: CGRect(x: 0, y: 0, width: 100, height: 100), roi: nil)
+      let probe = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+      probe.draw(masked, in: CGRect(x: 0, y: 0, width: w, height: h))
+      let px = probe.data!.assumingMemoryBound(to: UInt8.self)
+      // Inside masked rect (top-left y=20, x=25) -> dark; outside (top-left y=80, x=80) -> white
+      let insideR = px[(20 * w + 25) * 4]
+      let outsideR = px[(80 * w + 80) * 4]
+      precondition(insideR < 30 && outsideR > 240, "maskRects must draw opaque dark mask over AXSecureTextField rect")
+    }
+
+    // SystemControl.clipboard redacts non-KeyOwner secrets while preserving KeyOwner API-key refusal
+    do {
+      let pb = NSPasteboard.general
+      let savedClipboard = pb.string(forType: .string)
+      defer {
+        pb.clearContents()
+        if let savedClipboard { pb.setString(savedClipboard, forType: .string) }
+      }
+      pb.clearContents()
+      pb.setString("Card 4111-1111-1111-1111 and SSN 123-45-6789", forType: .string)
+      let scrubbedCard = SystemControl.clipboard(["do": "read"])
+      precondition(
+        scrubbedCard["ok"] as? Bool == true
+          && scrubbedCard["text"] as? String == "Card [REDACTED] and SSN [REDACTED]",
+        "SystemControl.clipboard must redact card numbers and SSNs")
+    }
+
+    // ScreenWatch.isCaretSliver: blinking cursor sliver vs genuine multi-tile UI changes
+    precondition(
+      ScreenWatch.isCaretSliver(
+        Set([42]), gridCols: 16, recent: [Set([42]), Set(), Set([42]), Set()]),
+      "isCaretSliver must detect 1-tile blinking cursor oscillation")
+    precondition(
+      ScreenWatch.isCaretSliver(
+        Set([42, 58]), gridCols: 16, recent: [Set([42, 58]), Set(), Set([42, 58]), Set()]),
+      "isCaretSliver must detect 2-tile vertically adjacent blinking cursor oscillation")
+    precondition(
+      !ScreenWatch.isCaretSliver(Set([42]), gridCols: 16, recent: [Set(), Set()]),
+      "isCaretSliver must NOT filter a fresh 1-tile change with no prior blink")
+    precondition(
+      !ScreenWatch.isCaretSliver(
+        Set([42, 43, 44]), gridCols: 16, recent: [Set([42]), Set(), Set([42]), Set()]),
+      "isCaretSliver must NOT filter genuine multi-tile UI changes")
+    precondition(
+      !ScreenWatch.isCaretSliver(
+        Set([0, 143]), gridCols: 16, recent: [Set([0, 143]), Set(), Set([0, 143]), Set()]),
+      "isCaretSliver must NOT filter non-adjacent 2-tile changes")
+    precondition(
+      !ScreenWatch.isCaretSliver(
+        Set([15, 16]), gridCols: 16, recent: [Set([15, 16]), Set(), Set([15, 16]), Set()]),
+      "isCaretSliver must NOT treat row-wrap edge tiles as adjacent")
+
+    // NativePointer.labelsConflict: pre-click AX label sanity guard
+    precondition(!NativePointer.labelsConflict(expected: "Save", actual: "Save Changes"))
+    precondition(NativePointer.labelsConflict(expected: "Save", actual: "Delete"))
+    precondition(NativePointer.labelsConflict(expected: "Save", actual: "Cancel"))
+    precondition(!NativePointer.labelsConflict(expected: "Submit", actual: ""))
+    precondition(!NativePointer.labelsConflict(expected: "", actual: "Delete"))
+    precondition(!NativePointer.labelsConflict(expected: "button", actual: "Delete"))
+    precondition(!NativePointer.labelsConflict(expected: "Save", actual: "icon"))
+    precondition(!NativePointer.labelsConflict(expected: "Log In", actual: "Login"))
+    print("PASS  PrivacyShield (redact/Luhn/apps/hosts/maskRects), ScreenWatch.isCaretSliver & NativePointer.labelsConflict")
+
     try await checkMenu(s)
     if CommandLine.arguments.contains("--render") {
       try await render(s, "home", dark: false)

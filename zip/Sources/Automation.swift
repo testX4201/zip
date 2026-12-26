@@ -56,6 +56,7 @@ extension Session {
     pending?.resume(returning: answer)
   }
   func stopEngine(reset: Bool = false) {
+    if globalDictating { cancelGlobalDictation() }
     inputGuard.stop()
     ScreenWatch.shared.stop()
     cursor.hide()
@@ -126,7 +127,7 @@ extension Session {
     }
     let autoWholeScreen = (trust == .auto && kind == "agent")
     let autoLocal = (trust == .auto && kind == "local")
-    let zeroWindowActions: Set<String> = ["label", "open", "window", "url", "system", "hybrid"]
+    let zeroWindowActions: Set<String> = ["label", "open", "window", "url", "system", "hybrid", "instant"]
     if !autoWholeScreen && !autoLocal
       && !(action.map { zeroWindowActions.contains($0) } ?? false)
       && photo?.source == nil
@@ -350,7 +351,9 @@ extension Session {
         if captionsEnabled, !answer.isEmpty, window?.isVisible != true {
           captions.show(answer, timingMs: elapsedMs, persistent: false)
         }
-        if speakReplies, !talk.active, !answer.isEmpty { speaker.speak(answer) }
+        if speakReplies, !talk.active, !answer.isEmpty {
+          speaker.speak(answer, geminiKey: hasGemini ? Vault.gemini.read() : nil, voice: geminiVoice)
+        }
         if let source = activeSource, (result["applied"] as? Int ?? 0) > 0, kind == "local" {
           let refreshed: Snapshot?
           if source.isDisplay {
@@ -380,12 +383,29 @@ extension Session {
     guard intent == .point, !working else { return }
     readLabels(snapshot)
   }
+  private static var labelCache: [(Data, [LabelBox])] = []
   func readLabels(_ snapshot: Snapshot) {
     let jpg = snapshot.jpeg
-    scanJob = Task {
-      let labels = try? await Task.detached { try Snapshot.read(jpg) }.value
-      guard !Task.isCancelled, self.photo?.id == snapshot.id else { return }
-      self.cache = labels ?? []
+    if let hit = Self.labelCache.first(where: { $0.0 == jpg })?.1 {
+      self.cache = hit
+      scanJob = Task { @MainActor [weak self] in
+        guard let self, !Task.isCancelled, self.photo?.id == snapshot.id else { return }
+        if self.intent == .point { self.liveEdit() }
+      }
+      return
+    }
+    scanJob = Task { @MainActor [weak self] in
+      let labels = try? await Task.detached(priority: .userInitiated) {
+        try Snapshot.read(jpg)
+      }.value
+      guard let self, !Task.isCancelled, self.photo?.id == snapshot.id else { return }
+      let resolved = labels ?? []
+      if !resolved.isEmpty {
+        Self.labelCache.removeAll { $0.0 == jpg }
+        Self.labelCache.append((jpg, resolved))
+        if Self.labelCache.count > 4 { Self.labelCache.removeFirst() }
+      }
+      self.cache = resolved
       if self.intent == .point { self.liveEdit() }
     }
   }
@@ -479,18 +499,31 @@ extension Session {
   }
   func steerByVoice() {
     guard steering else { return }
+    if globalDictating { cancelGlobalDictation() }
     if listening {
-      voice.stop()
-      listening = false
-      voiceLevel = 0
+      if !dictationStopCuePlayed {
+        dictationStopCuePlayed = true
+        SoundCue.playStop()
+      }
+      voice.flushAndFinish()
       return
     }
     speaker.stop()
     let start = steerText.isEmpty ? "" : steerText + " "
     listening = true
+    dictationStopCuePlayed = false
+    SoundCue.playStart()
+    let gKey = hasGemini ? Vault.gemini.read() : nil
+    let selectedEngine = dictationEngine
+    let smart = dictationSmartMode
+    let vocab = dictationVocabulary()
     Task { @MainActor in
       do {
         try await voice.listen(
+          geminiKey: gKey,
+          engine: selectedEngine,
+          smartMode: smart,
+          vocabulary: vocab,
           onChange: { [weak self] words in
             if self?.steering == true { self?.steerText = start + words }
           },
@@ -499,13 +532,22 @@ extension Session {
             guard let self, self.steering else { return }
             self.listening = false
             self.voiceLevel = 0
+            if !self.dictationStopCuePlayed {
+              self.dictationStopCuePlayed = true
+              SoundCue.playStop()
+            }
+            self.dictationStopCuePlayed = false
             if let problem { self.steerNote = problem } else { self.sendSteering() }
           })
       } catch {
         voice.stop()
         listening = false
+        dictationStopCuePlayed = false
+        voiceLevel = 0
         steerNote =
-          (error as? SightError)?.localizedDescription ?? SightError.unavailable.localizedDescription
+          (error as? SightError)?.localizedDescription
+          ?? (error as? Gemini.Failure)?.localizedDescription
+          ?? SightError.unavailable.localizedDescription
       }
     }
   }
@@ -556,11 +598,13 @@ extension Session {
       guard let text = m["text"] as? String else { throw Problem.malformed }
       _ = try await InputGate.pass(InputGate.instructions)
       try await ClipboardPaste.paste(text)
+      ScreenWatch.shared.invalidateLatestFrame()
       return true
     case "paste_image":
       guard let png = m["png_base64"] as? String else { throw Problem.malformed }
       _ = try await InputGate.pass(InputGate.instructions)
       try await ClipboardPaste.pasteImageBase64(png)
+      ScreenWatch.shared.invalidateLatestFrame()
       return true
     case "system":
       return await SystemControl.handle(m, preferredPID: preferredCapturePID)
@@ -603,6 +647,16 @@ extension Session {
       let b = source?.bounds ?? CaptureTarget.mainDisplayFallback(preferredPID: preferredCapturePID ?? 0).bounds
       let lim = min(96, max(16, (m["limit"] as? NSNumber)?.intValue ?? 72))
       return WindowManager.axControls(bounds: b, limit: lim)
+    case "ax_hit_test":
+      guard let sx = (m["screen_x"] as? NSNumber)?.doubleValue,
+        let sy = (m["screen_y"] as? NSNumber)?.doubleValue
+      else {
+        return ["ok": false, "error": "screen_x and screen_y are required."]
+      }
+      if let hit = WindowManager.axActionableLabel(at: CGPoint(x: sx, y: sy)) {
+        return ["ok": true, "role": hit.role, "label": hit.label]
+      }
+      return ["ok": true]
     case "browser":
       return await BrowserLink.handle(m, preferredPID: preferredCapturePID)
     case "web":
@@ -734,12 +788,23 @@ extension Session {
       return true
     case "pointer":
       if !hudActive { window?.orderOut(nil) }
-      return try await NativePointer.perform(
+      let res = try await NativePointer.perform(
         m, source: source, cursor: cursor, enterHUD: enterHUD)
+      if res["ok"] as? Bool == true {
+        let act = (res["action"] as? String ?? "").lowercased()
+        if act != "wait" && act != "move" {
+          ScreenWatch.shared.invalidateLatestFrame()
+        }
+      }
+      return res
     case "pointer_batch":
       if !hudActive { window?.orderOut(nil) }
-      return try await NativePointer.performBatch(
+      let res = try await NativePointer.performBatch(
         m, source: source, cursor: cursor, enterHUD: enterHUD)
+      if res["ok"] as? Bool == true || (res["count"] as? Int ?? 0) > 0 {
+        ScreenWatch.shared.invalidateLatestFrame()
+      }
+      return res
     case "file_drop":
       guard let paths = m["paths"] as? [String],
         let x = (m["x"] as? NSNumber)?.doubleValue,
@@ -839,7 +904,7 @@ extension Session {
         }
         return boxes.prefix(100).map { b -> Packet in
           [
-            "text": b.text,
+            "text": PrivacyShield.redact(b.text),
             "x": Int((rx + b.rect.midX * effW).rounded()),
             "y": Int((ry + b.rect.midY * effH).rounded()),
           ]
@@ -861,7 +926,7 @@ extension Session {
       }
       return boxes.prefix(160).map { b -> Packet in
         [
-          "text": b.text,
+          "text": PrivacyShield.redact(b.text),
           "x": Int((b.rect.midX * 1000).rounded()),
           "y": Int((b.rect.midY * 1000).rounded()),
         ]

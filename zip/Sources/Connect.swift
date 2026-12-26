@@ -94,13 +94,22 @@ private struct SavedKey<Actions: View>: View {
 struct GeminiKey: View {
   let main: Bool
   var changed: (Bool) -> Void = { _ in }
-  @State var key = ""
-  @State private var saved = Vault.gemini.isSaved
+  @State var key: String
+  @State private var saved: Bool
   @State private var busy = false
   @State private var note = ""
   @State private var good = false
   @State private var action: Task<Void, Never>?
   @FocusState private var focused: Bool
+  init(
+    main: Bool, saved: Bool = Vault.gemini.isSaved, changed: @escaping (Bool) -> Void = { _ in },
+    key: String = ""
+  ) {
+    self.main = main
+    self.changed = changed
+    _key = State(initialValue: key)
+    _saved = State(initialValue: saved)
+  }
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       if saved {
@@ -184,12 +193,16 @@ struct GeminiKey: View {
       saved = true
       changed(true)
       good = warning.isEmpty
-      note = warning.isEmpty ? "Google accepted your key. To talk, close this and click the microphone." : "Saved." + warning
+      note =
+        warning.isEmpty
+        ? "Google accepted your key. Press ⌥⇧T to talk, or ⌥⇧D to dictate anywhere."
+        : "Saved." + warning
     }
   }
 }
 
 struct Connect: View {
+  @ObservedObject var session: Session
   @State private var key = ""
   @State private var save = false
   @State private var busy = false
@@ -213,14 +226,21 @@ struct Connect: View {
   @FocusState private var focused: Bool
   private var settled: Bool { connected && !changing && testEngine == nil }
   private var googleKey: String { pasted.flatMap { KeyOwner.of($0) == .google ? $0 : nil } ?? "" }
+  private func dictationLabel(_ engine: DictationEngine) -> String {
+    switch engine {
+    case .auto: return "Auto (Gemini + Apple)"
+    case .gemini: return "Gemini Live STT"
+    case .onDevice: return "On-Device"
+    }
+  }
   var body: some View {
-    VStack(alignment: .leading, spacing: 18) {
+    VStack(alignment: .leading, spacing: 14) {
       HStack(spacing: 12) {
-        Badge(size: 50)
+        Badge(size: 46)
         VStack(alignment: .leading, spacing: 2) {
-          Text(connected ? "Settings" : "Connect Zip").font(.system(size: 26, weight: .bold))
-          Text(connected ? "API keys" : "Fireworks AI").foregroundStyle(.secondary)
-            .font(.system(size: 14, weight: .medium))
+          Text(connected ? "Settings" : "Connect Zip").font(.system(size: 24, weight: .bold))
+          Text(connected ? "API keys & voice" : "Fireworks AI").foregroundStyle(.secondary)
+            .font(.system(size: 13.5, weight: .medium))
         }
         Spacer()
         if let back {
@@ -241,9 +261,15 @@ struct Connect: View {
       }
       if testEngine == nil {
         Divider()
-        GeminiKey(main: settled, changed: onGemini, key: googleKey)
+        GeminiKey(
+          main: settled,
+          saved: Bundle.main.bundleIdentifier == "dev.zip.test"
+            ? session.hasGemini : Vault.gemini.isSaved,
+          changed: onGemini, key: googleKey)
+        Divider()
+        voiceSettings
       }
-    }.padding(26).frame(width: 456).fixedSize(horizontal: true, vertical: true)
+    }.padding(20).frame(width: 456).fixedSize(horizontal: true, vertical: true)
       .task {
         if let pasted, KeyOwner.of(pasted) == .fireworks {
           key = pasted
@@ -256,6 +282,27 @@ struct Connect: View {
         action?.cancel()
         key = ""
       }
+  }
+  private var voiceSettings: some View {
+    VStack(alignment: .leading, spacing: 7) {
+      Text("Voice & Dictation").fontWeight(.semibold)
+      Picker("Voice", selection: $session.geminiVoice) {
+        ForEach(Gemini.voices, id: \.self) { voice in
+          Text(voice).tag(voice)
+        }
+      }
+      Picker("Dictation", selection: $session.dictationEngine) {
+        ForEach(DictationEngine.allCases) { engine in
+          Text(dictationLabel(engine)).tag(engine)
+        }
+      }
+      Toggle("Smart punctuation & filler cleanup", isOn: $session.dictationSmartMode)
+      Toggle("Speak replies", isOn: $session.speakReplies)
+      Text("⌥⇧D Dictate anywhere · ⌥⇧T Live Talk · ⌥⇧Space Open Zip")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+    .controlSize(.small)
   }
   @ViewBuilder private var fireworks: some View {
     Picker("Model", selection: $model) {

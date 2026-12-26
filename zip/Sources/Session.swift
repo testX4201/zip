@@ -158,6 +158,33 @@ enum Compose {
   @Published var speakReplies: Bool = ZipPreferences.bool("dev.zip.speakReplies", false) {
     didSet { ZipPreferences.store.set(speakReplies, forKey: "dev.zip.speakReplies") }
   }
+  @Published var geminiVoice: String = {
+    if let saved = ZipPreferences.store.string(forKey: "zip.geminiVoice"),
+      Gemini.voices.contains(saved)
+    {
+      return saved
+    }
+    return "Kore"
+  }()
+  {
+    didSet {
+      let valid = Gemini.voices.contains(geminiVoice) ? geminiVoice : "Kore"
+      if geminiVoice != valid {
+        geminiVoice = valid
+        return
+      }
+      ZipPreferences.store.set(valid, forKey: "zip.geminiVoice")
+    }
+  }
+  @Published var dictationEngine: DictationEngine =
+    DictationEngine(
+      rawValue: ZipPreferences.store.string(forKey: "zip.dictationEngine") ?? "") ?? .auto
+  {
+    didSet { ZipPreferences.store.set(dictationEngine.rawValue, forKey: "zip.dictationEngine") }
+  }
+  @Published var dictationSmartMode: Bool = ZipPreferences.bool("zip.dictationSmartMode", true) {
+    didSet { ZipPreferences.store.set(dictationSmartMode, forKey: "zip.dictationSmartMode") }
+  }
   @Published var isConnected = false
   @Published var prefs = false {
     didSet { if prefs { talk.end() } else { pastedKey = nil } }
@@ -194,6 +221,10 @@ enum Compose {
   @Published var permissionIssue: PermissionIssue? = nil
   @Published var working = false
   @Published var listening = false
+  @Published var globalDictating = false
+  @Published var globalDictationText = ""
+  var showGlobalDictationHUD: ((Bool) -> Void)?
+  var dictationStopCuePlayed = false
   @Published var choosing = false
   @Published var point: LabelBox?
   @Published var approval: Approval?
@@ -313,7 +344,10 @@ enum Compose {
       if self.captionsEnabled, !value.isEmpty, self.window?.isVisible != true {
         self.captions.show(value, timingMs: reply.first, persistent: false)
       }
-      if self.speakReplies, !value.isEmpty { self.speaker.speak(value) }
+      if self.speakReplies, !value.isEmpty {
+        self.speaker.speak(
+          value, geminiKey: self.hasGemini ? Vault.gemini.read() : nil, voice: self.geminiVoice)
+      }
       self.focusTick += 1
     }
     picker.onSelect = { [weak self] filter in
@@ -508,8 +542,10 @@ enum Compose {
     task = nil
     working = false
     choosing = false
+    if globalDictating { cancelGlobalDictation() }
     voice.stop()
     listening = false
+    dictationStopCuePlayed = false
     stream = ""
     current = ""
     guide.dismiss()
@@ -657,16 +693,83 @@ enum Compose {
       }
     }
   }
+  func dictationVocabulary() -> [String] {
+    var terms: [String] = []
+    var seen = Set<String>()
+    func consider(_ raw: String?) {
+      guard let raw else { return }
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard trimmed.count >= 2, trimmed.count <= 40 else { return }
+      guard !KeyOwner.appears(in: trimmed), KeyOwner.of(trimmed) == nil else { return }
+      if !key.isEmpty && trimmed.contains(key) { return }
+      let secretMarkers = ["AIza", "fw_", "sk-", "ghp_", "AQ."]
+      if secretMarkers.contains(where: { trimmed.contains($0) }) { return }
+      let folded = trimmed.lowercased()
+      guard seen.insert(folded).inserted else { return }
+      terms.append(trimmed)
+    }
+    consider("Zip")
+    if let front = NSWorkspace.shared.frontmostApplication,
+      front.processIdentifier != ProcessInfo.processInfo.processIdentifier
+    {
+      consider(front.localizedName)
+    } else if let pid = preferredCapturePID,
+      let app = NSRunningApplication(processIdentifier: pid)
+    {
+      consider(app.localizedName)
+    }
+    consider(photo?.name)
+    let ownPID = ProcessInfo.processInfo.processIdentifier
+    if let rows = CGWindowListCopyWindowInfo(
+      [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [Packet]
+    {
+      for row in rows {
+        if terms.count >= 30 { break }
+        guard (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+          let pid = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+          pid != ownPID
+        else { continue }
+        consider(row[kCGWindowOwnerName as String] as? String)
+        if let title = row[kCGWindowName as String] as? String, !title.isEmpty {
+          let parts =
+            title
+            .replacingOccurrences(of: " — ", with: "\n")
+            .replacingOccurrences(of: " - ", with: "\n")
+            .replacingOccurrences(of: " | ", with: "\n")
+            .split(separator: "\n")
+          for part in parts {
+            if terms.count >= 30 { break }
+            consider(String(part))
+          }
+        }
+      }
+    }
+    return terms
+  }
+  func cancelGlobalDictation() {
+    guard globalDictating else { return }
+    globalDictating = false
+    globalDictationText = ""
+    voiceLevel = 0
+    voice.stop()
+    showGlobalDictationHUD?(false)
+  }
   func endDictation() {
     voice.stop()
     listening = false
+    dictationStopCuePlayed = false
     if intent == .ask { liveEdit(finishedSpeech: true) }
   }
   func dictate() {
+    if globalDictating { cancelGlobalDictation() }
     talk.end()
     speaker.stop()
     if listening {
-      endDictation()
+      if !dictationStopCuePlayed {
+        dictationStopCuePlayed = true
+        SoundCue.playStop()
+      }
+      voice.flushAndFinish()
       return
     }
     if !live.waiting && live.active {
@@ -676,25 +779,122 @@ enum Compose {
     failure = ""
     info = ""
     listening = true
+    dictationStopCuePlayed = false
+    SoundCue.playStart()
+    let gKey = hasGemini ? Vault.gemini.read() : nil
+    let selectedEngine = dictationEngine
+    let smart = dictationSmartMode
+    let vocab = dictationVocabulary()
     Task {
       do {
         try await voice.listen(
-          onChange: { [weak self] words in self?.input = prefix + words },
+          geminiKey: gKey,
+          engine: selectedEngine,
+          smartMode: smart,
+          vocabulary: vocab,
+          onChange: { [weak self] words in
+            guard let self, self.listening else { return }
+            self.input = prefix + words
+          },
           onLevel: { [weak self] level in self?.voiceLevel = level },
           finish: { [weak self] msg in
-            self?.voiceLevel = 0
+            guard let self else { return }
+            self.voiceLevel = 0
+            guard self.listening else { return }
+            if !self.dictationStopCuePlayed {
+              self.dictationStopCuePlayed = true
+              SoundCue.playStop()
+            }
             if let msg {
-              self?.listening = false
-              self?.info = msg
+              self.listening = false
+              self.dictationStopCuePlayed = false
+              self.info = msg
             } else {
-              self?.endDictation()
+              self.endDictation()
             }
           })
       } catch {
         voice.stop()
         listening = false
+        dictationStopCuePlayed = false
+        voiceLevel = 0
         failure =
           (error as? SightError)?.localizedDescription
+          ?? (error as? Gemini.Failure)?.localizedDescription
+          ?? SightError.unavailable.localizedDescription
+      }
+    }
+  }
+  func toggleGlobalDictation() {
+    if globalDictating {
+      voice.flushAndFinish()
+      return
+    }
+    speaker.stop()
+    if listening {
+      voice.stop()
+      listening = false
+      dictationStopCuePlayed = false
+      voiceLevel = 0
+    }
+    if talk.active { talk.end() }
+    globalDictating = true
+    globalDictationText = ""
+    voiceLevel = 0
+    showGlobalDictationHUD?(true)
+    SoundCue.playStart()
+    let gKey = hasGemini ? Vault.gemini.read() : nil
+    let selectedEngine = dictationEngine
+    let smart = dictationSmartMode
+    let vocab = dictationVocabulary()
+    Task {
+      do {
+        try await voice.listen(
+          geminiKey: gKey,
+          engine: selectedEngine,
+          smartMode: smart,
+          vocabulary: vocab,
+          silenceTimeout: 1.65,
+          autoStopOnSilence: true,
+          onChange: { [weak self] words in
+            guard let self, self.globalDictating else { return }
+            self.globalDictationText = words
+          },
+          onLevel: { [weak self] level in self?.voiceLevel = level },
+          finish: { [weak self] problem in
+            guard let self, self.globalDictating else { return }
+            let finalText = self.globalDictationText.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.globalDictating = false
+            self.globalDictationText = ""
+            self.voiceLevel = 0
+            self.showGlobalDictationHUD?(false)
+            SoundCue.playStop()
+            if let problem {
+              self.info = problem
+              return
+            }
+            guard !finalText.isEmpty else { return }
+            if KeyOwner.appears(in: finalText) || (!self.key.isEmpty && finalText.contains(self.key)) {
+              self.failure = "There’s an API key in your dictation, so Zip didn’t paste it."
+              return
+            }
+            Task { @MainActor [weak self] in
+              do {
+                try await ClipboardPaste.paste(finalText)
+              } catch {
+                self?.applyFailure(error)
+              }
+            }
+          })
+      } catch {
+        voice.stop()
+        globalDictating = false
+        globalDictationText = ""
+        voiceLevel = 0
+        showGlobalDictationHUD?(false)
+        failure =
+          (error as? SightError)?.localizedDescription
+          ?? (error as? Gemini.Failure)?.localizedDescription
           ?? SightError.unavailable.localizedDescription
       }
     }
@@ -816,7 +1016,10 @@ enum Compose {
         if self.captionsEnabled, !value.isEmpty, self.window?.isVisible != true {
           self.captions.show(value, timingMs: answer.first, persistent: false)
         }
-        if self.speakReplies, !value.isEmpty { self.speaker.speak(value) }
+        if self.speakReplies, !value.isEmpty {
+          self.speaker.speak(
+            value, geminiKey: self.hasGemini ? Vault.gemini.read() : nil, voice: self.geminiVoice)
+        }
         if turns.count > 20 { turns.removeFirst() }
       } catch {
         guard token == id else { return }

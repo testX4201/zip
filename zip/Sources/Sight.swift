@@ -8,6 +8,7 @@ import ImageIO
 import ScreenCaptureKit
 import Speech
 import SwiftUI
+import VideoToolbox
 import Vision
 
 struct LabelBox: Identifiable, Equatable, Sendable {
@@ -301,7 +302,8 @@ struct Snapshot: Identifiable {
   @MainActor static func take(_ filter: SCContentFilter) async throws -> Snapshot {
     let windows = filter.includedWindows
     guard windows.count == 1, let win = windows.first, let app = win.owningApplication,
-      app.processID != ProcessInfo.processInfo.processIdentifier
+      app.processID != ProcessInfo.processInfo.processIdentifier,
+      !PrivacyShield.isSensitiveApp(bundleID: app.bundleIdentifier, name: app.applicationName)
     else { throw SightError.window }
     var target = CaptureTarget(
       filter: filter, id: win.windowID, pid: app.processID, bounds: win.frame)
@@ -317,8 +319,12 @@ struct Snapshot: Identifiable {
     config.showsCursor = false
     config.ignoreShadowsSingleWindow = true
     config.capturesAudio = false
-    let image = try await SCScreenshotManager.captureImage(
+    let captured = try await SCScreenshotManager.captureImage(
       contentFilter: filter, configuration: config)
+    let secureRects = PrivacyShield.secureFieldRects(
+      pid: app.processID, displayBounds: target.bounds)
+    let image = PrivacyShield.maskRects(
+      secureRects, on: captured, displayBounds: target.bounds, roi: nil)
     let aligned =
       abs(area.width - target.bounds.width) < 3 && abs(area.height - target.bounds.height) < 3
     return Snapshot(
@@ -326,6 +332,12 @@ struct Snapshot: Identifiable {
   }
   @MainActor static func captureFrontWindow(pid: pid_t) async -> Snapshot? {
     if let deniedAt = screenCaptureDeniedAt, ProcessInfo.processInfo.systemUptime - deniedAt < 60 {
+      return nil
+    }
+    if let running = NSRunningApplication(processIdentifier: pid),
+      PrivacyShield.isSensitiveApp(
+        bundleID: running.bundleIdentifier ?? "", name: running.localizedName ?? "")
+    {
       return nil
     }
     guard CGPreflightScreenCaptureAccess(), pid != ProcessInfo.processInfo.processIdentifier,
@@ -367,7 +379,7 @@ struct Snapshot: Identifiable {
     return nil
   }
   @MainActor private static var cachedDisplay:
-    (id: CGDirectDisplayID, filter: SCContentFilter, at: Double)?
+    (id: CGDirectDisplayID, filter: SCContentFilter, at: Double, sensitivePIDs: Set<pid_t>)?
   @MainActor private static var screenCaptureDeniedAt: Double?
   @MainActor static func resetScreenCaptureBackoff() {
     screenCaptureDeniedAt = nil
@@ -399,7 +411,11 @@ struct Snapshot: Identifiable {
   ) {
     try ensureScreenRecordingAccess(interactive: interactive)
     let now = ProcessInfo.processInfo.systemUptime
-    if let cached = cachedDisplay, now - cached.at < 15, wanted == nil || cached.id == wanted {
+    let activeSensitive = PrivacyShield.activeSensitivePIDs()
+    if let cached = cachedDisplay, now - cached.at < 15,
+      cached.sensitivePIDs == activeSensitive,
+      wanted == nil || cached.id == wanted
+    {
       return (cached.id, cached.filter)
     }
     let content: SCShareableContent
@@ -415,12 +431,15 @@ struct Snapshot: Identifiable {
       let display = content.displays.first(where: { $0.displayID == wanted })
         ?? content.displays.first
     else { throw SightError.window }
+    let ownPID = ProcessInfo.processInfo.processIdentifier
     let excluded = content.applications.filter {
-      $0.processID == ProcessInfo.processInfo.processIdentifier
+      $0.processID == ownPID
+        || PrivacyShield.sensitiveBundleIDs.contains($0.bundleIdentifier)
+        || PrivacyShield.isSensitiveApp(bundleID: $0.bundleIdentifier, name: $0.applicationName)
     }
     let filter = SCContentFilter(
       display: display, excludingApplications: excluded, exceptingWindows: [])
-    cachedDisplay = (display.displayID, filter, now)
+    cachedDisplay = (display.displayID, filter, now, activeSensitive)
     return (display.displayID, filter)
   }
   @MainActor static func captureDisplay(
@@ -490,15 +509,30 @@ struct Snapshot: Identifiable {
     }
     config.showsCursor = false
     config.capturesAudio = false
-    let image = try await SCScreenshotManager.captureImage(
-      contentFilter: filter, configuration: config)
-    let outImage = grid ? withCoordinateGrid(image, roi: roi) : image
+    let capturedImage: CGImage
+    if roi == nil,
+      let ringImage = ScreenWatch.shared.latestFrame(forDisplay: displayID, maxAgeMs: 140),
+      ringImage.width >= Int(Double(config.width) * 0.85),
+      ringImage.width <= Int(Double(config.width) * 1.15)
+    {
+      capturedImage = ringImage
+    } else {
+      capturedImage = try await SCScreenshotManager.captureImage(
+        contentFilter: filter, configuration: config)
+    }
+    let secureRects =
+      frontPID > 0
+      ? PrivacyShield.secureFieldRects(pid: frontPID, displayBounds: displayRect)
+      : []
+    let maskedImage = PrivacyShield.maskRects(
+      secureRects, on: capturedImage, displayBounds: displayRect, roi: roi)
+    let outImage = grid ? withCoordinateGrid(maskedImage, roi: roi) : maskedImage
     return Snapshot(
       name: "Whole screen", jpeg: try jpegData(outImage, quality: quality),
       source: CaptureTarget(
-        filter: filter, id: 0, pid: frontPID, bounds: CGDisplayBounds(displayID),
+        filter: filter, id: 0, pid: frontPID, bounds: displayRect,
         isDisplay: true, displayID: displayID),
-      autoCaptured: false, rawImage: image)
+      autoCaptured: false, rawImage: maskedImage)
   }
   static let ocrQueue = DispatchQueue(label: "dev.zip.vision.ocr", qos: .userInitiated)
   static func read(_ cg: CGImage, fast: Bool = false, minHeight: Float = 0.003) throws -> [LabelBox] {
@@ -523,7 +557,8 @@ struct Snapshot: Identifiable {
       guard let top = obs.topCandidates(1).first, top.confidence > 0.25 else { continue }
       let r = obs.boundingBox
       let rect = CGRect(x: r.minX, y: 1 - r.maxY, width: r.width, height: r.height)
-      boxes.append(LabelBox(id: boxes.count + 1, text: String(top.string.prefix(96)), rect: rect))
+      let clean = PrivacyShield.redact(top.string)
+      boxes.append(LabelBox(id: boxes.count + 1, text: String(clean.prefix(96)), rect: rect))
       if boxes.count >= 200 { break }
     }
     guard !boxes.isEmpty else { throw SightError.noText }
@@ -1546,6 +1581,69 @@ enum NativePointer {
     return false
   }
 
+  private static let genericControlWords: Set<String> = [
+    "the", "a", "an", "on", "in", "at", "to", "of", "for", "from", "by", "with", "and", "or",
+    "button", "click", "link", "icon", "press", "tap", "select", "choose", "open",
+    "field", "tab", "menu", "item", "control", "this", "that", "here", "there",
+  ]
+
+  private static let controlWordSynonyms: [String: Set<String>] = [
+    "close": ["x", "dismiss"],
+    "x": ["close", "dismiss"],
+    "dismiss": ["close", "x"],
+    "trash": ["delete", "remove", "bin"],
+    "bin": ["delete", "remove", "trash"],
+    "delete": ["trash", "bin", "remove"],
+    "remove": ["delete", "trash", "bin"],
+    "settings": ["preferences", "options", "gear"],
+    "preferences": ["settings", "options", "gear"],
+    "plus": ["add", "new", "create"],
+    "add": ["plus", "new", "create"],
+    "search": ["find", "magnifier"],
+    "find": ["search", "magnifier"],
+  ]
+
+  private static func meaningfulLabelTokens(_ raw: String) -> (tokens: Set<String>, compact: String) {
+    let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !low.isEmpty else { return ([], "") }
+    let parts = low
+      .split(whereSeparator: { !($0.isLetter || $0.isNumber) })
+      .map(String.init)
+      .filter { !$0.isEmpty && !genericControlWords.contains($0) }
+    var tokens = Set(parts)
+    for chunk in low.split(whereSeparator: \.isWhitespace) where chunk.contains("-") {
+      let joined = chunk.filter { $0.isLetter || $0.isNumber }
+      if joined.count >= 3 && !genericControlWords.contains(joined) {
+        tokens.insert(joined)
+      }
+    }
+    return (tokens, parts.joined())
+  }
+
+  /// Returns true ONLY when both `expected` and `actual` are clear, non-generic control labels
+  /// sharing zero meaningful word, synonym, or substring overlap (e.g., "Save" vs "Delete").
+  static func labelsConflict(expected: String, actual: String) -> Bool {
+    let exp = meaningfulLabelTokens(expected)
+    let act = meaningfulLabelTokens(actual)
+    guard !exp.tokens.isEmpty, !act.tokens.isEmpty else { return false }
+    if !exp.compact.isEmpty && !act.compact.isEmpty && min(exp.compact.count, act.compact.count) >= 3
+    {
+      if exp.compact.contains(act.compact) || act.compact.contains(exp.compact) {
+        return false
+      }
+    }
+    for w in exp.tokens {
+      let expanded = controlWordSynonyms[w]?.union([w]) ?? [w]
+      for h in act.tokens {
+        if expanded.contains(h) { return false }
+        if min(w.count, h.count) >= 3 && (w.contains(h) || h.contains(w)) {
+          return false
+        }
+      }
+    }
+    return true
+  }
+
   /// Native AX-first single press for pure AppKit buttons/tabs/checkboxes (zero physical pointer movement).
   /// Skips AXWebArea so web & cross-origin widgets still receive genuine OS pointer events.
   static func tryNativeAXPress(pid: pid_t, at pt: CGPoint) -> Bool {
@@ -1802,6 +1900,18 @@ enum NativePointer {
           "results": results,
         ]
       }
+      if r["label_mismatch"] as? Bool == true {
+        return [
+          "ok": false,
+          "label_mismatch": true,
+          "expected": r["expected"] as? String ?? "",
+          "actual": r["actual"] as? String ?? "",
+          "actual_role": r["actual_role"] as? String ?? "",
+          "action": r["action"] as? String ?? act,
+          "count": idx,
+          "results": results,
+        ]
+      }
       if r["interrupted"] as? Bool == true {
         return ["ok": true, "interrupted": true, "count": idx, "results": results]
       }
@@ -1952,10 +2062,26 @@ enum NativePointer {
             (request["clicks"] as? NSNumber)?.intValue
               ?? (request["count"] as? NSNumber)?.intValue ?? 1))
       let intervalMs = max(25, min(500, (request["interval_ms"] as? NSNumber)?.intValue ?? 55))
+      let verifyLabel = (request["verify_label"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       var lastPt = resolvedPoints[0]
 
       for (pIdx, pt) in resolvedPoints.enumerated() {
         try source.verify(["screen_x": pt.x, "screen_y": pt.y])
+        if !verifyLabel.isEmpty,
+          action == "click" || action == "double_click" || action == "right_click",
+          let hit = WindowManager.axActionableLabel(at: pt),
+          labelsConflict(expected: verifyLabel, actual: hit.label)
+        {
+          return [
+            "ok": false,
+            "label_mismatch": true,
+            "expected": verifyLabel,
+            "actual": hit.label,
+            "actual_role": hit.role,
+            "action": action,
+          ]
+        }
         if burst {
           cursor.move(toGlobal: pt, kind: action, label: label, fast: true)
         } else {
@@ -2936,9 +3062,10 @@ enum ReflexEngine {
   }
 }
 
-/// Watches a thumbnail of the display while Zip uses the desktop. A step can then wait until the
-/// screen has reacted and gone quiet, instead of sleeping, and prove that it changed something.
-/// The stream stays open for the whole task: opening one costs more than most steps take.
+/// Watches the active display via a persistent zero-copy `SCStream` ring buffer (2 FPS idle,
+/// boosting to ~12 FPS while acting/settling), fused with a lightweight `AXObserver` change
+/// counter so screenshots materialize in ~2–5 ms and settling reacts immediately without fixed
+/// sleeps while filtering out continuous videos/spinners and blinking text carets.
 @MainActor final class ScreenWatch {
   static let shared = ScreenWatch()
   nonisolated static let gridX = 16
@@ -2946,8 +3073,17 @@ enum ReflexEngine {
   private nonisolated static let width = 320
   private nonisolated static let height = 180
   private var stream: SCStream?
+  private var streamConfig: SCStreamConfiguration?
   private var sink: Sink?
   private var displayID: CGDirectDisplayID?
+  private var highFPS = false
+  private var settleBoostDepth = 0
+  private var idleDropTask: Task<Void, Never>?
+  private var markedAXTick: UInt64 = 0
+  private let axTracker = AXMutationTracker()
+
+  /// Monotonically increasing count of accessibility mutations observed from frontmost apps.
+  var axMutationTick: UInt64 { axTracker.tick }
 
   /// Tiles where more than a stray pixel changed.
   nonisolated static func changedTiles(prev: [UInt8], cur: [UInt8], width w: Int, height h: Int)
@@ -2994,121 +3130,459 @@ enum ReflexEngine {
     return tiles.subtracting(masked)
   }
 
+  /// Detects tiny 1–2 adjacent-tile blinking text-cursor slivers oscillating cleanly between
+  /// empty frames and the same 1–2 tile footprint so blinking carets never delay settling.
+  nonisolated static func isCaretSliver(
+    _ tiles: Set<Int>, gridCols: Int, recent: [Set<Int>]
+  ) -> Bool {
+    guard !tiles.isEmpty, tiles.count <= 2, gridCols > 0, tiles.allSatisfy({ $0 >= 0 }) else {
+      return false
+    }
+    func areAdjacent(_ pair: Set<Int>) -> Bool {
+      guard pair.count == 2 else { return pair.count == 1 }
+      let arr = Array(pair)
+      let c0 = arr[0] % gridCols, r0 = arr[0] / gridCols
+      let c1 = arr[1] % gridCols, r1 = arr[1] / gridCols
+      return abs(c0 - c1) + abs(r0 - r1) == 1
+    }
+    guard areAdjacent(tiles) else { return false }
+
+    var sameHits = 0
+    var emptyHits = 0
+    for frame in recent.reversed() {
+      if frame.isEmpty {
+        emptyHits += 1
+        continue
+      }
+      guard frame.count <= 2, !frame.isDisjoint(with: tiles) else { break }
+      let combined = tiles.union(frame)
+      guard combined.count <= 2, areAdjacent(combined) else { break }
+      sameHits += 1
+    }
+    return emptyHits >= 1 && sameHits >= 1
+  }
+
+  /// Lightweight per-PID `AXObserver` change counter running on a dedicated background CFRunLoop.
+  private final class AXMutationTracker: @unchecked Sendable {
+    private static let notifications: [String] = [
+      kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
+      kAXMainWindowChangedNotification, kAXValueChangedNotification,
+      kAXCreatedNotification, kAXUIElementDestroyedNotification,
+      kAXWindowCreatedNotification, kAXTitleChangedNotification,
+      kAXMenuOpenedNotification, kAXMenuClosedNotification,
+      kAXLayoutChangedNotification, "AXExpandedChanged", "AXLoadComplete", "AXLayoutComplete",
+    ]
+    private struct Entry {
+      let observer: AXObserver
+      var lastUsed: Double
+    }
+    private let lock = NSLock()
+    private var entries: [pid_t: Entry] = [:]
+    private var runLoop: CFRunLoop?
+    private let ready = DispatchSemaphore(value: 0)
+    private var thread: Thread?
+    private var mutationCount: UInt64 = 0
+    private var lastAt: Double = -Double.infinity
+
+    var tick: UInt64 { lock.withLock { mutationCount } }
+    var lastMutationAt: Double { lock.withLock { lastAt } }
+
+    fileprivate func recordMutation() {
+      let now = ProcessInfo.processInfo.systemUptime
+      lock.withLock {
+        mutationCount &+= 1
+        lastAt = now
+      }
+    }
+
+    private func startThreadIfNeeded() -> CFRunLoop? {
+      lock.lock()
+      if let rl = runLoop {
+        lock.unlock()
+        return rl
+      }
+      if thread == nil {
+        let t = Thread { [weak self] in
+          guard let self else { return }
+          let rl = CFRunLoopGetCurrent()
+          self.lock.lock()
+          self.runLoop = rl
+          self.lock.unlock()
+          self.ready.signal()
+          let keepAlive = CFRunLoopTimerCreateWithHandler(
+            nil, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0
+          ) { _ in }
+          CFRunLoopAddTimer(rl, keepAlive, .defaultMode)
+          while true {
+            CFRunLoopRunInMode(.defaultMode, 1e9, false)
+          }
+        }
+        t.name = "dev.zip.watch.ax"
+        t.qualityOfService = .userInteractive
+        thread = t
+        lock.unlock()
+        t.start()
+      } else {
+        lock.unlock()
+      }
+      _ = ready.wait(timeout: .now() + 0.25)
+      return lock.withLock { runLoop }
+    }
+
+    func ensureObserving(pid: pid_t) {
+      guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier, AXIsProcessTrusted() else {
+        return
+      }
+      let now = ProcessInfo.processInfo.systemUptime
+      lock.lock()
+      if var existing = entries[pid] {
+        existing.lastUsed = now
+        entries[pid] = existing
+        lock.unlock()
+        return
+      }
+      lock.unlock()
+
+      guard let rl = startThreadIfNeeded() else { return }
+      var obs: AXObserver?
+      let callback: AXObserverCallback = { _, _, _, refcon in
+        guard let refcon else { return }
+        let tracker = Unmanaged<AXMutationTracker>.fromOpaque(refcon).takeUnretainedValue()
+        tracker.recordMutation()
+      }
+      guard AXObserverCreate(pid, callback, &obs) == .success, let obs else { return }
+      let app = AXUIElementCreateApplication(pid)
+      AXUIElementSetMessagingTimeout(app, 0.08)
+      let refcon = Unmanaged.passUnretained(self).toOpaque()
+      var registered = 0
+      for name in Self.notifications {
+        let err = AXObserverAddNotification(obs, app, name as CFString, refcon)
+        if err == .success || err == .notificationAlreadyRegistered { registered += 1 }
+        if err == .cannotComplete { break }
+      }
+      guard registered > 0 else { return }
+      CFRunLoopAddSource(rl, AXObserverGetRunLoopSource(obs), .defaultMode)
+      CFRunLoopWakeUp(rl)
+      lock.lock()
+      entries[pid] = Entry(observer: obs, lastUsed: now)
+      if entries.count > 4,
+        let oldest = entries.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key,
+        let removed = entries.removeValue(forKey: oldest)
+      {
+        CFRunLoopRemoveSource(rl, AXObserverGetRunLoopSource(removed.observer), .defaultMode)
+      }
+      lock.unlock()
+    }
+
+    func stopAll() {
+      lock.lock()
+      let old = entries
+      entries.removeAll()
+      let rl = runLoop
+      lock.unlock()
+      if let rl {
+        for entry in old.values {
+          CFRunLoopRemoveSource(rl, AXObserverGetRunLoopSource(entry.observer), .defaultMode)
+        }
+        CFRunLoopWakeUp(rl)
+      }
+    }
+  }
+
   private final class Sink: NSObject, SCStreamOutput, @unchecked Sendable {
     private let lock = NSLock()
+    let sensitivePIDs: Set<pid_t>
+    private var latestBuffer: CVPixelBuffer?
+    private var latestBufferAt = -Double.infinity
+    private var minValidFrameAt = -Double.infinity
     private var current: [UInt8]?
     private var base: [UInt8]?
     private var recent: [(at: Double, tiles: Set<Int>)] = []
     private var lastChange = -Double.infinity
+
+    init(sensitivePIDs: Set<pid_t>) {
+      self.sensitivePIDs = sensitivePIDs
+      super.init()
+    }
+
     var hasFrame: Bool { lock.withLock { current != nil } }
     var changedAt: Double { lock.withLock { lastChange } }
+
     func mark() { lock.withLock { base = current } }
+
+    func invalidateFrame() {
+      let now = ProcessInfo.processInfo.systemUptime
+      lock.withLock {
+        minValidFrameAt = max(minValidFrameAt, now)
+      }
+    }
+
+    func latestPixelBuffer(maxAgeMs: Int) -> CVPixelBuffer? {
+      let now = ProcessInfo.processInfo.systemUptime
+      return lock.withLock {
+        guard let pb = latestBuffer,
+          latestBufferAt >= minValidFrameAt,
+          (now - latestBufferAt) * 1000.0 <= Double(maxAgeMs)
+        else {
+          return nil
+        }
+        return pb
+      }
+    }
+
     func changedSinceMark() -> Bool? {
       lock.withLock {
         guard let base, let current else { return nil }
         let tiles = ScreenWatch.changedTiles(
           prev: base, cur: current, width: ScreenWatch.width, height: ScreenWatch.height)
-        return !ScreenWatch.withoutMotion(tiles, recent: recent.map(\.tiles)).isEmpty
+        let history = recent.map(\.tiles)
+        let filtered = ScreenWatch.withoutMotion(tiles, recent: history)
+        guard !filtered.isEmpty else { return false }
+        return !ScreenWatch.isCaretSliver(filtered, gridCols: ScreenWatch.gridX, recent: history)
       }
     }
+
     func stream(
       _ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
       of type: SCStreamOutputType
     ) {
-      // A still screen sends frames without a picture. Quiet is measured by the clock instead.
-      guard type == .screen, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+      guard type == .screen else { return }
+      let now = ProcessInfo.processInfo.systemUptime
+      let attachments =
+        CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+        as? [[SCStreamFrameInfo: Any]]
+      if let statusRaw = attachments?.first?[.status] as? Int,
+        let status = SCFrameStatus(rawValue: statusRaw)
+      {
+        switch status {
+        case .idle:
+          lock.withLock {
+            if latestBuffer != nil, now - minValidFrameAt >= 0.06 {
+              latestBufferAt = now
+            }
+            recent.append((now, Set<Int>()))
+            recent.removeAll { now - $0.at > 1.8 }
+          }
+          return
+        case .suspended, .stopped, .blank:
+          lock.withLock {
+            latestBuffer = nil
+            latestBufferAt = -Double.infinity
+          }
+          return
+        case .started:
+          return
+        case .complete:
+          break
+        @unknown default:
+          return
+        }
+      }
+      guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
       CVPixelBufferLockBaseAddress(pixels, .readOnly)
       defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
-      let w = CVPixelBufferGetWidth(pixels)
-      let h = CVPixelBufferGetHeight(pixels)
-      guard w == ScreenWatch.width, h == ScreenWatch.height,
+      let srcW = CVPixelBufferGetWidth(pixels)
+      let srcH = CVPixelBufferGetHeight(pixels)
+      let dstW = ScreenWatch.width
+      let dstH = ScreenWatch.height
+      guard srcW >= dstW, srcH >= dstH,
         let raw = CVPixelBufferGetBaseAddress(pixels)
       else { return }
       let bytes = raw.assumingMemoryBound(to: UInt8.self)
       let stride = CVPixelBufferGetBytesPerRow(pixels)
-      let next = [UInt8](unsafeUninitializedCapacity: w * h) { out, count in
-        for y in 0..<h {
-          let row = bytes + y * stride
-          for x in 0..<w { out[y * w + x] = row[x * 4 + 1] }  // green is close to brightness
+      // Downsample green-channel luma directly to 320x180 while retaining the full CVPixelBuffer zero-copy.
+      let next = [UInt8](unsafeUninitializedCapacity: dstW * dstH) { out, count in
+        for y in 0..<dstH {
+          let sy = (y * srcH) / dstH
+          let row = bytes + sy * stride
+          for x in 0..<dstW {
+            let sx = (x * srcW) / dstW
+            out[y * dstW + x] = row[sx * 4 + 1]
+          }
         }
-        count = w * h
+        count = dstW * dstH
       }
-      let now = ProcessInfo.processInfo.systemUptime
       lock.withLock {
+        latestBuffer = pixels
+        latestBufferAt = now
         defer { current = next }
         guard let current else { return }
-        let tiles = ScreenWatch.changedTiles(prev: current, cur: next, width: w, height: h)
+        let tiles = ScreenWatch.changedTiles(prev: current, cur: next, width: dstW, height: dstH)
+        if !tiles.isEmpty, let prev = recent.last, !prev.tiles.isEmpty, now - prev.at > 0.18 {
+          recent.append((now - 0.05, Set<Int>()))
+        }
+        let history = recent.map(\.tiles)
+        let filtered = ScreenWatch.withoutMotion(tiles, recent: history)
+        let isCaret = ScreenWatch.isCaretSliver(
+          filtered, gridCols: ScreenWatch.gridX, recent: history)
         recent.append((now, tiles))
-        recent.removeAll { now - $0.at > 1.2 }
-        if !ScreenWatch.withoutMotion(tiles, recent: recent.map(\.tiles)).isEmpty {
+        recent.removeAll { now - $0.at > 1.8 }
+        if !filtered.isEmpty && !isCaret {
           lastChange = now
         }
       }
     }
   }
 
-  private func start(_ target: CaptureTarget) async throws -> Sink {
-    if let sink, stream != nil, displayID == target.displayID { return sink }
+  /// Marks any previously buffered ring frame as pre-action so follow-up captures wait for a fresh
+  /// post-action compositor frame (or fall back seamlessly to `SCScreenshotManager`).
+  func invalidateLatestFrame() {
+    sink?.invalidateFrame()
+  }
+
+  /// Materializes a fresh full-resolution `CGImage` directly from the zero-copy `CVPixelBuffer` ring
+  /// (~2–5 ms) if the running stream matches `displayID`, has current sensitive-app exclusions, and
+  /// was confirmed fresh within `maxAgeMs`. Returns nil to fall back to `SCScreenshotManager`.
+  func latestFrame(forDisplay wantedID: CGDirectDisplayID, maxAgeMs: Int = 140) -> CGImage? {
+    guard stream != nil, displayID == wantedID, let sink else { return nil }
+    guard sink.sensitivePIDs == PrivacyShield.activeSensitivePIDs() else { return nil }
+    guard let pb = sink.latestPixelBuffer(maxAgeMs: maxAgeMs) else { return nil }
+    var cgOut: CGImage?
+    guard VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &cgOut) == noErr else {
+      return nil
+    }
+    return cgOut
+  }
+
+  private func applyFrameRate(high: Bool) async {
+    guard let stream, let config = streamConfig, high != highFPS else { return }
+    config.minimumFrameInterval = CMTime(value: 1, timescale: high ? 12 : 2)
+    highFPS = high
+    try? await stream.updateConfiguration(config)
+  }
+
+  private func scheduleIdleDrop(delayMs: Int = 400) {
+    idleDropTask?.cancel()
+    idleDropTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(delayMs))
+      guard let self, !Task.isCancelled, self.settleBoostDepth == 0 else { return }
+      await self.applyFrameRate(high: false)
+    }
+  }
+
+  private func start(_ target: CaptureTarget, highFPS wantHighFPS: Bool = false) async throws
+    -> Sink
+  {
+    let activeSensitive = PrivacyShield.activeSensitivePIDs()
+    if let sink, stream != nil,
+      (target.displayID == nil || displayID == target.displayID),
+      sink.sensitivePIDs == activeSensitive
+    {
+      if wantHighFPS {
+        idleDropTask?.cancel()
+        await applyFrameRate(high: true)
+      }
+      return sink
+    }
     stop()
     let (id, filter) = try await Snapshot.displayFilter(for: target.displayID)
+    let area = filter.contentRect.size
+    let aspect = max(area.width, area.height) / max(1, min(area.width, area.height))
+    let effMaxDim: CGFloat = aspect > 2.2 ? 2048 : 1440
+    let scale = min(effMaxDim / max(area.width, area.height), CGFloat(filter.pointPixelScale))
+    let streamW = max(Self.width, Int((area.width * scale).rounded())) & ~1
+    let streamH = max(Self.height, Int((area.height * scale).rounded())) & ~1
     let config = SCStreamConfiguration()
-    config.width = Self.width
-    config.height = Self.height
-    config.scalesToFit = false
+    config.width = max(Self.width, streamW)
+    config.height = max(Self.height, streamH)
+    config.scalesToFit = true
     config.pixelFormat = kCVPixelFormatType_32BGRA
-    config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+    config.minimumFrameInterval = CMTime(value: 1, timescale: wantHighFPS ? 12 : 2)
     config.queueDepth = 3
     config.showsCursor = false
     config.capturesAudio = false
-    let sink = Sink()
+    let sink = Sink(sensitivePIDs: activeSensitive)
     let stream = SCStream(filter: filter, configuration: config, delegate: nil)
     try stream.addStreamOutput(
-      sink, type: .screen, sampleHandlerQueue: DispatchQueue(label: "dev.zip.watch", qos: .userInitiated))
+      sink, type: .screen,
+      sampleHandlerQueue: DispatchQueue(label: "dev.zip.watch", qos: .userInitiated))
     try await stream.startCapture()
     self.stream = stream
+    self.streamConfig = config
     self.sink = sink
+    self.highFPS = wantHighFPS
     displayID = target.displayID ?? id
     for _ in 0..<25 where !sink.hasFrame { try await Task.sleep(for: .milliseconds(8)) }
     return sink
   }
+
   func stop() {
+    idleDropTask?.cancel()
+    idleDropTask = nil
+    settleBoostDepth = 0
+    highFPS = false
     if let stream { Task { try? await stream.stopCapture() } }
     stream = nil
+    streamConfig = nil
     sink = nil
+    displayID = nil
+    markedAXTick = 0
+    axTracker.stopAll()
   }
-  /// Remember the screen as it is before the next steps.
+
+  /// Remember the screen and frontmost AX state as they are before the next steps, boosting capture
+  /// to ~12 FPS so changes and follow-up captures stay fresh.
   func mark(_ target: CaptureTarget) async throws -> Bool {
-    let sink = try await start(target)
+    if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+      axTracker.ensureObserving(pid: frontPID)
+    }
+    let sink = try await start(target, highFPS: true)
     sink.mark()
+    markedAXTick = axTracker.tick
+    scheduleIdleDrop(delayMs: 2500)
     return sink.hasFrame
   }
+
   func settle(
     _ target: CaptureTarget, quietMs: Int, idleMs: Int, ceilingMs: Int, sinceMark: Bool,
     stopOnChange: Bool = false
   ) async throws -> Packet {
-    let sink = try await start(target)
+    settleBoostDepth += 1
+    idleDropTask?.cancel()
+    defer {
+      settleBoostDepth = max(0, settleBoostDepth - 1)
+      if settleBoostDepth == 0 { scheduleIdleDrop(delayMs: 400) }
+    }
+    if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+      axTracker.ensureObserving(pid: frontPID)
+    }
+    let sink = try await start(target, highFPS: true)
     let began = ProcessInfo.processInfo.systemUptime
+    let startAXTick = axTracker.tick
     let quiet = Double(max(40, min(1000, quietMs))) / 1000
     let idle = Double(max(60, min(1500, idleMs))) / 1000
     let ceiling = Double(max(120, min(4000, ceilingMs))) / 1000
     var result = "ceiling"
     while ProcessInfo.processInfo.systemUptime - began < ceiling {
       try await Task.sleep(for: .milliseconds(12))
-      if sinceMark && stopOnChange && sink.changedSinceMark() == true {
+      let axDelta = sinceMark ? (axTracker.tick &- markedAXTick) : (axTracker.tick &- startAXTick)
+      let axChanged = axDelta > 0
+      if sinceMark && stopOnChange && (sink.changedSinceMark() == true || axChanged) {
         result = "changed"
         break
       }
       let now = ProcessInfo.processInfo.systemUptime
-      let reacted = sink.changedAt > began - 0.35
-      if reacted ? now - max(sink.changedAt, began - 0.05) >= quiet : now - began >= idle {
+      let lastActivity = max(sink.changedAt, axTracker.lastMutationAt)
+      let reacted = lastActivity > began - 0.35 || axTracker.tick > startAXTick
+      if reacted ? now - max(lastActivity, began - 0.05) >= quiet : now - began >= idle {
         result = reacted ? "settled" : "idle"
         break
       }
     }
     var reply: Packet = [
-      "result": result, "ms": Int((ProcessInfo.processInfo.systemUptime - began) * 1000),
+      "result": result,
+      "ms": Int((ProcessInfo.processInfo.systemUptime - began) * 1000),
+      "ax_mutations": Int(axTracker.tick &- (sinceMark ? markedAXTick : startAXTick)),
     ]
-    if sinceMark, let changed = sink.changedSinceMark() { reply["changed_since_mark"] = changed }
+    if sinceMark {
+      let pxChanged = sink.changedSinceMark()
+      let axChanged = axTracker.tick > markedAXTick
+      if let pxChanged {
+        reply["changed_since_mark"] = pxChanged || axChanged
+      } else if axChanged {
+        reply["changed_since_mark"] = true
+      }
+    }
     return reply
   }
 }

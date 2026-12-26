@@ -7602,3 +7602,544 @@ test("Tier B Hybrid Fast-Fill integration via runJob: paste_here, transform_clip
     assert.notEqual(res.hybrid, true);
   }
 });
+
+test("Pre-click label_mismatch aborts cleanly, forces fresh screenshot, withholds done, and lets model recover", async () => {
+  const pointerPayloads = [];
+  let frameCount = 0;
+  let turn = 0;
+  let recoverySawMismatch = false;
+
+  const out = await runJob(
+    {
+      text: "Click Save in SettingsApp",
+      model: "live",
+      trust: "auto",
+      nativePointer: true,
+      target: { ...displayTarget, name: "SettingsApp" },
+      front: { pid: 91, name: "SettingsApp", bundle: "com.example.SettingsApp" },
+      dualBrain: false,
+      streamSteps: false,
+    },
+    {
+      front: () => ({ pid: 91, name: "SettingsApp", bundle: "com.example.SettingsApp" }),
+      focus: () => ({ window: "Settings", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: { listTabs: async () => [] },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op, arg) => {
+      if (op === "ax_controls") return [];
+      if (op === "frame") {
+        frameCount++;
+        return "data:image/jpeg;base64,ZmFrZQ==";
+      }
+      if (op === "ocr") return [];
+      if (op === "screen_mark") return true;
+      if (op === "pixel_settle") return { changed: true, changed_since_mark: true, settled: true };
+      if (op === "pointer") {
+        pointerPayloads.push(arg);
+        if (pointerPayloads.length === 1) {
+          return {
+            ok: false,
+            label_mismatch: true,
+            expected: "Save",
+            actual: "Delete",
+            actual_role: "AXButton",
+            action: "click",
+          };
+        }
+        return { ok: true, action: "click" };
+      }
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: "lm1",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [{ action: "click", x: 400, y: 300, label: "Save" }],
+                            done: "Saved!",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        const toolMsg = arg.body.messages.find((m) => m.role === "tool");
+        recoverySawMismatch = /label mismatch/i.test(String(toolMsg?.content || ""));
+        if (turn === 2) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: "lm2",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [{ action: "click", x: 520, y: 300, label: "Save" }],
+                            done: "Saved on correct button!",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(pointerPayloads.length, 2);
+  assert.equal(pointerPayloads[0].verify_label, "Save");
+  assert.equal(recoverySawMismatch, true, "Recovery turn must see pre-click label mismatch error");
+  assert.ok(frameCount >= 2, "Label mismatch must capture a fresh recovery frame");
+  assert.equal(out.text, "Saved on correct button!");
+});
+
+test("FinishGate blocks premature done on newly opened modal or zero-change mutating action", async () => {
+  // 1. Newly opened modal dialog in AX tree blocks premature done
+  let state = "open";
+  let turn = 0;
+  let sawModalGate = false;
+  const outModal = await runJob(
+    {
+      text: "Close the SettingsApp dialog",
+      model: "live",
+      trust: "auto",
+      nativePointer: true,
+      target: { ...displayTarget, name: "SettingsApp" },
+      front: { pid: 92, name: "SettingsApp", bundle: "com.example.SettingsApp" },
+      dualBrain: false,
+      streamSteps: false,
+    },
+    {
+      front: () => ({ pid: 92, name: "SettingsApp", bundle: "com.example.SettingsApp" }),
+      focus: () => ({ window: "Settings", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: { listTabs: async () => [] },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op, arg) => {
+      if (op === "ax_controls") {
+        if (state === "open") {
+          return [
+            { role: "button", name: "Apply", x: 200, y: 200 },
+            { role: "button", name: "Reset", x: 300, y: 200 },
+            { role: "button", name: "Help", x: 400, y: 200 },
+            { role: "button", name: "Done", x: 500, y: 200 },
+          ];
+        }
+        return [
+          { role: "dialog", name: "Save Changes?", x: 400, y: 300 },
+          { role: "button", name: "Save", x: 460, y: 360 },
+          { role: "button", name: "Discard", x: 360, y: 360 },
+          { role: "button", name: "Cancel", x: 260, y: 360 },
+        ];
+      }
+      if (op === "screen_mark") return true;
+      if (op === "pixel_settle") return { changed: true, changed_since_mark: true, settled: true };
+      if (op === "frame") return "data:image/jpeg;base64,ZmFrZQ==";
+      if (op === "ocr") return [];
+      if (op === "pointer") {
+        state = "modal";
+        return { ok: true, action: arg.action };
+      }
+      if (op === "inference") {
+        turn++;
+        if (turn === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: "fg1",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [{ action: "click", x: 500, y: 200 }],
+                            done: "All finished!",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        const toolMsg = arg.body.messages.find((m) => m.role === "tool");
+        const txt = String(toolMsg?.content || "");
+        sawModalGate = txt.includes("[FinishGate]") && txt.includes("Save Changes?") && txt.includes("[Receipt:");
+        return {
+          status: 200,
+          json: {
+            choices: [
+              { finish_reason: "stop", message: { role: "assistant", content: "Saw Save Changes modal and handled it." } },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(sawModalGate, true, "FinishGate must withhold done when unexpected modal appears");
+  assert.equal(outModal.text, "Saw Save Changes modal and handled it.");
+
+  // 2. Zero-change mutating action (changed_since_mark: false AND unchanged AX) blocks premature done
+  let turn2 = 0;
+  let sawUnchangedGate = false;
+  const staticAx = [
+    { role: "button", name: "Submit", x: 200, y: 200 },
+    { role: "button", name: "Clear", x: 300, y: 200 },
+    { role: "button", name: "Back", x: 400, y: 200 },
+    { role: "button", name: "Help", x: 500, y: 200 },
+  ];
+  const outZero = await runJob(
+    {
+      text: "Submit form in SettingsApp",
+      model: "live",
+      trust: "auto",
+      nativePointer: true,
+      target: { ...displayTarget, name: "SettingsApp" },
+      front: { pid: 93, name: "SettingsApp", bundle: "com.example.SettingsApp" },
+      dualBrain: false,
+      streamSteps: false,
+    },
+    {
+      front: () => ({ pid: 93, name: "SettingsApp", bundle: "com.example.SettingsApp" }),
+      focus: () => ({ window: "Settings", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: { listTabs: async () => [] },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op, arg) => {
+      if (op === "ax_controls") return staticAx;
+      if (op === "screen_mark") return true;
+      if (op === "pixel_settle") return { changed: false, changed_since_mark: false, settled: true };
+      if (op === "frame") return "data:image/jpeg;base64,ZmFrZQ==";
+      if (op === "ocr") return [];
+      if (op === "pointer") return { ok: true, action: arg.action };
+      if (op === "inference") {
+        turn2++;
+        if (turn2 === 1) {
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: "fg2",
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [{ action: "click", x: 200, y: 200 }],
+                            done: "Submitted!",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        const toolMsg = arg.body.messages.find((m) => m.role === "tool");
+        sawUnchangedGate = /\[FinishGate\].*Nothing on screen changed/i.test(String(toolMsg?.content || ""));
+        return {
+          status: 200,
+          json: {
+            choices: [
+              { finish_reason: "stop", message: { role: "assistant", content: "Retried after zero-change FinishGate." } },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(sawUnchangedGate, true, "FinishGate must withhold done on zero-change mutating action");
+  assert.equal(outZero.text, "Retried after zero-change FinishGate.");
+});
+
+test("Multi-step LoopBreaker cycle detection in runAutonomous warns and escalates reasoning effort", async () => {
+  let turn = 0;
+  let sawLoopBreakerWarning = false;
+  let escalatedEffort = null;
+
+  const out = await runJob(
+    {
+      text: "Fix layout in CanvasApp",
+      model: "live",
+      trust: "auto",
+      nativePointer: true,
+      target: { ...displayTarget, name: "CanvasApp" },
+      front: { pid: 94, name: "CanvasApp", bundle: "com.example.CanvasApp" },
+      dualBrain: false,
+      streamSteps: false,
+    },
+    {
+      front: () => ({ pid: 94, name: "CanvasApp", bundle: "com.example.CanvasApp" }),
+      focus: () => ({ window: "Canvas", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: { listTabs: async () => [] },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op, arg) => {
+      if (op === "ax_controls") return [];
+      if (op === "frame") return "data:image/jpeg;base64,ZmFrZQ==";
+      if (op === "ocr") return [];
+      if (op === "pixel_settle") return { changed: true, settled: true };
+      if (op === "pointer") return { ok: true, action: arg.action };
+      if (op === "inference") {
+        turn++;
+        // 2-step cycle A -> B -> A -> B with ±8px jitter
+        const cyclePts = [
+          { x: 200, y: 200 },
+          { x: 700, y: 200 },
+          { x: 207, y: 196 },
+          { x: 694, y: 205 },
+        ];
+        if (turn <= 4) {
+          const pt = cyclePts[turn - 1];
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: `lb_${turn}`,
+                        type: "function",
+                        function: {
+                          name: "desktop",
+                          arguments: JSON.stringify({
+                            steps: [{ action: "click", x: pt.x, y: pt.y }],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          };
+        }
+        // Turn 5: verify [LoopBreaker] warning arrived AND effort escalated to "high"
+        escalatedEffort = arg.body.reasoning_effort;
+        const toolMsgs = arg.body.messages.filter((m) => m.role === "tool");
+        sawLoopBreakerWarning = toolMsgs.some((m) =>
+          /\[LoopBreaker\].*2-step/i.test(String(m.content || "")),
+        );
+        return {
+          status: 200,
+          json: {
+            choices: [
+              { finish_reason: "stop", message: { role: "assistant", content: "Broke out of 2-step cycle." } },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(sawLoopBreakerWarning, true, "Must detect 2-step (state, action) cycle despite ±8px jitter");
+  assert.equal(escalatedEffort, "high", "LoopBreaker escalation must raise reasoning_effort via hadError");
+  assert.equal(out.text, "Broke out of 2-step cycle.");
+});
+
+test("Secret redaction scrubs API keys, SSNs, and Luhn cards from browser preview before inference while keeping image data URLs intact", async () => {
+  const sampleImage = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgc=";
+  let seenMessagesStr = "";
+  let seenImageUrl = "";
+
+  const out = await runJob(
+    {
+      text: "Check the screenshot and active page",
+      model: "live",
+      trust: "auto",
+      forceInitialFrame: true,
+      target: { ...displayTarget },
+      front: { pid: 95, name: "Google Chrome", bundle: "com.google.Chrome" },
+      dualBrain: false,
+      streamSteps: false,
+    },
+    {
+      front: () => ({ pid: 95, name: "Google Chrome", bundle: "com.google.Chrome" }),
+      focus: () => ({ window: "Dashboard", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: {
+        listTabs: async () => [
+          {
+            id: 1,
+            window: 1,
+            active: true,
+            title: "Secrets Dashboard",
+            url: "https://dashboard.example.com/settings",
+          },
+        ],
+        evalJs: async () =>
+          JSON.stringify({
+            title: "Settings fw_3Z9kLmNoPqRsTuVwXyZ012345",
+            url: "https://dashboard.example.com/settings",
+            text: "API Key: sk-proj-AbCdEfGhIjKlMnOpQrStUvWx1234 | GitHub: ghp_1234567890abcdefghij1234567890 | Card: 4111-1111-1111-1111 | Non-Luhn: 4111-1111-1111-1112 | SSN: 123-45-6789 | Total: $1,234.56",
+            inputs: [{ sel: "#k", label: "Key AIzaSyA1234567890abcdefghij1234567890" }],
+            buttons: [{ sel: "#s", label: "Save" }],
+          }),
+      },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op, arg) => {
+      if (op === "frame") return sampleImage;
+      if (op === "ocr") return [];
+      if (op === "inference") {
+        seenMessagesStr = JSON.stringify(arg.body.messages);
+        const u = arg.body.messages.find((m) => m.role === "user");
+        const imgPart = Array.isArray(u?.content)
+          ? u.content.find((p) => p.type === "image_url")
+          : null;
+        seenImageUrl = imgPart?.image_url?.url || "";
+        return {
+          status: 200,
+          json: {
+            choices: [
+              { finish_reason: "stop", message: { role: "assistant", content: "Checked safely." } },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+
+  assert.equal(out.text, "Checked safely.");
+  assert.ok(!seenMessagesStr.includes("fw_3Z9kLmNoPqRsTuVwXyZ012345"), "Must redact fw_ key");
+  assert.ok(!seenMessagesStr.includes("sk-proj-AbCdEfGhIjKlMnOpQrStUvWx1234"), "Must redact sk-proj key");
+  assert.ok(!seenMessagesStr.includes("ghp_1234567890abcdefghij1234567890"), "Must redact ghp_ key");
+  assert.ok(!seenMessagesStr.includes("AIzaSyA1234567890abcdefghij1234567890"), "Must redact AIza key");
+  assert.ok(!seenMessagesStr.includes("4111-1111-1111-1111"), "Must redact Luhn-valid card");
+  assert.ok(!seenMessagesStr.includes("123-45-6789"), "Must redact SSN");
+  assert.ok(seenMessagesStr.includes("[REDACTED]"), "Must include [REDACTED] markers");
+  assert.ok(seenMessagesStr.includes("4111-1111-1111-1112"), "Must preserve Luhn-invalid ID");
+  assert.ok(seenMessagesStr.includes("$1,234.56"), "Must preserve normal currency");
+  assert.equal(seenImageUrl, sampleImage, "Must never corrupt base64 image data URL");
+});
+
+test("Content-heavy native Mac apps (TextEdit/Mail/Finder) capture Turn-0 pixels for content tasks even with 4+ AX controls", async () => {
+  const ops = [];
+  const out = await runJob(
+    {
+      text: "Summarize the text in TextEdit",
+      model: "live",
+      trust: "auto",
+      nativePointer: true,
+      target: { ...displayTarget, name: "TextEdit" },
+      front: { pid: 96, name: "TextEdit", bundle: "com.apple.TextEdit" },
+      dualBrain: false,
+    },
+    {
+      front: () => ({ pid: 96, name: "TextEdit", bundle: "com.apple.TextEdit" }),
+      focus: () => ({ window: "Document.rtf", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      chrome: { listTabs: async () => [] },
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+    },
+    async (op) => {
+      ops.push(op);
+      if (op === "ax_controls") {
+        return [
+          { role: "button", name: "Bold", x: 100, y: 60 },
+          { role: "button", name: "Italic", x: 140, y: 60 },
+          { role: "button", name: "Underline", x: 180, y: 60 },
+          { role: "button", name: "Share", x: 860, y: 60 },
+        ];
+      }
+      if (op === "frame") return "data:image/jpeg;base64,ZmFrZQ==";
+      if (op === "ocr") return [];
+      if (op === "inference") {
+        return {
+          status: 200,
+          json: {
+            choices: [
+              { finish_reason: "stop", message: { role: "assistant", content: "Summary ready." } },
+            ],
+          },
+        };
+      }
+      return true;
+    },
+    new AbortController().signal,
+    new LocalCommands(),
+  );
+  assert.equal(out.text, "Summary ready.");
+  assert.ok(ops.includes("frame"), "Content task on TextEdit must capture Turn-0 screenshot even with 4+ AX controls");
+});

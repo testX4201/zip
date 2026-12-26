@@ -34,6 +34,14 @@ const {
   pickResult,
   readablePage,
 } = require("./search.cjs");
+const {
+  buildScreenReceipt,
+  evaluateFinishGate,
+  createLoopBreaker,
+  createGivenPointsTracker,
+  shouldSkipTurn0NativeScreenshot,
+  redactSecrets,
+} = require("./loop_intel.cjs");
 
 const execFileAsync = promisify(execFile);
 
@@ -5254,19 +5262,54 @@ function describePreview(page, target) {
           view && v.w_px > 10 && v.h_px > 10
             ? desktopBox(view, tb, { l: v.l, t: v.t, w: v.w_px, h: v.h_px })
             : { x: v.vx, y: v.vy, w: v.vw, h: v.vh },
-        ...(v.live_caption ? { live_caption: v.live_caption } : {}),
+        ...(v.live_caption
+          ? { live_caption: redactSecrets(String(v.live_caption)) }
+          : {}),
       };
     });
   }
-  const text = String(page.text || "");
+  const text = redactSecrets(String(page.text || ""));
+  const safeModals = page.modals?.length
+    ? page.modals.map((m) =>
+        m && typeof m === "object"
+          ? {
+              ...m,
+              ...(typeof m.text === "string"
+                ? { text: redactSecrets(m.text) }
+                : {}),
+              ...(Array.isArray(m.buttons)
+                ? {
+                    buttons: m.buttons.map((b) =>
+                      b && typeof b === "object" && typeof b.label === "string"
+                        ? { ...b, label: redactSecrets(b.label) }
+                        : b,
+                    ),
+                  }
+                : {}),
+            }
+          : typeof m === "string"
+            ? redactSecrets(m)
+            : m,
+      )
+    : null;
+  const safeInputs = (page.inputs || []).slice(0, 8).map((inp) =>
+    inp && typeof inp === "object" && typeof inp.label === "string"
+      ? { ...inp, label: redactSecrets(inp.label) }
+      : inp,
+  );
+  const safeButtons = (page.buttons || []).slice(0, 14).map((btn) =>
+    btn && typeof btn === "object" && typeof btn.label === "string"
+      ? { ...btn, label: redactSecrets(btn.label) }
+      : btn,
+  );
   return {
-    title: String(page.title || "").slice(0, 100),
-    url: String(page.url || "").slice(0, 160),
-    ...(page.modals?.length ? { modals: page.modals } : {}),
+    title: redactSecrets(String(page.title || "").slice(0, 100)),
+    url: redactSecrets(String(page.url || "").slice(0, 160)),
+    ...(safeModals ? { modals: safeModals } : {}),
     ...(media.length ? { media: media.join(", ") } : {}),
     ...(videos ? { videos } : {}),
-    inputs: (page.inputs || []).slice(0, 8),
-    buttons: (page.buttons || []).slice(0, 14),
+    inputs: safeInputs,
+    buttons: safeButtons,
     text:
       text.length > 2800
         ? text.slice(0, 1600) + "\n...\n" + text.slice(-1200)
@@ -5461,6 +5504,8 @@ async function runAutonomous(
   let measured = false;
   let lastFrameSpace = "display";
   let lastLiveFrame = null;
+  const givenPoints = createGivenPointsTracker();
+  let lastBrowserPreview = null;
 
   const frontApp = job.front || native.front?.() || null;
   const screenLocked =
@@ -5538,9 +5583,9 @@ async function runAutonomous(
     job.forceInitialFrame === true || needsInitialScreen(job.text);
   const inBrowser = !frontApp || isBrowserApp(frontApp, job.browsers);
   const canSee = target && !screenLocked;
-  // ZeroDive-inspired AX-Tree-First fast path: for native Mac apps whose prompt does NOT need pixels,
-  // read the Accessibility tree first (~20ms). If >= 4 actionable controls are exposed, skip the Turn-0
-  // screenshot & OCR completely (~800-1200ms latency saved, 0 vision tokens!).
+  // ZeroDive + Benson-inspired AX-Tree-First fast path: for native Mac apps whose prompt does NOT need pixels,
+  // read the Accessibility tree first (~20ms). On content-heavy Mac apps (TextEdit, Notes, Mail, Finder, etc.)
+  // only skip Turn-0 pixels when a single toolbar/control action matches an exposed AX control name.
   let earlyAxControls = [];
   let axFirstMode = false;
   if (
@@ -5553,10 +5598,13 @@ async function runAutonomous(
     !job.attachment
   ) {
     earlyAxControls = await readRichControls(72);
-    const actionableCount = earlyAxControls.filter(
-      (c) => String(c?.role || "").toLowerCase() !== "text",
-    ).length;
-    if (actionableCount >= 4) {
+    if (
+      shouldSkipTurn0NativeScreenshot({
+        frontApp,
+        prompt: job.text,
+        controls: earlyAxControls,
+      })
+    ) {
       axFirstMode = true;
     }
   }
@@ -5705,7 +5753,7 @@ async function runAutonomous(
     );
   }
   if (activeTabLine) {
-    ctxParts.push("Active tab (already selected):\n" + activeTabLine);
+    ctxParts.push("Active tab (already selected):\n" + redactSecrets(activeTabLine));
   }
   const activeAppName = frontApp?.name || target?.name || "";
   const appNoteLines = loadAppNotes(activeAppName);
@@ -5717,12 +5765,16 @@ async function runAutonomous(
   }
   if (Array.isArray(initialOcr) && initialOcr.length) {
     const rankedOcr = rankOcrLabels(initialOcr, job.text, 60);
+    if (target?.bounds && rankedOcr.length) {
+      givenPoints.record(rankedOcr, target.bounds);
+    }
     ctxParts.push(
       "Visible on-screen text (exact GLOBAL 0..1000 coordinates — trust these coordinates over eyeballing):\n" +
-        JSON.stringify(rankedOcr),
+        redactSecrets(JSON.stringify(rankedOcr)),
     );
   }
   if (activeTabPreview) {
+    lastBrowserPreview = activeTabPreview;
     ctxParts.push(
       "Active page (already read; act on it directly):\n" +
         JSON.stringify(describePreview(activeTabPreview, target)),
@@ -5736,6 +5788,9 @@ async function runAutonomous(
     const controls = earlyAxControls.length
       ? earlyAxControls
       : await readRichControls(64);
+    if (target?.bounds && controls.length) {
+      givenPoints.record(controls, target.bounds);
+    }
     if (initialSystemPopup || controls.length) {
       ctxParts.push(
         (initialSystemPopup
@@ -5743,7 +5798,9 @@ async function runAutonomous(
           : axFirstMode
             ? `Controls in ${frontApp.name} (AX-first mode — screenshot skipped for speed; click directly by name via desktop(click, text:"...") or 0..1000 coords; call vision(capture) only if you need pixels):`
             : `Controls in ${frontApp.name} (desktop coordinates):`) +
-          (controls.length ? `\n${JSON.stringify(controls.slice(0, 60))}` : ""),
+          (controls.length
+            ? `\n${redactSecrets(JSON.stringify(controls.slice(0, 60)))}`
+            : ""),
       );
     }
   }
@@ -5775,7 +5832,7 @@ async function runAutonomous(
     ctxParts.push(`Screen geometry: ${dispList}${winDesc}`);
   }
   if (tabsSummary) {
-    ctxParts.push("Open browser tabs:\n" + tabsSummary);
+    ctxParts.push("Open browser tabs:\n" + redactSecrets(tabsSummary));
   }
   const siteHints =
     job.model === "fixture" ? "" : matchingSiteHints(job.text, tabsSummary);
@@ -5869,6 +5926,11 @@ async function runAutonomous(
         }
         return next;
       });
+    }
+
+    // Rescale stale coordinates if the model copied a point from an older frame with different bounds.
+    if (target?.bounds?.width > 0 && target?.bounds?.height > 0) {
+      steps = steps.map((s) => givenPoints.rescaleIfStale(s, target.bounds));
     }
 
     // Collapse blind identical click-mashing bursts (3+ repeated clicks at the same spot in one batch).
@@ -6156,6 +6218,9 @@ async function runAutonomous(
           const foc =
             typeof native.focus === "function" ? native.focus() : null;
           const mapped = await readRichControls(60);
+          if (target?.bounds && mapped.length) {
+            givenPoints.record(mapped, target.bounds);
+          }
           done.push(
             JSON.stringify({
               app: front?.name || front?.bundle || target?.name || "unknown",
@@ -6310,6 +6375,11 @@ async function runAutonomous(
         }
         if (!target) throw Error("No screen target available.");
         const app = { id: target?.bundle || "", name: target?.name || "" };
+        const isClickAction =
+          a === "click" || a === "double_click" || a === "right_click";
+        const explicitVerifyLabel = isClickAction
+          ? String(s.verify_label || s.label || s.text || "").trim()
+          : "";
         // Live Accessibility click-by-name resolution (ZeroDive find() pattern): resolves even
         // menus/dialogs opened by an earlier step in the exact same batch!
         let resolvedControl = null;
@@ -6384,6 +6454,12 @@ async function runAutonomous(
             const stKind = cost(st, { item: null, app, platform: "darwin" });
             if (HIGH_RISK_COSTS.has(stKind)) break;
             const copy = { ...st, action: stAct };
+            const stVerifyLabel =
+              stAct === "click" ||
+              stAct === "double_click" ||
+              stAct === "right_click"
+                ? String(st?.verify_label || st?.label || st?.text || "").trim()
+                : "";
             if (
               (stAct.includes("click") || stAct === "scroll") &&
               copy.x == null &&
@@ -6405,6 +6481,7 @@ async function runAutonomous(
               );
             }
             copy.label = describeStep(copy, null);
+            if (stVerifyLabel) copy.verify_label = stVerifyLabel;
             runPayloads.push(copy);
             runNames.push(stAct);
             endIdx++;
@@ -6429,6 +6506,19 @@ async function runAutonomous(
               );
               lost.lockLost = true;
               throw lost;
+            }
+            if (burst?.label_mismatch === true) {
+              const ran = Math.max(0, Number(burst.count) || 0);
+              applied += ran;
+              needsFreshFrame = true;
+              const exp = burst.expected || "expected control";
+              const act = burst.actual || "another control";
+              const roleStr = burst.actual_role ? ` (${burst.actual_role})` : "";
+              const err = Error(
+                `Pre-click label mismatch mid-batch after ${ran} step(s): aborted click because the control at the cursor is "${act}"${roleStr}, not "${exp}". Re-inspect the fresh screenshot/AX tree before clicking again.`,
+              );
+              err.labelMismatch = true;
+              throw err;
             }
             if (burst?.focus_stolen === true) {
               const ran = Math.max(0, Number(burst.count) || 0);
@@ -6462,12 +6552,20 @@ async function runAutonomous(
             Object.assign(s, middle());
           }
           const stepLabel = describeStep(s, resolvedControl);
+          const verifyLabel = isClickAction
+            ? explicitVerifyLabel || String(resolvedControl?.name || "").trim()
+            : "";
           emit("progress", { text: stepLabel, step: applied + 1 });
           if (needsReview) {
             await review(s, resolvedControl);
           }
           await host("activate", { step: s, fast: true });
-          const payload = { ...s, action: a, label: stepLabel };
+          const payload = {
+            ...s,
+            action: a,
+            label: stepLabel,
+            ...(verifyLabel ? { verify_label: verifyLabel } : {}),
+          };
           if (a === "draw") {
             const db = resolveDrawBounds(target.bounds, s.canvas_roi);
             payload.strokes = s.strokes.flatMap((st) =>
@@ -6480,6 +6578,17 @@ async function runAutonomous(
             );
           }
           const acted = await host("pointer", payload);
+          if (acted?.label_mismatch === true) {
+            needsFreshFrame = true;
+            const exp = acted.expected || verifyLabel || "expected control";
+            const act = acted.actual || "another control";
+            const roleStr = acted.actual_role ? ` (${acted.actual_role})` : "";
+            const err = Error(
+              `Pre-click label mismatch: aborted ${a} because the control at the cursor is "${act}"${roleStr}, not "${exp}". Re-inspect the fresh screenshot/AX tree before clicking again.`,
+            );
+            err.labelMismatch = true;
+            throw err;
+          }
           if (acted?.focus_stolen === true) {
             needsFreshFrame = true;
             const by = acted.stolen_by || "another window";
@@ -7238,15 +7347,28 @@ async function runAutonomous(
           );
         }
         const lbl = loc.label || a.text || "Click";
-        await host("pointer", {
+        const browserVerifyLabel = String(a.label || a.text || "").trim();
+        const acted = await host("pointer", {
           action: "click",
           screen_x: loc.screen_x,
           screen_y: loc.screen_y,
           clicks: nClicks,
           label: lbl,
+          ...(browserVerifyLabel ? { verify_label: browserVerifyLabel } : {}),
           app: loc.browser || preferredBrowser || "Google Chrome",
           fast: true,
         });
+        if (acted?.label_mismatch === true) {
+          needsFreshFrame = true;
+          const exp = acted.expected || browserVerifyLabel || lbl;
+          const act = acted.actual || "another control";
+          const roleStr = acted.actual_role ? ` (${acted.actual_role})` : "";
+          const err = Error(
+            `Pre-click label mismatch: aborted click because the control at the cursor is "${act}"${roleStr}, not "${exp}". Re-inspect the page before clicking again.`,
+          );
+          err.labelMismatch = true;
+          throw err;
+        }
         applied++;
         measured = false;
         let after = null;
@@ -7452,6 +7574,7 @@ async function runAutonomous(
   let macroRecoveryLaunched = false;
   let errorStreak = 0;
   const recentToolSigs = [];
+  const loopBreaker = createLoopBreaker({ maxHistory: 16 });
   const NON_POLLING_TOOLS = new Set(["web_search", "shell", "reason"]);
 
   const LOOKUPS = new Set(["web_search", "reason", "vision", "shell"]);
@@ -7490,6 +7613,7 @@ async function runAutonomous(
     errorStreak = 0;
     hadError = false;
     recentToolSigs.length = 0;
+    loopBreaker.reset();
   };
 
   const recentClickPoints = [];
@@ -7850,7 +7974,11 @@ async function runAutonomous(
           `\n[Stream aborted early after step ${streamExec.abortError?.index ?? 0} failed — remaining unstreamed steps were cancelled.]`;
         needsFreshFrame = true;
       }
-      messages.push({ role: "tool", tool_call_id: synthId, content: abortOut });
+      messages.push({
+        role: "tool",
+        tool_call_id: synthId,
+        content: redactSecrets(abortOut),
+      });
       hadError = true;
       errorStreak += 1;
       if (needsFreshFrame && target) {
@@ -7965,8 +8093,23 @@ async function runAutonomous(
     messages.push(msg);
     needsFreshFrame = false;
     let preDesktopControls = [];
+    let postDesktopControls = null;
     let lastDesktopVisualOnly = false;
     const capturedInTurn = [];
+    const frontTurnStart = native.front?.() || frontApp;
+    const focusTurnStart =
+      typeof native.focus === "function" ? native.focus() : null;
+    const turnPreState = {
+      bundle: frontTurnStart?.bundle || "",
+      app: frontTurnStart?.name || target?.name || "",
+      window: focusTurnStart?.window || "",
+      url:
+        lastBrowserPreview?.url || lastVisitedUrl || activeTabObj?.url || "",
+      textSig: lastBrowserPreview?.text
+        ? String(lastBrowserPreview.text).slice(0, 120)
+        : "",
+      controlsSig: "",
+    };
 
     const executeOneToolCall = async (tc) => {
       check();
@@ -7980,6 +8123,7 @@ async function runAutonomous(
       let localRoi = null;
       let localOcr = "";
       let localErr = false;
+      let localLabelMismatch = false;
       if (!args || typeof args !== "object") {
         return {
           tc,
@@ -8002,6 +8146,9 @@ async function runAutonomous(
         if (name === "shell" && goals.some((g) => GAME_RX.test(g)))
           throw Error("The shell is off while playing. Use live.");
         if (name === "desktop") {
+          const frontBeforeDesk = native.front?.() || frontApp;
+          const inBrowserBefore =
+            !frontBeforeDesk || isBrowserApp(frontBeforeDesk, job.browsers);
           const isStreamMatched =
             streamExec &&
             tc === msg.tool_calls[0] &&
@@ -8011,13 +8158,11 @@ async function runAutonomous(
             streamExec.count <= args.steps.length;
           if (isStreamMatched) {
             preDesktopControls = streamedPreDesktopControls;
-          } else {
-            const frontBeforeDesk = native.front?.() || frontApp;
-            const inBrowserBefore =
-              !frontBeforeDesk || isBrowserApp(frontBeforeDesk, job.browsers);
-            if (!inBrowserBefore && !needsEyes(job.text)) {
-              preDesktopControls = await readRichControls(72);
-            }
+          } else if (!inBrowserBefore && (!needsEyes(job.text) || Boolean(closing))) {
+            preDesktopControls = await readRichControls(72);
+          }
+          if (preDesktopControls.length) {
+            turnPreState.controlsSig = controlsSignature(preDesktopControls);
           }
           if (
             Array.isArray(args.steps) &&
@@ -8069,13 +8214,43 @@ async function runAutonomous(
             args.no_screenshot === true && !closing
               ? null
               : await screenSettled(marked, Boolean(closing));
-          if (marked && settled?.changed_since_mark === false) {
-            localErr = true;
-            out +=
-              "\nNothing on screen changed, so `done` was not shown. Look at the new screenshot and correct the step.";
+          let desktopReceipt = null;
+          if (
+            !localErr &&
+            !inBrowserBefore &&
+            (preDesktopControls.length > 0 || Boolean(closing))
+          ) {
+            postDesktopControls = await readRichControls(72);
+            if (preDesktopControls.length > 0 || postDesktopControls.length > 0) {
+              desktopReceipt = buildScreenReceipt(
+                preDesktopControls,
+                postDesktopControls,
+              );
+              if (desktopReceipt.changed && desktopReceipt.summary) {
+                out += `\n[Receipt: ${desktopReceipt.summary}]`;
+              }
+            }
           }
-          if (args.no_screenshot === true) needsFreshFrame = false;
+          if (closing && !localErr) {
+            const gate = evaluateFinishGate({
+              closing,
+              steps: args.steps,
+              receipt: desktopReceipt,
+              settled,
+              frontBefore: frontBeforeDesk,
+              frontAfter: native.front?.() || null,
+              labelMismatch: localLabelMismatch,
+            });
+            if (!gate.allow) {
+              localErr = true;
+              needsFreshFrame = true;
+              out += `\n[FinishGate] ${gate.reason} \`done\` was withheld — inspect the screen and verify before finishing.`;
+            }
+          }
+          if (args.no_screenshot === true && !localErr) needsFreshFrame = false;
         } else if (name === "browser") {
+          const frontBeforeBrowser = native.front?.() || frontApp;
+          const preBrowserPreview = lastBrowserPreview;
           const steps = browserSteps(args).slice(0, 12);
           if (!steps.length) throw Error("browser needs steps[].");
           const isStreamMatched =
@@ -8163,6 +8338,7 @@ async function runAutonomous(
               if (signal.aborted || stepErr?.message === "Cancelled")
                 throw Error("Cancelled");
               if (stepErr?.lockLost) throw stepErr;
+              if (stepErr?.labelMismatch) localLabelMismatch = true;
               problem = stepErr?.message || String(stepErr);
             }
             if (problem) {
@@ -8220,6 +8396,58 @@ async function runAutonomous(
                   : JSON.stringify(results[0].result)
               : JSON.stringify({ batch: results });
           if (page) out += `\nPage now: ${JSON.stringify(page)}`;
+          if (!localErr) {
+            const lastResObj = results.at(-1)?.result;
+            let postBrowserPreview =
+              lastResObj && typeof lastResObj === "object"
+                ? lastResObj.preview && typeof lastResObj.preview === "object"
+                  ? lastResObj.preview
+                  : lastResObj.modals ||
+                      lastResObj.buttons ||
+                      lastResObj.inputs ||
+                      (lastResObj.url && lastResObj.text != null)
+                    ? lastResObj
+                    : null
+                : null;
+            if (!postBrowserPreview && closing) {
+              postBrowserPreview =
+                typeof chrome.preview === "function"
+                  ? await chrome.preview().catch(() => null)
+                  : canPrefetchActive
+                    ? await readPreview().catch(() => null)
+                    : null;
+            }
+            let browserReceipt = null;
+            if (postBrowserPreview && typeof postBrowserPreview === "object") {
+              browserReceipt = buildScreenReceipt(
+                preBrowserPreview || {},
+                postBrowserPreview,
+              );
+              lastBrowserPreview = postBrowserPreview;
+              if (
+                browserReceipt.changed &&
+                browserReceipt.summary &&
+                (preBrowserPreview || browserReceipt.modalOpened)
+              ) {
+                out += `\n[Receipt: ${browserReceipt.summary}]`;
+              }
+            }
+            if (closing) {
+              const gate = evaluateFinishGate({
+                closing,
+                steps,
+                receipt: browserReceipt,
+                settled: null,
+                frontBefore: frontBeforeBrowser,
+                frontAfter: native.front?.() || null,
+                labelMismatch: localLabelMismatch,
+              });
+              if (!gate.allow) {
+                localErr = true;
+                out += `\n[FinishGate] ${gate.reason} \`done\` was withheld — inspect the page/dialog before finishing.`;
+              }
+            }
+          }
         } else if (name === "shell") {
           const cmd = String(args.command || "").trim();
           if (!cmd) throw Error("Empty shell command.");
@@ -8441,8 +8669,14 @@ async function runAutonomous(
                       )
                     : null;
                 const ranked = rankOcrLabels(roiLabels, goals.join(" "), 45);
+                if (target?.bounds) {
+                  givenPoints.record(
+                    ranked.length ? ranked : roiObj,
+                    target.bounds,
+                  );
+                }
                 if (ranked.length) {
-                  localOcr = `ROI text (exact GLOBAL 0..1000 coordinates — click these directly): ${JSON.stringify(ranked)}\n`;
+                  localOcr = `ROI text (exact GLOBAL 0..1000 coordinates — click these directly): ${redactSecrets(JSON.stringify(ranked))}\n`;
                 }
                 out = `Captured zoomed ROI covering GLOBAL desktop x=${Math.round(roiObj.x)}..${Math.round(roiObj.x + roiObj.w)}, y=${Math.round(roiObj.y)}..${Math.round(roiObj.y + roiObj.h)}. Pass GLOBAL coordinates (from the yellow grid ticks or ROI text) to desktop(click), NEVER crop-local 0..1000.${ranked.length ? ` Found ${ranked.length} text labels.` : ""}`;
               } else {
@@ -8722,6 +8956,7 @@ async function runAutonomous(
         // The chosen window is gone: stop the run instead of telling the
         // model and letting it try again elsewhere.
         if (err?.lockLost) throw err;
+        if (err?.labelMismatch) localLabelMismatch = true;
         localErr = true;
         out = "ERROR: " + (err?.message || String(err));
       }
@@ -8934,6 +9169,28 @@ async function runAutonomous(
         consecutiveEvalJs = 0;
       }
       if (r.err) hadError = true;
+      if (toolName && toolName !== "memory" && toolName !== "caption") {
+        let parsedForLoop = null;
+        try {
+          parsedForLoop = JSON.parse(r.tc.function?.arguments || "{}");
+        } catch {}
+        const lb = loopBreaker.record({
+          state: turnPreState,
+          tool: toolName,
+          args: parsedForLoop,
+          steps:
+            toolName === "browser" && parsedForLoop
+              ? browserSteps(parsedForLoop)
+              : Array.isArray(parsedForLoop?.steps)
+                ? parsedForLoop.steps
+                : undefined,
+          failed: Boolean(r.err),
+        });
+        if (lb.cycleLen > 0 && lb.warning) {
+          toolContent += "\n" + lb.warning;
+          if (lb.escalate) hadError = true;
+        }
+      }
       if (r.captured) {
         const imgs = [r.captured].flat();
         for (const url of imgs) {
@@ -8943,7 +9200,7 @@ async function runAutonomous(
       messages.push({
         role: "tool",
         tool_call_id: r.tc.id,
-        content: toolContent,
+        content: redactSecrets(toolContent),
       });
     }
 
@@ -8987,12 +9244,13 @@ async function runAutonomous(
         const snap = native.controls?.();
         if (Array.isArray(snap)) popControls = snap.slice(0, 20);
       } catch {}
-      systemPopupNote =
+      systemPopupNote = redactSecrets(
         `[macOS system popup/dialog detected on screen: ${frontAfter.name || frontAfter.bundle}]` +
-        (popControls.length
-          ? ` Controls: ${JSON.stringify(popControls)}.`
-          : "") +
-        " Inspect the screenshot & controls; handle benign app dialogs directly, or pause and ask the user to approve if this is a macOS security/TCC/Keychain/permission prompt.\n";
+          (popControls.length
+            ? ` Controls: ${JSON.stringify(popControls)}.`
+            : "") +
+          " Inspect the screenshot & controls; handle benign app dialogs directly, or pause and ask the user to approve if this is a macOS security/TCC/Keychain/permission prompt.\n",
+      );
       if (!capturedInTurn.length) needsFreshFrame = true;
     }
 
@@ -9053,7 +9311,12 @@ async function runAutonomous(
         !lastDesktopVisualOnly &&
         preDesktopControls.length >= 4
       ) {
-        const postControls = await readRichControls(72);
+        const postControls = Array.isArray(postDesktopControls)
+          ? postDesktopControls
+          : await readRichControls(72);
+        if (target?.bounds && postControls.length) {
+          givenPoints.record(postControls, target.bounds);
+        }
         const postActionable = postControls.filter(
           (c) => String(c?.role || "").toLowerCase() !== "text",
         ).length;
@@ -9064,7 +9327,9 @@ async function runAutonomous(
           const delta = diffControls(preDesktopControls, postControls);
           messages.push({
             role: "user",
-            content: `[AX verified change: ${delta}]\nControls in ${frontNowPost?.name || activeAppName} (screenshot skipped — click directly by name via desktop(click, text:"...") or 0..1000 coords; call vision(capture) if you need pixels):\n${JSON.stringify(postControls.slice(0, 60))}`,
+            content: redactSecrets(
+              `[AX verified change: ${delta}]\nControls in ${frontNowPost?.name || activeAppName} (screenshot skipped — click directly by name via desktop(click, text:"...") or 0..1000 coords; call vision(capture) if you need pixels):\n${JSON.stringify(postControls.slice(0, 60))}`,
+            ),
           });
           handledByAx = true;
         }
@@ -9086,8 +9351,11 @@ async function runAutonomous(
               () => null,
             );
             const ranked = rankOcrLabels(labels, goals.join(" "), 50);
+            if (target?.bounds && ranked.length) {
+              givenPoints.record(ranked, target.bounds);
+            }
             if (ranked.length) {
-              ocrPrefix = `Visible on-screen text (exact GLOBAL 0..1000 coordinates — trust these over eyeballing): ${JSON.stringify(ranked)}\n`;
+              ocrPrefix = `Visible on-screen text (exact GLOBAL 0..1000 coordinates — trust these over eyeballing): ${redactSecrets(JSON.stringify(ranked))}\n`;
             }
           }
           show([fresh], systemPopupNote + ocrPrefix);

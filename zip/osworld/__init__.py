@@ -22,6 +22,14 @@ from .fast_path import (
     generate_fast_content,
     is_safe_fast_candidate,
 )
+from .loop_breaker import (
+    LoopBreaker,
+    LoopDetection,
+    evaluate_finish_gate,
+    redact_secrets,
+    semantic_action_signature,
+    visual_state_key,
+)
 from .prompt import SYSTEM_PROMPT_LINUX_GUI, build_gui_tools
 from .vision import (
     ROI_NOTE_PREFIX,
@@ -40,6 +48,8 @@ __all__ = [
     "ActionCompilationError",
     "HostOCR",
     "KEYBOARD_KEYS",
+    "LoopBreaker",
+    "LoopDetection",
     "OCR_DIGEST_HEADER",
     "ROI_NOTE_PREFIX",
     "SCREEN_NOTE",
@@ -56,6 +66,7 @@ __all__ = [
     "count_active_images",
     "crop_roi_with_grid",
     "encode_full_frame",
+    "evaluate_finish_gate",
     "format_roi_note",
     "frame_diff_ratio",
     "generate_ai_fill_text",
@@ -66,4 +77,7 @@ __all__ = [
     "normalize_key",
     "parse_chord",
     "prune_old_images",
+    "redact_secrets",
+    "semantic_action_signature",
+    "visual_state_key",
 ]

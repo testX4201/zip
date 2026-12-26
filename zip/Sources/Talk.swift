@@ -24,6 +24,7 @@ final class LiveAudio: @unchecked Sendable {
     self.quiet = quiet
   }
   var running: Bool { engine.isRunning }
+  var engineObject: AVAudioEngine { engine }
   func start() throws {
     let input = engine.inputNode
     try? input.setVoiceProcessingEnabled(true)
@@ -38,10 +39,12 @@ final class LiveAudio: @unchecked Sendable {
         interleaved: false),
       let converter = AVAudioConverter(from: mono, to: wire)
     else { throw SightError.unavailable }
+    let outChannels = engine.outputNode.outputFormat(forBus: 0).channelCount
+    let channels = AVAudioChannelCount(max(1, min(2, Int(outChannels))))
     // Echo cancelling only starts when the speaker side runs at the microphone's rate.
     engine.connect(
       engine.mainMixerNode, to: engine.outputNode,
-      format: AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: 2))
+      format: AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: channels))
     engine.connect(player, to: engine.mainMixerNode, format: speech)
     input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
       self?.take(buffer, mono, converter)
@@ -54,6 +57,7 @@ final class LiveAudio: @unchecked Sendable {
     engine.inputNode.removeTap(onBus: 0)
     player.stop()
     engine.stop()
+    engine.reset()
   }
   private func take(_ buffer: AVAudioPCMBuffer, _ mono: AVAudioFormat, _ converter: AVAudioConverter) {
     let frames = buffer.frameLength
@@ -169,19 +173,25 @@ private final class Outlet: @unchecked Sendable {
   var active: Bool { phase != .off }
   /// Runs one request and returns what Gemini should know about it.
   var perform: ((_ name: String, _ args: Packet) async -> Packet)?
+  /// Cancels an in-flight tool call (e.g. `do_on_mac`) when Gemini sends `toolCallCancellation`.
+  var cancelTask: ((_ ids: [String]) -> Void)?
   /// The person is saying something, or has finished.
   var words: ((_ speaking: Bool) -> Void)?
   var busy: (() -> Bool)?
+  private(set) var activeTaskCallIDs: Set<String> = []
 
   private var token = UUID()
   private var audio: LiveAudio?
   private let outlet = Outlet()
   private var socket: URLSessionWebSocketTask?
   private var handle: String?
+  private var voiceName = "Kore"
+  private var cancelledCalls: Set<String> = []
   private var renew = false
   private var newTurn = true
   private var lastWords = 0.0
   private var watch: Task<Void, Never>?
+  private var audioRestartTask: Task<Void, Never>?
   private var restarts: NSObjectProtocol?
 
   static let instructions = """
@@ -216,7 +226,7 @@ private final class Outlet: @unchecked Sendable {
     }
     return f
   }
-  static func setup(_ handle: String?) -> Packet {
+  static func setup(_ handle: String?, voice: String = "Kore") -> Packet {
     let functions = [
       function(
         "do_on_mac", "Does something on the Mac or looks something up, and returns the result.",
@@ -230,7 +240,14 @@ private final class Outlet: @unchecked Sendable {
     return [
       "setup": [
         "model": "models/" + Gemini.model,
-        "generationConfig": ["responseModalities": ["AUDIO"]],
+        "generationConfig": [
+          "responseModalities": ["AUDIO"],
+          "speechConfig": [
+            "voiceConfig": [
+              "prebuiltVoiceConfig": ["voiceName": Gemini.validVoice(voice)]
+            ] as Packet
+          ] as Packet,
+        ] as Packet,
         "systemInstruction": ["parts": [["text": instructions]]],
         "inputAudioTranscription": Packet(), "outputAudioTranscription": Packet(),
         "realtimeInputConfig": ["automaticActivityDetection": ["silenceDurationMs": 420]],
@@ -241,7 +258,7 @@ private final class Outlet: @unchecked Sendable {
     ]
   }
 
-  func start(_ key: String) {
+  func start(_ key: String, voice: String = "Kore") {
     guard phase == .off else { return }
     token = UUID()
     phase = .connecting
@@ -249,6 +266,9 @@ private final class Outlet: @unchecked Sendable {
     heard = ""
     said = ""
     handle = nil
+    voiceName = Gemini.validVoice(voice)
+    activeTaskCallIDs.removeAll()
+    cancelledCalls.removeAll()
     let mine = token
     Task { await converse(key, mine) }
   }
@@ -261,10 +281,14 @@ private final class Outlet: @unchecked Sendable {
     socket?.cancel(with: .normalClosure, reason: nil)
     socket = nil
     watch?.cancel()
+    audioRestartTask?.cancel()
+    audioRestartTask = nil
     if let restarts { NotificationCenter.default.removeObserver(restarts) }
     restarts = nil
     audio?.stop()
     audio = nil
+    activeTaskCallIDs.removeAll()
+    cancelledCalls.removeAll()
     level = 0
     speaking = false
     words?(false)
@@ -285,7 +309,7 @@ private final class Outlet: @unchecked Sendable {
       socket = link
       renew = false
       do {
-        try await link.send(.string(Self.json(Self.setup(handle))))
+        try await link.send(.string(Self.json(Self.setup(handle, voice: voiceName))))
         while token == mine, !(renew && !speaking) {
           let m = try await Self.next(link)
           guard token == mine else { return }
@@ -313,6 +337,7 @@ private final class Outlet: @unchecked Sendable {
         tries += 1
         try? await Task.sleep(for: .milliseconds(250 * tries * tries))
       }
+      outlet.use(nil)
       link.cancel(with: .normalClosure, reason: nil)
     }
   }
@@ -347,19 +372,33 @@ private final class Outlet: @unchecked Sendable {
       quiet: { [weak self] in Task { @MainActor in if self?.token == mine { self?.speaking = false } } })
     do { try next.start() } catch { throw SightError.unavailable }
     audio = next
-    guard restarts == nil else { return }
+    if let restarts { NotificationCenter.default.removeObserver(restarts) }
     // Plugging in headphones changes the device underneath and stops the engine.
     restarts = NotificationCenter.default.addObserver(
-      forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main
+      forName: .AVAudioEngineConfigurationChange, object: next.engineObject, queue: .main
     ) { [weak self] _ in
-      Task { @MainActor in
-        try? await Task.sleep(for: .milliseconds(350))
-        guard let self, self.token == mine, let old = self.audio, !old.running else { return }
-        old.stop()
-        self.audio = nil
-        self.speaking = false
-        do { try self.listen(mine) } catch {
-          self.end("Zip lost the microphone. Start talking again to reconnect.")
+      Task { @MainActor [weak self] in
+        guard let self, self.token == mine else { return }
+        self.audioRestartTask?.cancel()
+        self.audioRestartTask = Task { @MainActor [weak self] in
+          for delayMs in [150, 300, 600] {
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard let self, !Task.isCancelled, self.token == mine else { return }
+            if let old = self.audio, old.running { return }
+            self.audio?.stop()
+            self.audio = nil
+            self.speaking = false
+            do {
+              try self.listen(mine)
+              return
+            } catch {
+              continue
+            }
+          }
+          guard let self, !Task.isCancelled, self.token == mine else { return }
+          if self.audio?.running != true {
+            self.end("Zip lost the microphone. Start talking again to reconnect.")
+          }
         }
       }
     }
@@ -371,6 +410,12 @@ private final class Outlet: @unchecked Sendable {
       handle = next
     }
     if m["goAway"] != nil { renew = true }
+    if let cancelled = (m["toolCallCancellation"] as? Packet)?["ids"] as? [String],
+      !cancelled.isEmpty
+    {
+      cancelledCalls.formUnion(cancelled)
+      cancelTask?(cancelled)
+    }
     if let calls = (m["toolCall"] as? Packet)?["functionCalls"] as? [Packet] {
       words?(false)
       calls.forEach(answer)
@@ -409,10 +454,16 @@ private final class Outlet: @unchecked Sendable {
   }
   private func answer(_ call: Packet) {
     guard let name = call["name"] as? String else { return }
+    let callID = call["id"] as? String
     let mine = token
+    if name == "do_on_mac", let callID { activeTaskCallIDs.insert(callID) }
     Task { @MainActor in
+      defer {
+        if name == "do_on_mac", let callID { activeTaskCallIDs.remove(callID) }
+      }
       var reply = await perform?(name, call["args"] as? Packet ?? [:]) ?? ["error": "Not available."]
       guard token == mine else { return }
+      if let callID, cancelledCalls.remove(callID) != nil { return }
       let image = reply.removeValue(forKey: "image") as? String
       var result: Packet = ["name": name, "response": reply, "scheduling": "WHEN_IDLE"]
       if let id = call["id"] { result["id"] = id }
@@ -439,12 +490,20 @@ private final class Outlet: @unchecked Sendable {
 }
 
 extension Session {
-  /// One voice button: Gemini Live when a Google key is saved, dictation otherwise.
+  /// Dictation entry point (never hijacked into Gemini Live Talk when a Google key is saved).
   func toggleVoice() {
-    if talk.active || hasGemini {
-      toggleTalk()
-    } else {
-      dictate()
+    dictate()
+  }
+  /// Wires Talk callbacks onto this Session.
+  func attachTalk() {
+    talk.busy = { [weak self] in self?.working == true || self?.approval != nil }
+    talk.perform = { [weak self] name, args in await self?.spoken(name, args) ?? [:] }
+    talk.words = { [weak self] on in self?.hearing(on) }
+    talk.cancelTask = { [weak self] ids in
+      guard let self, self.working, !ids.isEmpty else { return }
+      if self.talk.activeTaskCallIDs.isEmpty || !self.talk.activeTaskCallIDs.isDisjoint(with: ids) {
+        self.stopEngine()
+      }
     }
   }
   /// Starts or ends a spoken conversation.
@@ -458,16 +517,15 @@ extension Session {
       prefs = true
       return
     }
+    if globalDictating { cancelGlobalDictation() }
     voice.stop()
     listening = false
     speaker.stop()
     live.clear()
     failure = ""
     info = ""
-    talk.busy = { [weak self] in self?.working == true || self?.approval != nil }
-    talk.perform = { [weak self] name, args in await self?.spoken(name, args) ?? [:] }
-    talk.words = { [weak self] on in self?.hearing(on) }
-    talk.start(secret)
+    attachTalk()
+    talk.start(secret, voice: geminiVoice)
   }
   /// A running task waits while the person speaks, so a correction arrives before the next step.
   private func hearing(_ on: Bool) {
@@ -506,6 +564,12 @@ extension Session {
       let route = try? await engine.inspect(task)
       let local = route?["kind"] as? String == "local"
       guard !working, talk.active else { return ["error": "Something else started first."] }
+      if !local && !isConnected {
+        return [
+          "error":
+            "Fireworks isn't connected yet. Open Zip Settings to add a Fireworks key for multi-step desktop control, or try a quick instant command."
+        ]
+      }
       recordPrompt(task)
       return await withCheckedContinuation { c in
         startEngine(task, kind: local ? "local" : "agent", action: route?["action"] as? String)

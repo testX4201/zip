@@ -33,23 +33,28 @@ struct WorkspaceIconButton: View {
   let icon: String
   let name: String
   var active: Bool = false
+  var tint: Color = zipAccent
   let action: () -> Void
   @State private var hovered = false
-  init(_ icon: String, _ name: String, active: Bool = false, _ action: @escaping () -> Void) {
+  init(
+    _ icon: String, _ name: String, active: Bool = false, tint: Color = zipAccent,
+    _ action: @escaping () -> Void
+  ) {
     self.icon = icon
     self.name = name
     self.active = active
+    self.tint = tint
     self.action = action
   }
   var body: some View {
     Button(action: action) {
       Image(systemName: icon)
         .font(.system(size: 13.5, weight: .medium))
-        .foregroundStyle(active ? zipAccent : .primary.opacity(hovered ? 0.96 : 0.72))
+        .foregroundStyle(active ? tint : .primary.opacity(hovered ? 0.96 : 0.72))
         .frame(width: 28, height: 28)
         .background(
           active
-            ? zipAccent.opacity(0.15)
+            ? tint.opacity(0.15)
             : .primary.opacity(hovered ? 0.10 : 0.045),
           in: Circle()
         )
@@ -402,13 +407,9 @@ struct Composer: View {
   @FocusState private var focused: Bool
   private var busy: Bool { s.working || live.committed || s.choosing }
   private var hasInput: Bool { !s.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-  private var voiceHelp: String {
-    if s.talk.active { return "End the conversation" }
-    if s.listening { return "Finish dictation" }
-    return s.hasGemini ? "Talk to Zip" : "Dictate on this Mac"
-  }
   var status: String {
-    if s.listening { return "Listening on this Mac" }
+    if s.listening { return "Dictating…" }
+    if s.talk.active { return s.talk.speaking ? "Zip is talking" : "Live Talk active" }
     if s.choosing { return "Choose a window" }
     if s.working || live.committed { return "Working" }
     if !s.route.isEmpty { return "Return to continue" }
@@ -432,7 +433,11 @@ struct Composer: View {
         Spacer()
         HStack(spacing: 6) {
           Circle()
-            .fill(s.listening ? Color.orange : s.isConnected ? Color.green : Color.secondary)
+            .fill(
+              s.listening
+                ? Color.red
+                : s.talk.active ? Color.orange : s.isConnected ? Color.green : Color.secondary
+            )
             .frame(width: 7, height: 7)
           Text(status)
             .font(.system(size: 12.5, weight: .medium))
@@ -499,10 +504,19 @@ struct Composer: View {
         }
         if !busy {
           WorkspaceIconButton(
-            s.talk.active ? "waveform" : s.listening ? "waveform.circle.fill" : "mic.fill",
-            voiceHelp,
-            active: s.talk.active || s.listening
-          ) { s.toggleVoice() }
+            "mic.fill",
+            s.listening ? "Finish dictation (⌥⇧D)" : "Dictate (⌥⇧D)",
+            active: s.listening,
+            tint: .red
+          ) { s.dictate() }
+        }
+        if s.hasGemini && (!busy || s.talk.active) {
+          WorkspaceIconButton(
+            "waveform",
+            s.talk.active ? "End Talk (⌥⇧T)" : "Talk to Zip (⌥⇧T)",
+            active: s.talk.active,
+            tint: .orange
+          ) { s.toggleTalk() }
         }
         if busy {
           Button {
@@ -601,6 +615,25 @@ struct WorkspaceView: View {
               ForEach(TrustMode.allCases) { m in Text(m.label).tag(m) }
             }
             Divider()
+            Button(
+              s.listening ? "Finish dictation (⌥⇧D)" : "Dictate (⌥⇧D)", systemImage: "mic.fill"
+            ) { s.dictate() }
+            if s.hasGemini {
+              Button(
+                s.talk.active ? "End Talk (⌥⇧T)" : "Talk to Zip (⌥⇧T)", systemImage: "waveform"
+              ) { s.toggleTalk() }
+            }
+            Toggle("Speak replies", isOn: $s.speakReplies)
+            Menu("Voice · \(s.geminiVoice)") {
+              ForEach(Gemini.voices, id: \.self) { voice in
+                Button {
+                  s.geminiVoice = voice
+                } label: {
+                  Label(voice, systemImage: voice == s.geminiVoice ? "checkmark" : "circle")
+                }
+              }
+            }
+            Divider()
             Menu("Permissions") {
               Text("Screen Recording: " + (access.screen ? "On" : "Off"))
               Text("Accessibility: " + (access.control ? "On" : "Off"))
@@ -650,6 +683,52 @@ struct WorkspaceView: View {
           .help("\(missing.title) — Reset & Open Settings")
           .accessibilityLabel("\(missing.title) — Reset & Open Settings")
         }
+        if s.hasGemini {
+          WorkspaceIconButton(
+            "waveform",
+            s.talk.active ? "End Talk (⌥⇧T)" : "Talk to Zip (⌥⇧T)",
+            active: s.talk.active,
+            tint: .orange
+          ) {
+            s.toggleTalk()
+          }
+        }
+        Menu {
+          Button(
+            s.listening ? "Finish dictation (⌥⇧D)" : "Dictate (⌥⇧D)", systemImage: "mic.fill"
+          ) { s.dictate() }
+          if s.hasGemini {
+            Button(
+              s.talk.active ? "End Talk (⌥⇧T)" : "Talk to Zip (⌥⇧T)", systemImage: "waveform"
+            ) { s.toggleTalk() }
+          }
+          Divider()
+          Toggle("Speak replies", isOn: $s.speakReplies)
+          Menu("Voice · \(s.geminiVoice)") {
+            ForEach(Gemini.voices, id: \.self) { voice in
+              Button {
+                s.geminiVoice = voice
+              } label: {
+                Label(voice, systemImage: voice == s.geminiVoice ? "checkmark" : "circle")
+              }
+            }
+          }
+        } label: {
+          Image(systemName: s.speakReplies ? "speaker.wave.2.fill" : "speaker.wave.1")
+            .font(.system(size: 13.5, weight: .medium))
+            .foregroundStyle(s.speakReplies ? zipAccent : .primary.opacity(0.72))
+            .frame(width: 28, height: 28)
+            .background(
+              s.speakReplies ? zipAccent.opacity(0.15) : .primary.opacity(0.045),
+              in: Circle()
+            )
+            .contentShape(Circle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Voice & spoken replies")
+        .accessibilityLabel("Voice & spoken replies")
         WorkspaceIconButton(
           s.pinned ? "pin.fill" : "pin",
           "Keep open when switching apps",
@@ -710,7 +789,7 @@ struct WorkspaceView: View {
             }
             .padding(.top, 4)
             if s.hotkey.enabled {
-              Text("⌥ ⇧ Space   ·   Show or stop Zip")
+              Text("⌥⇧Space Show Zip   ·   ⌥⇧D Dictate anywhere   ·   ⌥⇧T Live Talk")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.top, 4)

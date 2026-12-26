@@ -25,10 +25,13 @@ from osworld import (  # noqa: E402
     SYSTEM_PROMPT_LINUX_GUI,
     ActionCompilationError,
     HostOCR,
+    LoopBreaker,
+    LoopDetection,
     ZipOSWorldAgent,
     annotate_coordinate_grid,
     build_fast_content_steps,
     build_gui_tools,
+    changed_region_roi,
     classify_fast_path,
     compact_trajectory,
     compile_desktop_step,
@@ -36,6 +39,7 @@ from osworld import (  # noqa: E402
     count_active_images,
     crop_roi_with_grid,
     encode_full_frame,
+    evaluate_finish_gate,
     frame_diff_ratio,
     generate_ai_fill_text,
     generate_fast_content,
@@ -45,6 +49,9 @@ from osworld import (  # noqa: E402
     normalize_key,
     parse_chord,
     prune_old_images,
+    redact_secrets,
+    semantic_action_signature,
+    visual_state_key,
 )
 from osworld import run_multienv_zip as runner_mod  # noqa: E402
 
@@ -2682,6 +2689,405 @@ class TestFastPathAndCompoundPrimitives(unittest.TestCase):
             context="Greeting for team",
         )
         self.assertEqual(cleaned, "Hello team!")
+
+
+class TestLoopBreakerFinishGateCaretAndRedaction(unittest.TestCase):
+    def test_loop_breaker_1_2_3_4_step_cycles_with_jitter_and_no_false_positives(self) -> None:
+        # Coordinate quantization (±10px jitter maps to same 24-unit bucket) & chord normalization
+        sig_c1 = semantic_action_signature("desktop", {"steps": [{"action": "click", "x": 240, "y": 480}]})
+        sig_c2 = semantic_action_signature("desktop", {"steps": [{"action": "click", "x": 249, "y": 471}]})
+        sig_c_far = semantic_action_signature("desktop", {"steps": [{"action": "click", "x": 360, "y": 480}]})
+        self.assertEqual(sig_c1, sig_c2)
+        self.assertNotEqual(sig_c1, sig_c_far)
+
+        sig_k1 = semantic_action_signature("desktop", {"steps": [{"action": "press", "text": "Shift+Control+S"}]})
+        sig_k2 = semantic_action_signature("desktop", {"steps": [{"action": "press", "keys": ["primary", "shift", "s"]}]})
+        self.assertEqual(sig_k1, sig_k2)
+
+        # 1-step cycle: A -> A -> A with ±10px jitter (even crossing a 24-unit bucket boundary around 500!)
+        lb1 = LoopBreaker(window_size=18)
+        d1 = lb1.record("state_a", semantic_action_signature("desktop", {"steps": [{"action": "click", "x": 500, "y": 300}]}))
+        d2 = lb1.record("state_a", semantic_action_signature("desktop", {"steps": [{"action": "click", "x": 491, "y": 308}]}))
+        d3 = lb1.record("state_a", semantic_action_signature("desktop", {"steps": [{"action": "click", "x": 506, "y": 295}]}))
+        self.assertIsInstance(d3, LoopDetection)
+        self.assertEqual(d1.cycle_len, 0)
+        self.assertFalse(d1.should_escalate)
+        self.assertEqual(d2.cycle_len, 0)
+        self.assertEqual(d3.cycle_len, 1)
+        self.assertTrue(d3.should_escalate)
+        self.assertIn("[LoopBreaker]", d3.warning)
+
+        # 2-step cycle: A -> B -> A -> B (toggling tabs with ±10px click jitter)
+        lb2 = LoopBreaker(window_size=18)
+        seq2 = [
+            ("tab_a", {"steps": [{"action": "click", "x": 240, "y": 120}]}),
+            ("tab_b", {"steps": [{"action": "click", "x": 480, "y": 120}]}),
+            ("tab_a", {"steps": [{"action": "click", "x": 248, "y": 112}]}),
+            ("tab_b", {"steps": [{"action": "click", "x": 472, "y": 129}]}),
+        ]
+        res2 = [lb2.record(st, semantic_action_signature("desktop", a)) for st, a in seq2]
+        self.assertEqual([r.cycle_len for r in res2], [0, 0, 0, 2])
+        self.assertTrue(res2[-1].should_escalate)
+        self.assertIn("2-step", res2[-1].warning)
+
+        # 3-step cycle: A -> B -> C -> A -> B -> C
+        lb3 = LoopBreaker(window_size=18)
+        seq3 = [
+            ("sA", {"steps": [{"action": "click", "x": 120, "y": 240}]}),
+            ("sB", {"steps": [{"action": "press", "text": "tab"}]}),
+            ("sC", {"steps": [{"action": "press", "text": "esc"}]}),
+            ("sA", {"steps": [{"action": "click", "x": 128, "y": 234}]}),
+            ("sB", {"steps": [{"action": "press", "text": "Tab"}]}),
+            ("sC", {"steps": [{"action": "press", "text": "escape"}]}),
+        ]
+        res3 = [lb3.record(st, semantic_action_signature("desktop", a)) for st, a in seq3]
+        self.assertEqual([r.cycle_len for r in res3], [0, 0, 0, 0, 0, 3])
+        self.assertTrue(res3[-1].should_escalate)
+        self.assertIn("3-step", res3[-1].warning)
+
+        # 4-step cycle: A -> B -> C -> D -> A -> B -> C -> D
+        lb4 = LoopBreaker(window_size=18)
+        seq4 = [
+            ("p1", {"steps": [{"action": "click", "x": 120, "y": 120}]}),
+            ("p2", {"steps": [{"action": "click", "x": 360, "y": 120}]}),
+            ("p3", {"steps": [{"action": "click", "x": 600, "y": 120}]}),
+            ("p4", {"steps": [{"action": "click", "x": 840, "y": 120}]}),
+            ("p1", {"steps": [{"action": "click", "x": 115, "y": 126}]}),
+            ("p2", {"steps": [{"action": "click", "x": 368, "y": 114}]}),
+            ("p3", {"steps": [{"action": "click", "x": 594, "y": 125}]}),
+            ("p4", {"steps": [{"action": "click", "x": 847, "y": 116}]}),
+        ]
+        res4 = [lb4.record(st, semantic_action_signature("desktop", a)) for st, a in seq4]
+        self.assertEqual([r.cycle_len for r in res4], [0, 0, 0, 0, 0, 0, 0, 4])
+        self.assertTrue(res4[-1].should_escalate)
+        self.assertIn("4-step", res4[-1].warning)
+
+        # Sliding window cap (18 turns) & zero false positives on genuine forward paging across changing states
+        lb_fwd = LoopBreaker(window_size=18)
+        for i in range(22):
+            det = lb_fwd.record(f"page_{i}", semantic_action_signature("desktop", {"steps": [{"action": "press", "text": "pagedown"}]}))
+            self.assertEqual(det.cycle_len, 0)
+            self.assertFalse(det.should_escalate)
+        self.assertEqual(len(lb_fwd.history), 18)
+
+    def test_agent_loop_breaker_escalates_2_step_cycle_with_jitter_to_high(self) -> None:
+        efforts: list[str] = []
+        seen_user_texts: list[str] = []
+        # Alternating clicks on Tab A and Tab B with ±10px jitter!
+        scripted_clicks = [
+            (240, 120),
+            (480, 120),
+            (249, 112),
+            (471, 128),
+            (720, 600),  # Turn 5: break out after receiving [LoopBreaker] + effort='high'
+        ]
+
+        def fake_cycle_client(body: dict[str, Any]) -> dict[str, Any]:
+            idx = len(efforts)
+            efforts.append(body.get("reasoning_effort", ""))
+            last_u = [m for m in body["messages"] if m["role"] == "user"][-1]["content"]
+            seen_user_texts.append(last_u[0]["text"] if isinstance(last_u, list) else str(last_u))
+            cx, cy = scripted_clicks[idx]
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"cyc_{idx}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "",
+                                                "note": f"Toggle step {idx}",
+                                                "steps": [{"action": "click", "x": cx, "y": cy}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            base_reasoning_effort="low",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_cycle_client,
+            ocr_engine=_FakeOCR([]),
+        )
+        png_tab_a = _make_png(640, 360, bg=(30, 40, 60), box=(40, 40, 260, 300))
+        png_tab_b = _make_png(640, 360, bg=(220, 225, 235), box=(320, 60, 600, 320))
+        self.assertNotEqual(visual_state_key(png_tab_a), visual_state_key(png_tab_b))
+
+        frames = [png_tab_a, png_tab_b, png_tab_a, png_tab_b, png_tab_a]
+        for frame in frames:
+            agent.predict("Configure settings across tabs", {"screenshot": frame})
+
+        # Turns 0..3 build the 2-step cycle A->B->A->B; Turn 4 (5th call) MUST escalate to 'high' & inject [LoopBreaker]!
+        self.assertEqual(agent.stats["loop_breaker_events"], 1)
+        self.assertEqual(efforts[4], "high")
+        self.assertIn("[LoopBreaker]", seen_user_texts[4])
+        self.assertIn("2-step", seen_user_texts[4])
+
+    def test_evaluate_finish_gate_modals_zero_diff_and_agent_integration(self) -> None:
+        # 1. Unhandled unsaved-changes modal caught even if instruction mentions saving
+        ok_modal, warn_modal = evaluate_finish_gate(
+            last_frame_diff=0.12,
+            last_patch_diff=0.18,
+            last_mutated=True,
+            ocr_digest="Untitled.odt - LibreOffice Writer\nUnsaved changes — Do you want to save?\nSave  Don't Save  Cancel",
+            instruction="Edit Untitled.odt and save changes.",
+        )
+        self.assertFalse(ok_modal)
+        self.assertIn("[FinishGate]", warn_modal)
+        self.assertIn("do you want to save", warn_modal.lower())
+
+        # 2. Other confirmation & auth dialogs caught
+        for sample in (
+            "Confirm overwrite: report.pdf already exists",
+            "Are you sure you want to delete this item?",
+            "Authentication required to install packages",
+        ):
+            ok_d, warn_d = evaluate_finish_gate(0.10, 0.10, True, sample, "Finish updating report.pdf")
+            self.assertFalse(ok_d, f"Expected FinishGate to catch: {sample!r}")
+            self.assertIn("[FinishGate]", warn_d)
+
+        # 3. Explicitly instructed to leave dialog open -> allowed cleanly
+        ok_allowed, warn_allowed = evaluate_finish_gate(
+            0.12,
+            0.18,
+            True,
+            "Unsaved changes — Do you want to save?",
+            "Click Close and leave the save dialog open for the user.",
+        )
+        self.assertTrue(ok_allowed)
+        self.assertEqual(warn_allowed, "")
+
+        # 4. Zero-visual-change final mutating action caught, while tiny patch diff or clean screen passes
+        ok_zero, warn_zero = evaluate_finish_gate(0.0002, 0.0005, True, "Editor main window", "Save report")
+        self.assertFalse(ok_zero)
+        self.assertIn("[FinishGate]", warn_zero)
+        self.assertIn("near-zero visual change", warn_zero.lower())
+
+        # Small local checkbox/button patch diff passes (no false positive!)
+        ok_patch, warn_patch = evaluate_finish_gate(0.0002, 0.035, True, "Settings saved", "Enable dark mode")
+        self.assertTrue(ok_patch)
+        self.assertEqual(warn_patch, "")
+
+        # Clean completion passes (no false positive!)
+        ok_clean, warn_clean = evaluate_finish_gate(
+            0.14, 0.22, True, "File  Edit  View\nSaved report.pdf successfully.", "Export report.pdf"
+        )
+        self.assertTrue(ok_clean)
+        self.assertEqual(warn_clean, "")
+
+        # 5. End-to-end ZipOSWorldAgent: FinishGate injects targeted warning on unsaved-changes modal
+        #    AND on zero-diff final mutation before emitting DONE!
+        seen_verify_msgs: list[str] = []
+        scripted_modal = [
+            # Step 1: click Close
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "fg_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {"note": "Click Save", "steps": [{"action": "click", "x": 500, "y": 500}]}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            },
+            # Step 2 subturn 1: premature finish(done) on identical frame + Unsaved changes modal -> FinishGate warns!
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "fg_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "finish",
+                                        "arguments": json.dumps({"status": "done", "summary": "All done."}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            },
+            # Step 2 subturn 2: after seeing [FinishGate] warning, agent clicks Save instead of emitting DONE!
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "fg_3",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {"note": "Confirm Save dialog", "steps": [{"action": "press", "text": "enter"}]}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            },
+        ]
+
+        def fake_fg_client(body: dict[str, Any]) -> dict[str, Any]:
+            for m in body.get("messages", []):
+                if m.get("role") == "tool" and "[FinishGate]" in str(m.get("content", "")):
+                    seen_verify_msgs.append(str(m["content"]))
+            return scripted_modal.pop(0)
+
+        modal_ocr = _FakeOCR(
+            [
+                {"text": "Unsaved changes — Do you want to save?", "x": 500, "y": 420, "w": 260, "h": 18},
+                {"text": "Save", "x": 450, "y": 480, "w": 40, "h": 16},
+            ]
+        )
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            enable_verify_before_done=True,
+            client_fn=fake_fg_client,
+            ocr_engine=modal_ocr,
+        )
+        png_same = _make_png(640, 360, bg=(40, 40, 40))
+        agent.predict("Save notes.txt", {"screenshot": png_same})
+        _, acts2 = agent.predict("Save notes.txt", {"screenshot": png_same})
+        self.assertEqual(agent.stats["finish_gate_warnings"], 1)
+        self.assertTrue(seen_verify_msgs)
+        self.assertIn("[FinishGate]", seen_verify_msgs[0])
+        self.assertIn("do you want to save", seen_verify_msgs[0].lower())
+        self.assertIn("near-zero visual change", seen_verify_msgs[0].lower())
+        self.assertIn("pyautogui.press('enter')", acts2[0])
+
+    def test_adaptive_wait_caret_oscillation_early_exit(self) -> None:
+        import time as _t
+        from osworld.actions import _ADAPTIVE_WAIT_RUNTIME
+
+        compile(_ADAPTIVE_WAIT_RUNTIME, "<adaptive_wait_runtime>", "exec")
+        ns: dict[str, Any] = {}
+        exec(_ADAPTIVE_WAIT_RUNTIME, ns)
+
+        # 1. Blinking 2-byte text caret alternating f0 -> f1 -> f0 after real change:
+        #    even with settle_diff=0 (strict), f2 == f0 MUST exit early instead of sleeping max_s=3.0s!
+        pre = b"\x00" * 500
+        f0 = b"\x01" * 500
+        f1 = b"\x01" * 498 + b"\x02\x02"  # 2-byte blinking caret
+        osc_frames = [f0, f1, f0, f1, f0, f1, f0, f1]
+        poll_count = [0]
+
+        def snap_caret() -> bytes:
+            idx = poll_count[0]
+            poll_count[0] += 1
+            return osc_frames[idx % len(osc_frames)]
+
+        ns["_snap"] = snap_caret
+        ns["pre"] = pre
+        t0 = _t.monotonic()
+        ns["wait"](3.0, 12, 0, 0.04)
+        dt = _t.monotonic() - t0
+        self.assertLess(dt, 0.9, f"Caret oscillation burned timeout: {dt:.2f}s")
+        self.assertEqual(poll_count[0], 3)  # f0 -> f1 -> f0 (settled immediately on 3rd snap!)
+
+        # 2. Genuine progressive updates (changing 80 bytes per poll, never returning to f0)
+        #    MUST NOT prematurely exit until frames actually stabilize!
+        ns2: dict[str, Any] = {}
+        exec(_ADAPTIVE_WAIT_RUNTIME, ns2)
+        prog_frames = [
+            b"\x01" * 100 + b"\x00" * 400,
+            b"\x01" * 180 + b"\x00" * 320,
+            b"\x01" * 260 + b"\x00" * 240,
+            b"\x01" * 340 + b"\x00" * 160,
+            b"\x01" * 340 + b"\x00" * 160,
+        ]
+        prog_idx = [0]
+
+        def snap_prog() -> bytes:
+            i = min(prog_idx[0], len(prog_frames) - 1)
+            prog_idx[0] += 1
+            return prog_frames[i]
+
+        ns2["_snap"] = snap_prog
+        ns2["pre"] = pre
+        ns2["wait"](3.0, 12, 3, 0.03)
+        self.assertEqual(prog_idx[0], 5)
+
+    def test_redact_secrets_masks_keys_and_luhn_cards_and_preserves_benign_numbers(self) -> None:
+        # Synthetic API keys, tokens, PEM blocks, SSNs, credentialed URLs, and Luhn-valid cards MUST be masked
+        secret_samples = [
+            ("OpenAI key sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234", "[REDACTED_SECRET]", "AbCdEfGhIjKlMnOpQrStUvWxYz1234"),
+            ("Anthropic sk-ant-api03-1234567890abcdefghijKLMNOP", "[REDACTED_SECRET]", "1234567890abcdefghijKLMNOP"),
+            ("GitHub ghp_1234567890abcdef1234567890abcdef1234", "[REDACTED_SECRET]", "ghp_1234567890"),
+            ("Google AIzaSyDummyKeyValue1234567890abcdefghij", "[REDACTED_SECRET]", "AIzaSyDummyKeyValue"),
+            ("AWS AKIAIOSFODNN7EXAMPLE and AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "[REDACTED_SECRET]", "AKIAIOSFODNN7EXAMPLE"),
+            ("Auth: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789", "[REDACTED_SECRET]", "eyJhbGciOiJIUzI1NiJ9"),
+            ("DB postgres://admin:s3cr3tP4ss@db.local:5432/prod", "[REDACTED_SECRET]", "s3cr3tP4ss"),
+            ("SSN 123-45-6789 on form", "[REDACTED_SECRET]", "123-45-6789"),
+            ("Card 4532 0151 1283 0366 exp 12/29", "[REDACTED_CARD]", "4532 0151 1283 0366"),
+            ("Test Visa 4111-1111-1111-1111 ok", "[REDACTED_CARD]", "4111-1111-1111-1111"),
+            ("Stripe 4242 4242 4242 4242", "[REDACTED_CARD]", "4242 4242 4242 4242"),
+            ("Amex 3782 822463 10005", "[REDACTED_CARD]", "3782 822463 10005"),
+        ]
+        for raw, expected_tag, leaked_fragment in secret_samples:
+            with self.subTest(raw=raw):
+                out = redact_secrets(raw)
+                self.assertIn(expected_tag, out)
+                self.assertNotIn(leaked_fragment, out)
+
+        # Benign UI/OCR text (years, timestamps, decimals, resolutions, file sizes, non-Luhn IDs, hyphenated words)
+        # MUST remain 100% intact!
+        benign_samples = [
+            "Resolution: 1920x1080 and 3840x2160 at 60Hz",
+            "Created on 2026-12-26 14:52:51 (timestamp 20261226145251)",
+            "Years 1999-2026 and fiscal year 2025",
+            "Pi = 3.141592653589793 and ratio = 3.4532015112830366",
+            "File size: 1048576 bytes (4096 KB, 512 MB)",
+            "Non-Luhn IDs: 4532-0151-1283-0367 and 9876543210987655",
+            "Word-bound identifier: id_4532015112830366 and task-management-system-overview",
+            "Table row: 12 34 56 78 90 12 34 56",
+            "Docs: https://docs.python.org/3/library/unittest.html",
+        ]
+        for safe in benign_samples:
+            with self.subTest(safe=safe):
+                self.assertEqual(redact_secrets(safe), safe)
 
 
 if __name__ == "__main__":

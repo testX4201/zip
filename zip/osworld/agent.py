@@ -37,6 +37,13 @@ from .fast_path import (
     generate_ai_fill_text,
     generate_fast_content,
 )
+from .loop_breaker import (
+    LoopBreaker,
+    evaluate_finish_gate,
+    redact_secrets,
+    semantic_action_signature,
+    visual_state_key,
+)
 from .prompt import SYSTEM_PROMPT_LINUX_GUI, build_gui_tools
 from .vision import (
     SCREEN_NOTE,
@@ -350,6 +357,9 @@ class ZipOSWorldAgent:
         self._last_click_pt: Optional[tuple[float, float]] = None
         self._recent_clicks: list[tuple[float, float]] = []
         self._recent_action_sigs: list[str] = []
+        self._loop_breaker = LoopBreaker(window_size=18)
+        self._loop_breaker_warning: str = ""
+        self._loop_breaker_escalate: bool = False
         self._treadmill_warning: str = ""
         self._batch_coach_note: str = ""
         self._last_treadmill_step: int = -99
@@ -361,6 +371,9 @@ class ZipOSWorldAgent:
         self._micro_shell_streak: int = 0
         self._last_batch_coach_step: int = -99
         self._last_diff_ratio: float = 1.0
+        self._last_patch_diff_ratio: float = 1.0
+        self._last_obs_msg: Optional[dict[str, Any]] = None
+        self._last_ocr_digest: str = ""
         self._stagnant_streak: int = 0
         self._error_streak: int = 0
         self._had_error: bool = False
@@ -389,6 +402,8 @@ class ZipOSWorldAgent:
             "fast_content_calls": 0,
             "observed_notes": 0,
             "stagnation_events": 0,
+            "loop_breaker_events": 0,
+            "finish_gate_warnings": 0,
             "compactions": 0,
             "prompt_tokens": 0,
             "cached_tokens": 0,
@@ -593,13 +608,14 @@ class ZipOSWorldAgent:
                 continue
             note = str(br.get("note") or f"Speculative branch #{idx + 1}").strip()[:120]
             tc_id = f"spec_{self.step_count + 1}_{idx}"
+            safe_digest = redact_secrets(digest)
             # Keep conversation history & tool_call pairing 100% coherent
             self.messages.append(
                 {
                     "role": "user",
                     "content": (
                         f"Step {self.step_count}/{self.max_steps} observation "
-                        f"(speculative branch matched via host OCR):\n{digest[:900]}"
+                        f"(speculative branch matched via host OCR):\n{safe_digest[:900]}"
                     ),
                 }
             )
@@ -637,6 +653,10 @@ class ZipOSWorldAgent:
                 str(s.get("action", "")).lower() not in ("wait", "move")
                 for s in steps
                 if isinstance(s, dict)
+            )
+            self._loop_breaker.record(
+                visual_state_key(cur_img),
+                semantic_action_signature("desktop", {"steps": steps}),
             )
             self.stats["speculative_hits"] += 1
             self._trace(
@@ -680,6 +700,8 @@ class ZipOSWorldAgent:
             dig = str(fut.result(timeout=1.5) or "").strip()
         except Exception:
             dig = ""
+        if dig:
+            dig = redact_secrets(dig)
         self._ocr_digests[mid] = dig
         if dig:
             self.stats["ocr_digests"] += 1
@@ -687,6 +709,23 @@ class ZipOSWorldAgent:
         if len(self._ocr_digests) > 160:
             live_ids = {id(m) for m in self.messages}
             self._ocr_digests = {k: v for k, v in self._ocr_digests.items() if k in live_ids}
+        return dig
+
+    def _current_ocr_digest(self, cur_png: bytes) -> str:
+        """Return a secret-redacted host OCR digest for the current screenshot."""
+        if self._last_ocr_digest:
+            return self._last_ocr_digest
+        dig = ""
+        if self._last_obs_msg is not None:
+            dig = self._get_msg_digest(self._last_obs_msg)
+        if not dig and self._ocr.backend_name != "none":
+            try:
+                dig = self._ocr.extract_screen_digest(cur_png, max_chars=1200)
+            except Exception:
+                dig = ""
+            if dig:
+                dig = redact_secrets(dig)
+        self._last_ocr_digest = dig
         return dig
 
     def _summarize_evicted_slice(
@@ -729,6 +768,7 @@ class ZipOSWorldAgent:
         force_none: bool,
         milestone_turn: bool = False,
         treadmill_turn: bool = False,
+        loop_breaker_turn: bool = False,
         budget_turn: bool = False,
         major_screen_change: bool = False,
         screen_transition: bool = False,
@@ -743,6 +783,7 @@ class ZipOSWorldAgent:
             self._error_streak >= 2
             or self._stagnant_streak >= 3
             or treadmill_turn
+            or loop_breaker_turn
             or budget_turn
         ):
             return "high"
@@ -834,6 +875,7 @@ class ZipOSWorldAgent:
                 else diff_ratio
             )
         )
+        self._last_patch_diff_ratio = local_diff
         # Avoid false-positive stagnation when a click/type mutates a small input, checkbox, or pill
         is_stagnant = self._last_action_mutated and (
             (diff_ratio < 0.0012 and local_diff < 0.008)
@@ -1167,6 +1209,10 @@ class ZipOSWorldAgent:
         self._force_full_next = True
         self._last_action_mutated = True
         self._last_action_mechanical = mechanical
+        self._loop_breaker.record(
+            visual_state_key(cur_img),
+            semantic_action_signature("desktop", {"steps": steps}),
+        )
 
     def _resolve_ai_prompts_in_steps(
         self,
@@ -1299,7 +1345,10 @@ class ZipOSWorldAgent:
             if spec_hit is not None:
                 return spec_hit
 
+        cur_vis_key = visual_state_key(cur_img)
+        self._last_ocr_digest = ""
         had_treadmill = False
+        had_loop_breaker = False
         budget_turn = False
         major_screen_change = False
         screen_transition = False
@@ -1332,6 +1381,7 @@ class ZipOSWorldAgent:
                 ],
             }
             self.messages.append(init_msg)
+            self._last_obs_msg = init_msg
             self._submit_ocr_digest(init_msg, cur_png)
             self._launch_macro_planner(instruction, data_url)
         else:
@@ -1358,6 +1408,7 @@ class ZipOSWorldAgent:
                     "has_stagnation_roi": bool(stagnation_roi),
                     "has_macro_plan": bool(macro_plan),
                     "has_treadmill": bool(self._treadmill_warning),
+                    "has_loop_breaker": bool(self._loop_breaker_warning),
                     "has_user_response": bool(user_response),
                 },
             )
@@ -1371,6 +1422,11 @@ class ZipOSWorldAgent:
                 note_parts.append(f"[Background macro plan]\n{macro_plan}")
             if stagnation_note:
                 note_parts.append(stagnation_note)
+            if self._loop_breaker_warning:
+                had_loop_breaker = bool(self._loop_breaker_escalate)
+                note_parts.append(self._loop_breaker_warning)
+                self._loop_breaker_warning = ""
+                self._loop_breaker_escalate = False
             if self._treadmill_warning:
                 had_treadmill = True
                 note_parts.append(self._treadmill_warning)
@@ -1481,6 +1537,7 @@ class ZipOSWorldAgent:
                 content_parts.append({"type": "image_url", "image_url": {"url": stagnation_roi["data_url"]}})
             obs_msg: dict[str, Any] = {"role": "user", "content": content_parts}
             self.messages.append(obs_msg)
+            self._last_obs_msg = obs_msg
             # Run background OCR digest whenever the screen visibly changed (including small terminal text updates)
             if diff_ratio >= 0.002:
                 self._submit_ocr_digest(obs_msg, cur_png)
@@ -1522,6 +1579,7 @@ class ZipOSWorldAgent:
             and (self.step_count - 1) % self.milestone_interval == 0
         )
         treadmill_turn = had_treadmill
+        loop_breaker_turn = had_loop_breaker
         commentary_parts: list[str] = []
 
         for subturn in range(self.max_internal_subturns):
@@ -1531,6 +1589,7 @@ class ZipOSWorldAgent:
                 force_none=force_none,
                 milestone_turn=milestone_turn,
                 treadmill_turn=treadmill_turn,
+                loop_breaker_turn=loop_breaker_turn,
                 budget_turn=budget_turn,
                 major_screen_change=major_screen_change,
                 screen_transition=screen_transition,
@@ -1544,6 +1603,7 @@ class ZipOSWorldAgent:
             force_none = False
             milestone_turn = False
             treadmill_turn = False
+            loop_breaker_turn = False
             budget_turn = False
             major_screen_change = False
             screen_transition = False
@@ -1772,6 +1832,21 @@ class ZipOSWorldAgent:
                         commentary_parts.append(f"[Screen] {observed_str[:320]}")
                     if note_str:
                         commentary_parts.append(note_str)
+                    # State-graph LoopBreaker: catch 1-, 2-, 3-, and 4-step (visual_state, action) cycles
+                    lb_sig = semantic_action_signature("desktop", {"steps": steps})
+                    lb_det = self._loop_breaker.record(cur_vis_key, lb_sig)
+                    if lb_det.cycle_len > 0:
+                        self.stats["loop_breaker_events"] += 1
+                        self._loop_breaker_warning = lb_det.warning
+                        self._loop_breaker_escalate = lb_det.should_escalate
+                        self._trace(
+                            "loop_breaker",
+                            {
+                                "cycle_len": lb_det.cycle_len,
+                                "should_escalate": lb_det.should_escalate,
+                                "action_sig": lb_sig[:120],
+                            },
+                        )
                     # Semantic treadmill detector: catch repeating read-only exploration/pagination loops
                     # (Never penalize genuine script authoring/execution like python3 or heredocs!)
                     sig = f"{note_str.lower()[:56]}|{summary_str.lower()[:80]}"
@@ -1969,12 +2044,34 @@ class ZipOSWorldAgent:
                         self._done_verified_step = self.step_count
                         verifying_done = True
                         orig_req = (self.instruction or "").strip()[:1500]
+                        cur_digest = self._current_ocr_digest(cur_png)
+                        gate_ok, gate_warning = evaluate_finish_gate(
+                            last_frame_diff=self._last_diff_ratio,
+                            last_patch_diff=self._last_patch_diff_ratio,
+                            last_mutated=self._last_action_mutated,
+                            ocr_digest=cur_digest,
+                            instruction=self.instruction,
+                        )
+                        gate_block = ""
+                        if not gate_ok and gate_warning:
+                            self.stats["finish_gate_warnings"] += 1
+                            gate_block = f"{gate_warning}\n\n"
+                            self._trace(
+                                "finish_gate_warning",
+                                {
+                                    "last_frame_diff": self._last_diff_ratio,
+                                    "last_patch_diff": self._last_patch_diff_ratio,
+                                    "last_mutated": self._last_action_mutated,
+                                    "warning": gate_warning[:240],
+                                },
+                            )
                         self.messages.append(
                             {
                                 "role": "tool",
                                 "tool_call_id": tc_id,
                                 "content": (
-                                    "[Final verification check] Before emitting DONE, compare what actually exists on disk/screen right now word-for-word against the ORIGINAL INSTRUCTION below:\n"
+                                    gate_block
+                                    + "[Final verification check] Before emitting DONE, compare what actually exists on disk/screen right now word-for-word against the ORIGINAL INSTRUCTION below:\n"
                                     f"--- ORIGINAL INSTRUCTION ---\n{orig_req}\n--- END ORIGINAL INSTRUCTION ---\n"
                                     "(1) EXACT TARGET PATHS & IN-PLACE CONTRACT: Check EVERY filename/path required above. If you saved work into temporary/renamed copies (e.g. filled_*, draft_*, *_v2, *_completed, /tmp/*) while leaving original target files unmodified/blank, STOP and overwrite/save the EXACT requested target files now!\n"
                                     "(2) COMPLETENESS & PRECISION: Are ALL sub-parts, counts, exact values, formulas, formatting, and edge cases verified against actual observed output?\n"

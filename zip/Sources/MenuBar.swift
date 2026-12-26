@@ -40,6 +40,9 @@ import SwiftUI
   private var tookKeysAt = -Double.infinity
   private var resignedAt = -Double.infinity
   private var clickAway: Any?
+  private var dictationPanel: NSPanel?
+  private var dictationSize = CGSize(width: 344, height: 68)
+  private var dictationEscapeMonitor: Any?
   init(session: Session) {
     self.session = session
     super.init()
@@ -93,6 +96,9 @@ import SwiftUI
     session.window = panel
     session.presentPanel = { [weak self] activate in
       self?.show(activate: activate, keepAnchor: true)
+    }
+    session.showGlobalDictationHUD = { [weak self] visible in
+      self?.updateGlobalDictationHUD(visible)
     }
     session.enterHUD = { [weak self] target in
       guard let self else { return }
@@ -180,13 +186,20 @@ import SwiftUI
     NotificationCenter.default.addObserver(
       self, selector: #selector(shortcut), name: .zipShortcut, object: nil)
     NotificationCenter.default.addObserver(
+      self, selector: #selector(handleDictate), name: .zipDictate, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(handleTalk), name: .zipTalk, object: nil)
+    NotificationCenter.default.addObserver(
       self, selector: #selector(screensChanged),
       name: NSApplication.didChangeScreenParametersNotification, object: nil)
     NotificationCenter.default.addObserver(
       self, selector: #selector(emergencyStop), name: .zipEmergencyStop, object: nil)
     Publishers.CombineLatest4(
-      session.$listening.combineLatest(session.talk.$phase).map { $0 || $1 != .off }, session.$working,
-      session.$approval, session.live.$waiting
+      Publishers.CombineLatest3(session.$listening, session.$globalDictating, session.talk.$phase)
+        .map { $0 || $1 || $2 != .off },
+      session.$working,
+      session.$approval,
+      session.live.$waiting
     )
     .receive(on: RunLoop.main).sink { [weak self] _ in self?.updateIcon() }.store(in: &observers)
     updateIcon()
@@ -206,10 +219,19 @@ import SwiftUI
     lastReturnedApp = nil
     NotificationCenter.default.removeObserver(self)
     observers.removeAll()
+    if let mon = dictationEscapeMonitor {
+      NSEvent.removeMonitor(mon)
+      dictationEscapeMonitor = nil
+    }
+    session.talk.end()
     session.stop()
     session.captions.dismiss()
+    session.showGlobalDictationHUD = nil
     session.presentPanel = nil
     session.window = nil
+    dictationPanel?.orderOut(nil)
+    dictationPanel?.contentView = nil
+    dictationPanel = nil
     panel.delegate = nil
     panel.orderOut(nil)
     panel.contentView = nil
@@ -229,15 +251,87 @@ import SwiftUI
   private func updateIcon() {
     guard let button = item?.button else { return }
     let symbol = session.approval != nil
-      ? "hand.raised.fill" : session.listening || session.talk.active ? "waveform" : nil
+      ? "hand.raised.fill"
+      : (session.listening || session.globalDictating || session.talk.active) ? "waveform" : nil
     button.image =
       symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: "Zip") } ?? wing
     let state =
       session.approval != nil
       ? "Review action"
-      : session.listening || session.talk.active
-        ? "Listening" : session.working || session.live.waiting ? "Working" : "Ask Zip"
+      : session.talk.active
+        ? "Talk active (⌥⇧T to end)"
+        : (session.listening || session.globalDictating)
+          ? "Dictating" : session.working || session.live.waiting ? "Working" : "Ask Zip"
     button.toolTip = state + (session.hotkey.enabled ? "  ⌥⇧Space" : "")
+  }
+  private func updateGlobalDictationHUD(_ visible: Bool) {
+    if !visible {
+      if let mon = dictationEscapeMonitor {
+        NSEvent.removeMonitor(mon)
+        dictationEscapeMonitor = nil
+      }
+      dictationPanel?.orderOut(nil)
+      return
+    }
+    if dictationPanel == nil {
+      let p = NSPanel(
+        contentRect: CGRect(x: 0, y: 0, width: 344, height: 68),
+        styleMask: [.borderless, .nonactivatingPanel],
+        backing: .buffered,
+        defer: false)
+      p.isOpaque = false
+      p.backgroundColor = .clear
+      p.hasShadow = true
+      p.hidesOnDeactivate = false
+      p.isReleasedWhenClosed = false
+      p.animationBehavior = .none
+      p.isFloatingPanel = true
+      p.ignoresMouseEvents = true
+      p.becomesKeyOnlyIfNeeded = true
+      p.level = .floating
+      p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+      let host = NSHostingView(
+        rootView: GlobalDictationPill(s: session) { [weak self] size in
+          self?.layoutDictationPanel(size: size)
+        })
+      host.sizingOptions = []
+      p.contentView = host
+      dictationPanel = p
+    }
+    layoutDictationPanel(size: nil)
+    dictationPanel?.orderFrontRegardless()
+    if dictationEscapeMonitor == nil {
+      dictationEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) {
+        [weak self] event in
+        guard event.keyCode == 53,
+          event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+        else { return }
+        Task { @MainActor [weak self] in
+          guard let self, self.session.globalDictating else { return }
+          self.session.cancelGlobalDictation()
+        }
+      }
+    }
+  }
+  private func layoutDictationPanel(size: CGSize?) {
+    if let size, size.width > 80, size.height > 24 {
+      dictationSize = CGSize(width: ceil(size.width), height: ceil(size.height))
+    }
+    guard let p = dictationPanel else { return }
+    let mouse = NSEvent.mouseLocation
+    let screen =
+      NSScreen.screens.first { $0.frame.contains(mouse) }
+      ?? NSScreen.main ?? NSScreen.screens.first
+    guard let area = screen?.visibleFrame else { return }
+    let frame = CGRect(
+      x: round(area.midX - dictationSize.width / 2),
+      y: round(area.minY + 36),
+      width: dictationSize.width,
+      height: dictationSize.height)
+    if p.frame != frame {
+      p.setFrame(frame, display: true)
+      p.invalidateShadow()
+    }
   }
   static func placement(size: CGSize, below rect: CGRect, in area: CGRect) -> CGRect {
     let margin: CGFloat = 9
@@ -260,6 +354,13 @@ import SwiftUI
     else { return nil }
     return rect
   }
+  private func currentAnchor() -> CGRect? {
+    if let live = buttonRect() {
+      anchor = live
+      return live
+    }
+    return anchor
+  }
   private func hudScreen() -> NSScreen? {
     if session.hudActive, let pt = session.hudDisplayPoint {
       let mainH = NSScreen.screens.first?.frame.height ?? 0
@@ -268,7 +369,7 @@ import SwiftUI
         return match
       }
     }
-    let rect = anchor ?? buttonRect()
+    let rect = currentAnchor()
     return rect.flatMap { r in
       NSScreen.screens.first { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }
     } ?? NSScreen.main ?? NSScreen.screens.first
@@ -285,8 +386,8 @@ import SwiftUI
     }
     return CGRect(x: cx - 11, y: area.maxY, width: 22, height: 22)
   }
-  private func layout() {
-    let rect = anchor ?? buttonRect()
+  private func layout(display: Bool = true) {
+    let rect = session.hudActive ? (anchor ?? buttonRect()) : currentAnchor()
     let screen = hudScreen()
     guard let screen else { return }
     let area = screen.visibleFrame
@@ -297,9 +398,9 @@ import SwiftUI
       : (rect ?? fallback)
     let target = Self.placement(size: layoutSize, below: anchorRect, in: area)
     if panel.frame != target {
-      let restoreKey = !session.hudActive && (panel.isKeyWindow || NSApp.isActive)
-      panel.setFrame(target, display: true)
-      panel.invalidateShadow()
+      let restoreKey = display && !session.hudActive && (panel.isKeyWindow || NSApp.isActive)
+      panel.setFrame(target, display: display)
+      if display { panel.invalidateShadow() }
       if restoreKey && panel.isVisible {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
@@ -310,7 +411,12 @@ import SwiftUI
     let next = CGSize(width: ceil(size.width), height: ceil(size.height))
     guard next.width > 80, next.height > 24, next != layoutSize else { return }
     layoutSize = next
-    DispatchQueue.main.async { [weak self] in self?.layout() }
+    layout(display: false)
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.layout(display: true)
+      self.panel.invalidateShadow()
+    }
   }
   @objc private func screensChanged(_ n: Notification) {
     anchor = nil
@@ -320,18 +426,15 @@ import SwiftUI
     pendingDismiss?.cancel()
     focusGuard?.cancel()
     session.captions.dismiss()
-    if !keepAnchor { anchor = buttonRect() }
+    if !keepAnchor || anchor == nil { anchor = buttonRect() }
     anchoring?.cancel()
-    if anchor == nil {
-      anchoring = Task { @MainActor [weak self] in
-        for _ in 0..<16 {
-          do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-          guard let self, self.panel.isVisible else { return }
-          if let rect = self.buttonRect() {
-            self.anchor = rect
-            self.layout()
-            return
-          }
+    anchoring = Task { @MainActor [weak self] in
+      for _ in 0..<12 {
+        do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+        guard let self, self.panel.isVisible else { return }
+        if let rect = self.buttonRect(), rect != self.anchor {
+          self.anchor = rect
+          if !self.session.hudActive { self.layout() }
         }
       }
     }
@@ -395,7 +498,6 @@ import SwiftUI
   func dismiss(returnFocus: Bool = false) {
     if let clickAway { NSEvent.removeMonitor(clickAway) }
     clickAway = nil
-    session.talk.end()
     pendingDismiss?.cancel()
     focusGuard?.cancel()
     if session.approval != nil || session.listening || session.working || session.live.waiting
@@ -433,6 +535,10 @@ import SwiftUI
     }
   }
   func escape() {
+    if session.globalDictating {
+      session.cancelGlobalDictation()
+      return
+    }
     if session.steering {
       session.cancelSteering()
       return
@@ -472,6 +578,35 @@ import SwiftUI
       return
     }
     toggle()
+  }
+  @objc private func handleDictate() {
+    if session.globalDictating {
+      session.toggleGlobalDictation()
+      return
+    }
+    if panel.isVisible && panel.isKeyWindow {
+      if session.steering {
+        session.steerByVoice()
+        return
+      }
+      if !session.prefs && !session.working && session.approval == nil {
+        session.dictate()
+        return
+      }
+    }
+    session.toggleGlobalDictation()
+  }
+  @objc private func handleTalk() {
+    if session.hasGemini {
+      if !session.talk.active && !panel.isVisible {
+        show(activate: false)
+      }
+      session.toggleTalk()
+    } else {
+      session.stop()
+      session.prefs = true
+      show(activate: true)
+    }
   }
   /// While a task runs, the shortcut and the menu bar icon open the box for changing it. Pressed
   /// again with nothing typed, they close it and the task goes on.
@@ -522,13 +657,22 @@ import SwiftUI
   }
   func contextMenu() -> NSMenu {
     let m = NSMenu()
-    if session.working || session.listening || session.live.waiting || session.live.committed
-      || session.choosing
+    if session.working || session.listening || session.globalDictating || session.live.waiting
+      || session.live.committed || session.choosing || session.approval != nil
     {
       entry(m, "Stop", #selector(stop))
       m.addItem(.separator())
     }
+    if session.talk.active {
+      entry(m, "End Talk (⌥⇧T)", #selector(handleTalk))
+    }
     entry(m, "Ask Zip", #selector(ask))
+    entry(
+      m, session.globalDictating || session.listening ? "Finish Dictation (⌥⇧D)" : "Dictate (⌥⇧D)",
+      #selector(handleDictate))
+    if session.hasGemini && !session.talk.active {
+      entry(m, "Talk to Zip (⌥⇧T)", #selector(handleTalk))
+    }
     if session.approval == nil && !session.working && !session.choosing && !session.prefs {
       entry(m, "Open workspace", #selector(workspace))
       entry(m, "New conversation", #selector(fresh), "n")
@@ -576,10 +720,11 @@ import SwiftUI
     }
   }
   @objc private func emergencyStop() {
-    guard session.working || session.listening || session.live.waiting || session.approval != nil
-      || session.talk.active
+    guard session.working || session.listening || session.globalDictating || session.live.waiting
+      || session.approval != nil || session.talk.active
     else { return }
     session.talk.end()
+    session.cancelGlobalDictation()
     session.stop()
     session.info = "Stopped (Esc × 2)."
     show()

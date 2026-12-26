@@ -869,8 +869,9 @@ enum SystemControl {
       if containsAPIKey(raw) {
         return ["ok": false, "error": "Clipboard contains an API key, so Zip refused to read it."]
       }
-      let truncated = raw.count > maxClipboardChars
-      let text = truncated ? String(raw.prefix(maxClipboardChars)) : raw
+      let scrubbed = PrivacyShield.redact(raw)
+      let truncated = scrubbed.count > maxClipboardChars
+      let text = truncated ? String(scrubbed.prefix(maxClipboardChars)) : scrubbed
       return ["ok": true, "text": text, "truncated": truncated]
     case "write":
       guard let text = m["text"] as? String else {
