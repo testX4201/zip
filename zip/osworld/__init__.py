@@ -15,6 +15,13 @@ from .actions import (
 )
 from .agent import ZipOSWorldAgent
 from .compaction import OCR_DIGEST_HEADER, compact_trajectory, count_active_images, prune_old_images
+from .fast_path import (
+    build_fast_content_steps,
+    classify_fast_path,
+    generate_ai_fill_text,
+    generate_fast_content,
+    is_safe_fast_candidate,
+)
 from .prompt import SYSTEM_PROMPT_LINUX_GUI, build_gui_tools
 from .vision import (
     ROI_NOTE_PREFIX,
@@ -39,8 +46,10 @@ __all__ = [
     "SYSTEM_PROMPT_LINUX_GUI",
     "ZipOSWorldAgent",
     "annotate_coordinate_grid",
+    "build_fast_content_steps",
     "build_gui_tools",
     "changed_region_roi",
+    "classify_fast_path",
     "compact_trajectory",
     "compile_desktop_step",
     "compile_desktop_steps",
@@ -49,6 +58,9 @@ __all__ = [
     "encode_full_frame",
     "format_roi_note",
     "frame_diff_ratio",
+    "generate_ai_fill_text",
+    "generate_fast_content",
+    "is_safe_fast_candidate",
     "local_patch_diff_ratio",
     "norm_to_px",
     "normalize_key",

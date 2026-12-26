@@ -292,6 +292,8 @@ ALLOWED_ACTIONS: frozenset[str] = frozenset(
         "drag",
         "draw",
         "type",
+        "open_url",
+        "fill_fields",
         "press",
         "key_hold",
         "key_repeat",
@@ -602,6 +604,7 @@ def compile_desktop_step(
     width: int = 1920,
     height: int = 1080,
     pre_submit_snap: bool = False,
+    use_focus_guard: bool = False,
 ) -> list[str]:
     """Compile a single Zip desktop step dict into one or more pyautogui command strings."""
     if not isinstance(step, dict):
@@ -760,7 +763,124 @@ def compile_desktop_step(
             if pre_submit_snap:
                 parts.append("_zw['pre'] = _zw['snap']()")
             parts.append("pyautogui.press('enter')")
+        if step.get("save") is True:
+            parts.append("time.sleep(0.05)")
+            parts.append("pyautogui.hotkey('ctrl', 's')")
         return ["; ".join(parts)]
+
+    if action == "open_url":
+        raw_url = step.get("url") if step.get("url") is not None else step.get("text")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            raise ActionCompilationError("open_url requires a non-empty string url field")
+        url = raw_url.strip()
+        if len(url) > 4096:
+            raise ActionCompilationError("open_url url exceeds 4096 characters")
+        if any(ch in url for ch in ("\n", "\r", "\x00")):
+            raise ActionCompilationError("open_url url must not contain control/newline characters")
+        if url.lower().startswith("javascript:"):
+            raise ActionCompilationError("open_url disallows javascript: URLs in strict GUI-only mode")
+        parts = []
+        if step.get("x") is not None or step.get("y") is not None:
+            if step.get("x") is None or step.get("y") is None:
+                raise ActionCompilationError("open_url requires both x and y when specifying coordinates")
+            px, py = norm_to_px(step["x"], step["y"], width=width, height=height)
+            parts.append(f"pyautogui.click(x={px}, y={py})")
+            parts.append("time.sleep(0.06)")
+        if step.get("new_tab") is True:
+            parts.append("pyautogui.hotkey('ctrl', 't')")
+            parts.append("time.sleep(0.12)")
+        parts.append("pyautogui.hotkey('ctrl', 'l')")
+        parts.append("time.sleep(0.06)")
+        parts.append(_compile_type_text(url))
+        if pre_submit_snap:
+            parts.append("_zw['pre'] = _zw['snap']()")
+        parts.append("pyautogui.press('enter')")
+        return ["; ".join(parts)]
+
+    if action == "fill_fields":
+        fields = step.get("fields")
+        if not isinstance(fields, list) or not fields or len(fields) > 12:
+            raise ActionCompilationError("fill_fields requires 1 to 12 fields[]")
+        total_chars = 0
+        validated: list[dict[str, Any]] = []
+        for idx, fld in enumerate(fields):
+            if not isinstance(fld, dict):
+                raise ActionCompilationError(f"fill_fields[{idx}] must be an object")
+            txt = fld.get("text")
+            if not isinstance(txt, str):
+                raise ActionCompilationError(f"fill_fields[{idx}] requires a string text field")
+            if len(txt) > 12000:
+                raise ActionCompilationError(f"fill_fields[{idx}] text exceeds 12000 characters")
+            total_chars += len(txt)
+            if total_chars > 24000:
+                raise ActionCompilationError("fill_fields total text exceeds 24000 characters")
+            fx = fld.get("x")
+            fy = fld.get("y")
+            if (fx is None) != (fy is None):
+                raise ActionCompilationError(f"fill_fields[{idx}] requires both x and y when specifying coordinates")
+            px_py = norm_to_px(fx, fy, width=width, height=height) if fx is not None else None
+            tab_raw = fld.get("tab_after", False)
+            if isinstance(tab_raw, bool):
+                tab_count = 1 if tab_raw else 0
+            elif isinstance(tab_raw, int) and 0 <= tab_raw <= 6:
+                tab_count = tab_raw
+            else:
+                raise ActionCompilationError(f"fill_fields[{idx}].tab_after must be bool or int 0..6")
+            validated.append(
+                {
+                    "px_py": px_py,
+                    "text": txt,
+                    "replace": fld.get("replace") is True,
+                    "tab_count": tab_count,
+                    "submit": fld.get("submit") is True,
+                    "save": fld.get("save") is True,
+                }
+            )
+
+        top_submit = step.get("submit") is True
+        top_save = step.get("save") is True
+        last_fld_idx = len(validated) - 1
+        enable_fg = use_focus_guard and len(validated) >= 2
+        out_parts: list[str] = []
+
+        for idx, fld in enumerate(validated):
+            is_last = idx == last_fld_idx
+            do_submit = fld["submit"] or (is_last and top_submit)
+            do_save = fld["save"] or (is_last and top_save)
+            f_parts: list[str] = []
+            if fld["px_py"] is not None:
+                px, py = fld["px_py"]
+                f_parts.append(f"pyautogui.click(x={px}, y={py})")
+                f_parts.append("time.sleep(0.06)")
+            if enable_fg and idx == 0:
+                f_parts.append("_zw['fw'] = _zw['focus_win']()")
+            if fld["replace"]:
+                f_parts.append("pyautogui.hotkey('ctrl', 'a')")
+                f_parts.append("pyautogui.press('backspace')")
+            f_parts.append(_compile_type_text(fld["text"]))
+            if fld["tab_count"] == 1:
+                f_parts.append("pyautogui.press('tab')")
+                f_parts.append("time.sleep(0.04)")
+            elif fld["tab_count"] > 1:
+                f_parts.append(f"pyautogui.press('tab', presses={fld['tab_count']}, interval=0.04)")
+                f_parts.append("time.sleep(0.04)")
+            if do_submit:
+                if is_last and pre_submit_snap:
+                    f_parts.append("_zw['pre'] = _zw['snap']()")
+                f_parts.append("pyautogui.press('enter')")
+            if do_save:
+                f_parts.append("time.sleep(0.05)")
+                f_parts.append("pyautogui.hotkey('ctrl', 's')")
+
+            if enable_fg and idx > 0:
+                joined_f = "; ".join(f_parts)
+                out_parts.append(
+                    f"(exec({joined_f!r}, globals(), locals()) if (_zw.get('ok', True) and _zw['check_focus']()) else None)"
+                )
+            else:
+                out_parts.extend(f_parts)
+
+        return ["; ".join(out_parts)]
 
     if action == "press":
         raw_keys = step.get("text") if step.get("text") is not None else (step.get("keys") or step.get("key"))
@@ -1044,7 +1164,7 @@ def _classify_wait_trigger(step: dict[str, Any]) -> str:
     if not isinstance(step, dict):
         return "shell_cmd"
     act = str(step.get("action", "")).lower()
-    if act in ("click", "double_click", "triple_click", "right_click"):
+    if act in ("click", "double_click", "triple_click", "right_click", "open_url", "fill_fields"):
         return "ui_click"
     if act == "press":
         raw = step.get("text") if step.get("text") is not None else (step.get("keys") or step.get("key"))
@@ -1098,6 +1218,8 @@ def _is_focus_switch_step(step: dict[str, Any]) -> bool:
         "click_text",
         "mouse_down",
         "mouse_hold",
+        "open_url",
+        "fill_fields",
     ):
         return True
     if act == "type" and step.get("x") is not None and step.get("y") is not None:
@@ -1230,6 +1352,22 @@ def compile_desktop_steps(
             shell_like = (" " in t_strip) or ("/" in t_strip) or (";" in t_strip) or ("|" in t_strip)
             adaptive_wait_sec = 2.2 if heavy_cmd else (1.0 if shell_like else 0.55)
 
+    # Auto-attach adaptive pixel-settle wait for open_url and submitting fill_fields
+    if compound and adaptive_wait_sec <= 0.0 and len(cleaned) >= 1 and isinstance(cleaned[-1], dict):
+        last_act = str(cleaned[-1].get("action", "")).lower()
+        if last_act == "open_url":
+            adaptive_wait_sec = 2.2
+        elif last_act == "fill_fields":
+            flds = cleaned[-1].get("fields")
+            last_fld_submit = (
+                isinstance(flds, list)
+                and bool(flds)
+                and isinstance(flds[-1], dict)
+                and flds[-1].get("submit") is True
+            )
+            if cleaned[-1].get("submit") is True or last_fld_submit:
+                adaptive_wait_sec = 1.2
+
     commands: list[str] = []
     use_adaptive = compound and adaptive_wait_sec > 0.0 and len(cleaned) >= 1
     has_guard_step = any(
@@ -1238,6 +1376,13 @@ def compile_desktop_steps(
     )
     has_text_guard = any(
         isinstance(s, dict) and str(s.get("action", "")).lower() in ("wait_text", "click_text")
+        for s in cleaned
+    )
+    has_fill_fields_guard = compound and any(
+        isinstance(s, dict)
+        and str(s.get("action", "")).lower() == "fill_fields"
+        and isinstance(s.get("fields"), list)
+        and len(s.get("fields")) >= 2
         for s in cleaned
     )
     # Mid-batch X11 focus-steal guard (ZeroDive Watch.typing() equivalent for OSWorld):
@@ -1269,20 +1414,33 @@ def compile_desktop_steps(
             elif run_start_idx is None:
                 run_start_idx = idx
             last_real_idx = idx
-    has_focus_guard = bool(focus_guarded_indices)
+    has_focus_guard = bool(focus_guarded_indices) or has_fill_fields_guard
     wait_kind = _classify_wait_trigger(cleaned[-1]) if use_adaptive else "shell_cmd"
     if use_adaptive or has_guard_step or has_focus_guard:
         commands.append(f"_zw = {{}}; exec({_ADAPTIVE_WAIT_RUNTIME!r}, _zw)")
 
     last_idx = len(cleaned) - 1
     seen_text_guard = False
+    seen_fill_guard = False
     for idx, step in enumerate(cleaned):
         step_act = str(step.get("action", "")).lower() if isinstance(step, dict) else ""
         is_trigger = use_adaptive and idx == last_idx
-        is_type_submit = (
-            is_trigger
-            and step_act == "type"
-            and step.get("submit") is True
+        is_fill_submit = (
+            step_act == "fill_fields"
+            and (
+                step.get("submit") is True
+                or (
+                    isinstance(step.get("fields"), list)
+                    and bool(step.get("fields"))
+                    and isinstance(step["fields"][-1], dict)
+                    and step["fields"][-1].get("submit") is True
+                )
+            )
+        )
+        is_type_submit = is_trigger and (
+            (step_act == "type" and step.get("submit") is True)
+            or step_act == "open_url"
+            or is_fill_submit
         )
         step_cmds: list[str] = []
         if idx in focus_capture_before:
@@ -1295,6 +1453,7 @@ def compile_desktop_steps(
                 width=width,
                 height=height,
                 pre_submit_snap=is_type_submit,
+                use_focus_guard=(compound and step_act == "fill_fields"),
             )
         )
         nxt = cleaned[idx + 1] if idx + 1 < len(cleaned) else None
@@ -1307,7 +1466,11 @@ def compile_desktop_steps(
             commands.append(
                 f"(exec({joined!r}, globals(), locals()) if (_zw.get('ok', True) and _zw['check_focus']()) else None)"
             )
-        elif (seen_text_guard and has_text_guard) or (has_focus_guard and any(i < idx for i in focus_guarded_indices)):
+        elif (
+            (seen_text_guard and has_text_guard)
+            or seen_fill_guard
+            or (has_focus_guard and any(i < idx for i in focus_guarded_indices))
+        ):
             # Guard every post-prediction / post-focus-check step: abort remaining steps safely if guard tripped!
             joined = "; ".join(step_cmds)
             commands.append(f"(exec({joined!r}, globals(), locals()) if _zw.get('ok', True) else None)")
@@ -1316,6 +1479,13 @@ def compile_desktop_steps(
 
         if step_act in ("wait_text", "click_text"):
             seen_text_guard = True
+        if (
+            compound
+            and step_act == "fill_fields"
+            and isinstance(step.get("fields"), list)
+            and len(step["fields"]) >= 2
+        ):
+            seen_fill_guard = True
 
     if use_adaptive:
         if wait_kind == "gui_launch":

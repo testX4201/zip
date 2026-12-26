@@ -6946,3 +6946,659 @@ test("Mid-execution focus_stolen guard aborts batch cleanly, requests fresh fram
   assert.match(seenFocusErr, /Focus changed to NotificationCenter mid-batch/);
   assert.equal(capturedFrameAfterSteal, true, "Focus steal must force a fresh screenshot for recovery");
 });
+
+test("Tier A zero-LLM integration via inspect & runJob: systemOp, localAnswer, folderPath, mkdirPath, site shorthands & web search", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const engine = require("../engine.cjs");
+
+  // Backwards-compatible exports
+  for (const fn of [
+    "inspect",
+    "runJob",
+    "makeNative",
+    "sampleDriver",
+    "parseInstantCommand",
+    "parseHybridCommand",
+    "isKnownBrowserApp",
+  ]) {
+    assert.equal(typeof engine[fn], "function", `engine.cjs must export ${fn}`);
+  }
+
+  // inspect() routing preserves LocalCommands first ("open calculator") and classifies Tier A & Tier B cleanly
+  const calcInspect = inspect("open calculator");
+  assert.equal(calcInspect.kind, "local");
+  assert.equal(calcInspect.action, "open");
+  assert.equal(calcInspect.description, "Open calculator");
+
+  assert.deepEqual(
+    { kind: inspect("volume up").kind, action: inspect("volume up").action },
+    { kind: "local", action: "system" },
+  );
+  assert.deepEqual(
+    { kind: inspect("calculate 18% of 245").kind, action: inspect("calculate 18% of 245").action },
+    { kind: "local", action: "system" },
+  );
+  assert.deepEqual(
+    { kind: inspect("open downloads").kind, action: inspect("open downloads").action },
+    { kind: "local", action: "open" },
+  );
+  assert.deepEqual(
+    { kind: inspect("show downloads").kind, action: inspect("show downloads").action },
+    { kind: "local", action: "system" },
+  );
+  assert.deepEqual(
+    { kind: inspect("open home folder").kind, action: inspect("open home folder").action },
+    { kind: "local", action: "system" },
+  );
+  assert.deepEqual(
+    {
+      kind: inspect("create folder Invoices on Desktop").kind,
+      action: inspect("create folder Invoices on Desktop").action,
+    },
+    { kind: "local", action: "system" },
+  );
+  assert.deepEqual(
+    { kind: inspect("open gmail").kind, action: inspect("open gmail").action },
+    { kind: "local", action: "url" },
+  );
+  assert.deepEqual(
+    { kind: inspect("google rust async").kind, action: inspect("google rust async").action },
+    { kind: "local", action: "url" },
+  );
+  assert.deepEqual(
+    { kind: inspect("snap top left").kind, action: inspect("snap top left").action },
+    { kind: "local", action: "window" },
+  );
+  assert.deepEqual(
+    {
+      kind: inspect("write a polite thank you note here").kind,
+      action: inspect("write a polite thank you note here").action,
+    },
+    { kind: "agent", action: "hybrid" },
+  );
+  assert.equal(inspect("send an email to alex@example.com saying hi").kind, "agent");
+  assert.notEqual(
+    inspect("send an email to alex@example.com saying hi").action,
+    "hybrid",
+    "send an email MUST NOT inspect as hybrid",
+  );
+
+  // Set up isolated temp home directory for real mkdirPath & folderPath tests
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "zip-tier-a-"));
+  fs.mkdirSync(path.join(tmpHome, "Desktop"), { recursive: true });
+  fs.mkdirSync(path.join(tmpHome, "Downloads"), { recursive: true });
+  try {
+    const sysOps = [];
+    const openedUrls = [];
+    const unexpectedOps = [];
+    const mkNative = (extra = {}) => ({
+      front: () => ({ pid: 33, name: "Notes" }),
+      focus: () => ({ window: "Notes", frame: displayTarget.bounds, field: null }),
+      controls: () => null,
+      cursor: () => ({ x: 1, y: 1 }),
+      permitted: () => true,
+      homeDir: tmpHome,
+      resolveApp: () => null,
+      openUrl: async (u) => openedUrls.push(u),
+      driver: { clicks: () => 0, strokes: () => 0, pressing: () => false },
+      ...extra,
+    });
+    const callZeroLlm = async (op, arg) => {
+      if (op === "system") {
+        sysOps.push(arg);
+        const summaries = {
+          volume: `Volume set to ${arg.level ?? 50}%.`,
+          dark_mode: "Dark mode turned on.",
+          media: "Toggled media playback.",
+          timer: `Timer set for ${arg.seconds} seconds.`,
+          battery: "Battery is at 87% (charging).",
+        };
+        return { ok: true, summary: summaries[arg.do] || "Done." };
+      }
+      unexpectedOps.push(op);
+      throw Error("Zero-LLM Tier A must not call: " + op);
+    };
+
+    // 1. systemOp: volume, dark mode, media, timer, battery
+    const sysCases = [
+      ["set volume to 50%", { do: "volume", action: "set", level: 50 }, "Volume set to 50%."],
+      ["toggle dark mode", { do: "dark_mode", action: "toggle" }, "Dark mode turned on."],
+      ["play pause", { do: "media", action: "play_pause" }, "Toggled media playback."],
+      [
+        "set a timer for 5 minutes for tea",
+        { do: "timer", seconds: 300, label: "tea" },
+        "Timer set for 300 seconds.",
+      ],
+      ["what's my battery?", { do: "battery" }, "Battery is at 87% (charging)."],
+    ];
+    for (const [text, expectedOp, expectedSummary] of sysCases) {
+      const res = await runJob(
+        { text, model: "live", trust: "auto", target: { ...displayTarget } },
+        mkNative(),
+        callZeroLlm,
+        new AbortController().signal,
+        new LocalCommands(),
+      );
+      assert.equal(res.local, true, text);
+      assert.equal(res.applied, 1, text);
+      assert.equal(res.text, expectedSummary, text);
+      assert.deepEqual(sysOps.at(-1), expectedOp, text);
+    }
+
+    // systemOp error propagation when unavailable
+    await assert.rejects(
+      runJob(
+        { text: "mute", model: "live", trust: "auto", target: { ...displayTarget } },
+        mkNative(),
+        async (op) => {
+          if (op === "system") return { ok: false, error: "Could not adjust volume." };
+          throw Error("Unexpected op: " + op);
+        },
+        new AbortController().signal,
+        new LocalCommands(),
+      ),
+      /Could not adjust volume/,
+    );
+
+    // 2. localAnswer: math calculator & time (0 host calls, 0 LLM calls)
+    const mathRes = await runJob(
+      { text: "calculate 18% of 245", model: "live", trust: "auto", target: { ...displayTarget } },
+      mkNative(),
+      async (op) => {
+        throw Error("localAnswer must not call host: " + op);
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.deepEqual(mathRes, { text: "44.1", local: true, applied: 0 });
+
+    const fixedNow = Date.UTC(2026, 11, 26, 15, 30, 0);
+    const timeRes = await runJob(
+      { text: "what time is it?", model: "live", trust: "auto", target: { ...displayTarget } },
+      mkNative({ now: fixedNow, timeZone: "UTC" }),
+      async (op) => {
+        throw Error("localAnswer must not call host: " + op);
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(timeRes.local, true);
+    assert.equal(timeRes.applied, 0);
+    assert.match(timeRes.text, /3:30\s*PM/i);
+
+    // 3. folderPath: Downloads & Home via Tier A instant.folderPath
+    const folderRes = await runJob(
+      { text: "show downloads", model: "live", trust: "auto", target: { ...displayTarget } },
+      mkNative(),
+      callZeroLlm,
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(folderRes.local, true);
+    assert.equal(folderRes.applied, 1);
+    assert.equal(openedUrls.at(-1), path.join(tmpHome, "Downloads"));
+
+    const homeRes = await runJob(
+      { text: "open home folder", model: "live", trust: "auto", target: { ...displayTarget } },
+      mkNative(),
+      callZeroLlm,
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(homeRes.local, true);
+    assert.equal(homeRes.applied, 1);
+    assert.equal(openedUrls.at(-1), tmpHome);
+
+    // 4. mkdirPath: safe folder creation inside allowed Desktop dir
+    const mkdirRes = await runJob(
+      {
+        text: "create folder Q4 Reports on Desktop",
+        model: "live",
+        trust: "auto",
+        target: { ...displayTarget },
+      },
+      mkNative(),
+      callZeroLlm,
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(mkdirRes.local, true);
+    assert.equal(mkdirRes.applied, 1);
+    assert.equal(
+      fs.existsSync(path.join(tmpHome, "Desktop", "Q4 Reports")),
+      true,
+      "mkdirPath must create the directory inside Desktop",
+    );
+
+    // 5. Site shorthand & web search
+    const gmailRes = await runJob(
+      { text: "open gmail", model: "live", trust: "auto", target: { ...displayTarget } },
+      mkNative(),
+      callZeroLlm,
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(gmailRes.local, true);
+    assert.equal(gmailRes.applied, 1);
+    assert.equal(openedUrls.at(-1), "https://mail.google.com");
+
+    const searchRes = await runJob(
+      { text: "google rust async", model: "live", trust: "auto", target: { ...displayTarget } },
+      mkNative(),
+      callZeroLlm,
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(searchRes.local, true);
+    assert.equal(searchRes.applied, 1);
+    assert.equal(
+      openedUrls.at(-1),
+      "https://www.google.com/search?q=rust%20async",
+    );
+
+    assert.deepEqual(unexpectedOps, [], "Zero inference/frame ops should have run");
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("Tier B Hybrid Fast-Fill integration via runJob: paste_here, transform_clipboard, email_draft, create_note, fallback & safety", async () => {
+  const mkNative = (extra = {}) => ({
+    front: () => ({ pid: 44, name: "Notes", bundle: "com.apple.Notes" }),
+    focus: () => ({ window: "Notes", frame: displayTarget.bounds, field: null }),
+    controls: () => null,
+    cursor: () => ({ x: 1, y: 1 }),
+    permitted: () => true,
+    chrome: { listTabs: async () => [] },
+    resolveApp: () => null,
+    driver: {
+      clicks: () => 0,
+      strokes: () => 0,
+      typing: () => false,
+      pressing: () => false,
+      move: () => {},
+      press: () => {},
+      type: () => {},
+      click: () => {},
+      scroll: () => {},
+    },
+    ...extra,
+  });
+
+  // 1. Inline AI compose & paste -> 1 text-only inference (NO frame, NO tools, reasoning_effort: "none") + atomic paste
+  {
+    const ops = [];
+    const pasted = [];
+    const res = await runJob(
+      {
+        text: "write a polite thank you note here",
+        model: "fast-model",
+        trust: "auto",
+        target: { ...displayTarget },
+        hostPid: 999,
+      },
+      mkNative(),
+      async (op, arg) => {
+        ops.push(op);
+        if (op === "inference") {
+          assert.equal(arg.body.model, "fast-model");
+          assert.equal(arg.body.reasoning_effort, "none");
+          assert.equal(arg.body.stream, false);
+          assert.equal(arg.body.tools, undefined, "Tier B must not send tool schemas");
+          assert.ok(
+            arg.body.messages.every((m) => typeof m.content === "string"),
+            "Tier B must send text-only messages with zero image parts",
+          );
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    content: "Thank you so much for your time and help today!",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (op === "paste") {
+          pasted.push(arg.text);
+          return true;
+        }
+        throw Error("Unexpected op in paste_here: " + op);
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(res.hybrid, true);
+    assert.equal(res.local, false);
+    assert.equal(res.applied, 1);
+    assert.deepEqual(ops, ["inference", "paste"]);
+    assert.ok(!ops.includes("frame"), "Tier B must not capture screenshots");
+    assert.deepEqual(pasted, ["Thank you so much for your time and help today!"]);
+  }
+
+  // 2. Clipboard AI transform -> clipboard(read) + 1 text-only inference + paste
+  {
+    const ops = [];
+    const pasted = [];
+    const res = await runJob(
+      {
+        text: "rewrite my clipboard more formally",
+        model: "fast-model",
+        trust: "auto",
+        target: { ...displayTarget },
+        hostPid: 999,
+      },
+      mkNative(),
+      async (op, arg) => {
+        ops.push(op);
+        if (op === "clipboard") {
+          assert.equal(arg.do, "read");
+          return { ok: true, text: "yo thanks for fixing that bug super quick" };
+        }
+        if (op === "inference") {
+          assert.equal(arg.body.tools, undefined);
+          assert.equal(arg.body.reasoning_effort, "none");
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    content: "Thank you for resolving the issue so promptly.",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (op === "paste") {
+          pasted.push(arg.text);
+          return true;
+        }
+        throw Error("Unexpected op in transform_clipboard: " + op);
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(res.hybrid, true);
+    assert.equal(res.applied, 1);
+    assert.deepEqual(ops, ["clipboard", "inference", "paste"]);
+    assert.deepEqual(pasted, ["Thank you for resolving the issue so promptly."]);
+  }
+
+  // 2b. Clipboard API-key privacy guard refuses without calling inference or paste
+  {
+    const ops = [];
+    const res = await runJob(
+      {
+        text: "rewrite my clipboard more formally",
+        model: "fast-model",
+        trust: "auto",
+        target: { ...displayTarget },
+        hostPid: 999,
+      },
+      mkNative(),
+      async (op) => {
+        ops.push(op);
+        if (op === "clipboard") {
+          return {
+            ok: false,
+            error: "Clipboard contains an API key, so Zip refused to read it.",
+          };
+        }
+        throw Error("Must not call inference/paste after API key refusal: " + op);
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(res.blocked, true);
+    assert.equal(res.applied, 0);
+    assert.match(res.text, /API key/i);
+    assert.deepEqual(ops, ["clipboard"]);
+  }
+
+  // 3. AI email draft -> 1 text-only inference -> opens pre-filled mailto: URL (NEVER auto-sends!)
+  {
+    const ops = [];
+    const openedUrls = [];
+    const res = await runJob(
+      {
+        text: "draft an email to alex@example.com about tomorrow's demo",
+        model: "fast-model",
+        trust: "auto",
+        target: { ...displayTarget },
+        hostPid: 999,
+      },
+      mkNative({ openUrl: async (u) => openedUrls.push(u) }),
+      async (op, arg) => {
+        ops.push(op);
+        if (op === "inference") {
+          assert.equal(arg.body.tools, undefined);
+          assert.equal(arg.body.reasoning_effort, "none");
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    content: JSON.stringify({
+                      subject: "Tomorrow's Demo",
+                      body: "Hi Alex,\n\nLooking forward to walking through tomorrow's demo.\n\nBest,",
+                    }),
+                  },
+                },
+              ],
+            },
+          };
+        }
+        throw Error("Unexpected op in email_draft: " + op);
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(res.hybrid, true);
+    assert.equal(res.applied, 1);
+    assert.deepEqual(ops, ["inference"]);
+    assert.equal(openedUrls.length, 1);
+    assert.ok(openedUrls[0].startsWith("mailto:alex@example.com?subject="));
+    assert.ok(openedUrls[0].includes("Tomorrow"));
+    assert.match(res.text, /not sent/i);
+  }
+
+  // 4. AI note creation -> 1 text-only inference -> host("system", { do: "create_note", title, body })
+  {
+    const ops = [];
+    const notePayloads = [];
+    const res = await runJob(
+      {
+        text: "create a note about 3 quick pasta recipes",
+        model: "fast-model",
+        trust: "auto",
+        target: { ...displayTarget },
+        hostPid: 999,
+      },
+      mkNative(),
+      async (op, arg) => {
+        ops.push(op);
+        if (op === "inference") {
+          assert.equal(arg.body.tools, undefined);
+          assert.equal(arg.body.reasoning_effort, "none");
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    content: JSON.stringify({
+                      title: "3 Quick Pasta Recipes",
+                      body: "1. Aglio e Olio\n2. Cacio e Pepe\n3. Pesto Penne",
+                    }),
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (op === "system") {
+          notePayloads.push(arg);
+          return { ok: true, summary: 'Created note "3 Quick Pasta Recipes" in Notes.' };
+        }
+        throw Error("Unexpected op in create_note: " + op);
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(res.hybrid, true);
+    assert.equal(res.applied, 1);
+    assert.deepEqual(ops, ["inference", "system"]);
+    assert.deepEqual(notePayloads, [
+      {
+        do: "create_note",
+        title: "3 Quick Pasta Recipes",
+        body: "1. Aglio e Olio\n2. Cacio e Pepe\n3. Pesto Penne",
+      },
+    ]);
+    assert.match(res.text, /3 Quick Pasta Recipes/);
+  }
+
+  // 4b. Seamless fallback: empty selection in Tier B falls through to runAutonomous
+  {
+    let sawAutonomousTools = false;
+    const res = await runJob(
+      {
+        text: "polish this selection",
+        model: "fast-model",
+        trust: "auto",
+        target: { ...displayTarget },
+        hostPid: 999,
+        dualBrain: false,
+      },
+      mkNative({ copyDelayMs: 0 }),
+      async (op, arg) => {
+        if (op === "clipboard") return { ok: true, text: "" };
+        if (op === "ax_controls") return [];
+        if (op === "frame") return "data:image/jpeg;base64,ZmFrZQ==";
+        if (op === "ocr") return [];
+        if (op === "inference") {
+          sawAutonomousTools = Array.isArray(arg.body.tools) && arg.body.tools.length > 0;
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: { role: "assistant", content: "Handled by autonomous agent." },
+                },
+              ],
+            },
+          };
+        }
+        return true;
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(sawAutonomousTools, true, "Empty selection must fall through to runAutonomous");
+    assert.equal(res.text, "Handled by autonomous agent.");
+    assert.notEqual(res.hybrid, true);
+  }
+
+  // 5. Safety: "send an email ..." MUST NOT trigger Tier B auto-send; multi-step falls through to runAutonomous
+  for (const unsafeOrComplex of [
+    "send an email to alex@example.com saying hi",
+    "draft a welcome note and then open Slack",
+  ]) {
+    let sawAutonomousTools = false;
+    const openedUrls = [];
+    const res = await runJob(
+      {
+        text: unsafeOrComplex,
+        model: "fast-model",
+        trust: "auto",
+        target: { ...displayTarget },
+        hostPid: 999,
+        dualBrain: false,
+      },
+      mkNative({ openUrl: async (u) => openedUrls.push(u) }),
+      async (op, arg) => {
+        if (op === "ax_controls") return [];
+        if (op === "frame") return "data:image/jpeg;base64,ZmFrZQ==";
+        if (op === "ocr") return [];
+        if (op === "inference") {
+          sawAutonomousTools = Array.isArray(arg.body.tools) && arg.body.tools.length > 0;
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: { role: "assistant", content: "Routed to autonomous agent." },
+                },
+              ],
+            },
+          };
+        }
+        return true;
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(
+      sawAutonomousTools,
+      true,
+      `Must route through runAutonomous with full tool guardrails: ${unsafeOrComplex}`,
+    );
+    assert.deepEqual(openedUrls, [], `Must not fire Tier B openUrl for: ${unsafeOrComplex}`);
+    assert.notEqual(res.hybrid, true);
+  }
+
+  // 5b. job.disableHybrid === true bypasses Tier B and runs runAutonomous
+  {
+    let sawAutonomousTools = false;
+    const res = await runJob(
+      {
+        text: "write a polite thank you note here",
+        model: "fast-model",
+        trust: "auto",
+        disableHybrid: true,
+        target: { ...displayTarget },
+        hostPid: 999,
+        dualBrain: false,
+      },
+      mkNative(),
+      async (op, arg) => {
+        if (op === "ax_controls") return [];
+        if (op === "frame") return "data:image/jpeg;base64,ZmFrZQ==";
+        if (op === "ocr") return [];
+        if (op === "inference") {
+          sawAutonomousTools = Array.isArray(arg.body.tools) && arg.body.tools.length > 0;
+          return {
+            status: 200,
+            json: {
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: { role: "assistant", content: "Hybrid disabled." },
+                },
+              ],
+            },
+          };
+        }
+        return true;
+      },
+      new AbortController().signal,
+      new LocalCommands(),
+    );
+    assert.equal(sawAutonomousTools, true, "disableHybrid must bypass Tier B");
+    assert.notEqual(res.hybrid, true);
+  }
+});

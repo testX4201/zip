@@ -534,6 +534,124 @@ final class FixtureServer: URLProtocol, @unchecked Sendable {
       flatScanner.feed(#"{"action":"click","text":"OK"}"#).isEmpty,
       "StreamStepScanner must emit 0 steps for flat single-step args without steps[]")
     print("PASS  Click-through cursor verify, fullscreen Chrome split-window guard, 120Hz ReflexEngine BGRA, ScreenWatch, session-chord guard & StreamStepScanner")
+
+    // SystemControl pure helpers & clipboard API-key privacy guard
+    precondition(
+      SystemControl.escapeHTML(#"<script>alert("a&b'c")</script>"#)
+        == "&lt;script&gt;alert(&quot;a&amp;b&#39;c&quot;)&lt;/script&gt;",
+      "SystemControl.escapeHTML must escape all HTML meta-characters")
+    precondition(SystemControl.escapeHTML("Plain note 123") == "Plain note 123")
+    precondition(SystemControl.formatDuration(0) == "0 seconds")
+    precondition(SystemControl.formatDuration(-5) == "0 seconds")
+    precondition(SystemControl.formatDuration(1) == "1 second")
+    precondition(SystemControl.formatDuration(45) == "45 seconds")
+    precondition(SystemControl.formatDuration(60) == "1 minute")
+    precondition(SystemControl.formatDuration(90) == "1 minute 30 seconds")
+    precondition(SystemControl.formatDuration(300) == "5 minutes")
+    precondition(SystemControl.formatDuration(3600) == "1 hour")
+    precondition(SystemControl.formatDuration(3661) == "1 hour 1 minute 1 second")
+    precondition(SystemControl.formatDuration(7325) == "2 hours 2 minutes 5 seconds")
+
+    let usableRect = CGRect(x: 10, y: 32, width: 1441, height: 869)
+    let curRect = CGRect(x: 100, y: 100, width: 800, height: 600)
+    precondition(SystemControl.quadrantFrame(place: "full", usable: usableRect, current: curRect) == usableRect)
+    let leftFrame = SystemControl.quadrantFrame(place: "left", usable: usableRect, current: curRect)
+    let rightFrame = SystemControl.quadrantFrame(place: "right", usable: usableRect, current: curRect)
+    precondition(
+      leftFrame == CGRect(x: 10, y: 32, width: 720, height: 869)
+        && rightFrame == CGRect(x: 730, y: 32, width: 721, height: 869)
+        && leftFrame.maxX == rightFrame.minX
+        && leftFrame.width + rightFrame.width == usableRect.width)
+    let topFrame = SystemControl.quadrantFrame(place: "top", usable: usableRect, current: curRect)
+    let bottomFrame = SystemControl.quadrantFrame(place: "bottom", usable: usableRect, current: curRect)
+    precondition(
+      topFrame == CGRect(x: 10, y: 32, width: 1441, height: 434)
+        && bottomFrame == CGRect(x: 10, y: 466, width: 1441, height: 435)
+        && topFrame.maxY == bottomFrame.minY
+        && topFrame.height + bottomFrame.height == usableRect.height)
+    let tlFrame = SystemControl.quadrantFrame(place: "top_left", usable: usableRect, current: curRect)
+    let trFrame = SystemControl.quadrantFrame(place: "top_right", usable: usableRect, current: curRect)
+    let blFrame = SystemControl.quadrantFrame(place: "bottom_left", usable: usableRect, current: curRect)
+    let brFrame = SystemControl.quadrantFrame(place: "bottom_right", usable: usableRect, current: curRect)
+    precondition(tlFrame == CGRect(x: 10, y: 32, width: 720, height: 434))
+    precondition(trFrame == CGRect(x: 730, y: 32, width: 721, height: 434))
+    precondition(blFrame == CGRect(x: 10, y: 466, width: 720, height: 435))
+    precondition(brFrame == CGRect(x: 730, y: 466, width: 721, height: 435))
+    precondition(
+      SystemControl.quadrantFrame(place: "top-left", usable: usableRect, current: curRect) == tlFrame
+        && SystemControl.quadrantFrame(place: "bottom right", usable: usableRect, current: curRect) == brFrame)
+    let centerFrame = SystemControl.quadrantFrame(place: "center", usable: usableRect, current: curRect)
+    precondition(
+      centerFrame.width == 800 && centerFrame.height == 600
+        && abs(centerFrame.midX - usableRect.midX) < 1
+        && abs(centerFrame.midY - usableRect.midY) < 1)
+
+    // Clipboard read/write + API key privacy refusal (saving & restoring original clipboard)
+    do {
+      let pb = NSPasteboard.general
+      let savedClipboard = pb.string(forType: .string)
+      defer {
+        pb.clearContents()
+        if let savedClipboard { pb.setString(savedClipboard, forType: .string) }
+      }
+      let writeRes = SystemControl.clipboard(["do": "write", "text": "Hello from Zip system check"])
+      precondition(writeRes["ok"] as? Bool == true)
+      let readRes = SystemControl.clipboard(["do": "read"])
+      precondition(
+        readRes["ok"] as? Bool == true
+          && readRes["text"] as? String == "Hello from Zip system check"
+          && readRes["truncated"] as? Bool == false)
+
+      let fakeGoogle = "AIza" + String(repeating: "z", count: 35)
+      pb.clearContents()
+      pb.setString("my key is " + fakeGoogle + " ok", forType: .string)
+      let refusedGoogle = SystemControl.clipboard(["do": "read"])
+      precondition(
+        refusedGoogle["ok"] as? Bool == false
+          && refusedGoogle["text"] == nil
+          && (refusedGoogle["error"] as? String ?? "").contains("API key"),
+        "SystemControl.clipboard must refuse reading a Google API key")
+
+      let fakeFireworks = "fw_" + String(repeating: "k", count: 24)
+      pb.clearContents()
+      pb.setString("API_KEY=\"" + fakeFireworks + "\"", forType: .string)
+      let refusedFW = SystemControl.clipboard(["action": "read"])
+      precondition(
+        refusedFW["ok"] as? Bool == false
+          && refusedFW["text"] == nil
+          && (refusedFW["error"] as? String ?? "").contains("API key"),
+        "SystemControl.clipboard must refuse reading a Fireworks API key")
+
+      let longText = String(repeating: "a", count: 25_000)
+      pb.clearContents()
+      pb.setString(longText, forType: .string)
+      let cappedRead = SystemControl.clipboard(["do": "read"])
+      precondition(
+        cappedRead["ok"] as? Bool == true
+          && (cappedRead["text"] as? String)?.count == 24_000
+          && cappedRead["truncated"] as? Bool == true,
+        "SystemControl.clipboard must cap read output at 24,000 chars")
+    }
+
+    // Read-only SystemControl.handle checks (zero OS state side effects)
+    let battRes = await SystemControl.handle(["do": "battery"])
+    precondition(
+      battRes["ok"] as? Bool == true
+        && (battRes["percent"] as? Int ?? -1) >= 0
+        && (battRes["percent"] as? Int ?? 101) <= 100
+        && !(battRes["summary"] as? String ?? "").isEmpty,
+      "SystemControl battery op must succeed natively")
+    let netRes = await SystemControl.handle(["do": "network"])
+    precondition(netRes["ok"] is Bool, "SystemControl network op must return structured packet")
+    let badNote = await SystemControl.handle(["do": "create_note", "body": "   "])
+    precondition(badNote["ok"] as? Bool == false, "create_note must reject empty body")
+    let badRem = await SystemControl.handle(["do": "create_reminder", "title": ""])
+    precondition(badRem["ok"] as? Bool == false, "create_reminder must reject empty title")
+    let badTimer = await SystemControl.handle(["do": "timer", "seconds": 0])
+    precondition(badTimer["ok"] as? Bool == false, "timer must reject non-positive seconds")
+    let badOp = await SystemControl.handle(["do": "nonexistent_op"])
+    precondition(badOp["ok"] as? Bool == false, "unknown system op must fail cleanly")
+    print("PASS  SystemControl helpers (escapeHTML, formatDuration, quadrantFrame), clipboard API-key guard, battery & validation")
     try await checkMenu(s)
     if CommandLine.arguments.contains("--render") {
       try await render(s, "home", dark: false)

@@ -126,7 +126,11 @@ extension Session {
     }
     let autoWholeScreen = (trust == .auto && kind == "agent")
     let autoLocal = (trust == .auto && kind == "local")
-    if !autoWholeScreen && !autoLocal && action != "label" && action != "open" && action != "window" && action != "url" && photo?.source == nil {
+    let zeroWindowActions: Set<String> = ["label", "open", "window", "url", "system", "hybrid"]
+    if !autoWholeScreen && !autoLocal
+      && !(action.map { zeroWindowActions.contains($0) } ?? false)
+      && photo?.source == nil
+    {
       pendingWindowCommand = q
       chooseWindow()
       return
@@ -558,6 +562,10 @@ extension Session {
       _ = try await InputGate.pass(InputGate.instructions)
       try await ClipboardPaste.pasteImageBase64(png)
       return true
+    case "system":
+      return await SystemControl.handle(m, preferredPID: preferredCapturePID)
+    case "clipboard":
+      return SystemControl.clipboard(m)
     case "windows":
       let action = (m["do"] as? String ?? "list").lowercased()
       let res: Packet

@@ -31,6 +31,12 @@ except Exception:  # pragma: no cover
 
 from .actions import ActionCompilationError, compile_desktop_steps
 from .compaction import compact_trajectory, count_active_images, prune_old_images
+from .fast_path import (
+    build_fast_content_steps,
+    classify_fast_path,
+    generate_ai_fill_text,
+    generate_fast_content,
+)
 from .prompt import SYSTEM_PROMPT_LINUX_GUI, build_gui_tools
 from .vision import (
     SCREEN_NOTE,
@@ -252,6 +258,7 @@ class ZipOSWorldAgent:
         enable_verify_before_done: bool = True,
         enable_delta_vision: bool = False,
         enable_speculative_branching: bool = False,
+        enable_fast_path: bool = True,
         milestone_interval: int = 35,
         ocr_backend: str = "auto",
         full_max_dim: int = 1920,
@@ -288,6 +295,7 @@ class ZipOSWorldAgent:
         self.enable_verify_before_done = bool(enable_verify_before_done)
         self.enable_delta_vision = bool(enable_delta_vision)
         self.enable_speculative_branching = bool(enable_speculative_branching)
+        self.enable_fast_path = bool(enable_fast_path)
         self.milestone_interval = max(0, int(milestone_interval))
         self.full_max_dim = int(full_max_dim)
         self.full_jpeg_quality = max(45, min(95, int(full_jpeg_quality)))
@@ -376,6 +384,9 @@ class ZipOSWorldAgent:
             "delta_frames": 0,
             "speculative_calls": 0,
             "speculative_hits": 0,
+            "fast_path_zero_llm_hits": 0,
+            "fast_path_hybrid_hits": 0,
+            "fast_content_calls": 0,
             "observed_notes": 0,
             "stagnation_events": 0,
             "compactions": 0,
@@ -788,6 +799,12 @@ class ZipOSWorldAgent:
                 parts.append(f"{a}({s.get('x')},{s.get('y')})")
             elif a == "type":
                 parts.append(f"type({str(s.get('text', ''))[:32]!r})")
+            elif a == "open_url":
+                parts.append(f"open_url({str(s.get('url') or s.get('text') or '')[:40]!r})")
+            elif a == "fill_fields":
+                flds = s.get("fields")
+                cnt = len(flds) if isinstance(flds, list) else 0
+                parts.append(f"fill_fields({cnt} fields)")
             elif a == "press":
                 parts.append(f"press({s.get('text') or s.get('keys')})")
             elif a == "drag":
@@ -984,6 +1001,280 @@ class ZipOSWorldAgent:
 
         return f"ERROR: Unknown tool {name!r}.", None, True
 
+    def _try_fast_path(
+        self,
+        instruction: str,
+        cur_png: bytes,
+        cur_img: Any,
+        obs: dict[str, Any],
+    ) -> Optional[tuple[str, list[str]]]:
+        """Attempt Turn-0 precision-first Tier A (zero-LLM) or Tier B (hybrid fast-content) execution.
+
+        NEVER emits 'DONE' blindly — always records coherent history so the next observation lets
+        the full VLM confirm visible desktop state. Falls back silently to the full VLM loop on
+        any ambiguity, missing source_text, or non-quota error.
+        """
+        if not self.enable_fast_path or self.messages or obs.get("user_response"):
+            return None
+        plan = classify_fast_path(instruction)
+        if plan is None:
+            return None
+
+        kind = plan.get("kind")
+        if kind == "zero_llm":
+            steps = plan.get("steps")
+            if not isinstance(steps, list) or not steps:
+                return None
+            try:
+                cmds, _ = compile_desktop_steps(
+                    steps, width=self.screen_width, height=self.screen_height
+                )
+            except ActionCompilationError:
+                return None
+            label = f"[Fast path] {plan.get('description') or 'Instant GUI action'}"
+            self._record_fast_path_turn(
+                instruction=instruction,
+                cur_png=cur_png,
+                cur_img=cur_img,
+                steps=steps,
+                cmds=cmds,
+                note=str(plan.get("description") or "Fast path GUI action"),
+                mechanical=plan.get("category") in ("scroll", "zoom", "window", "media"),
+            )
+            self.stats["fast_path_zero_llm_hits"] += 1
+            self._trace(
+                "fast_path_zero_llm",
+                {
+                    "category": plan.get("category"),
+                    "description": plan.get("description"),
+                    "actions": cmds,
+                },
+            )
+            return label, cmds
+
+        if kind == "hybrid_content":
+            source_text: Optional[str] = None
+            if plan.get("requires_source_text"):
+                raw_src = obs.get("selection") or obs.get("clipboard")
+                if not isinstance(raw_src, str) or not raw_src.strip():
+                    # Strict GUI-only OSWorld obs has no clipboard/selection text — fall back safely to VLM
+                    return None
+                source_text = raw_src
+            if self._client_fn is None and not self.api_key:
+                return None
+            try:
+                generated = generate_fast_content(
+                    plan,
+                    self._call_llm,
+                    self.model,
+                    source_text=source_text,
+                )
+                self.stats["fast_content_calls"] += 1
+                steps = build_fast_content_steps(plan, generated)
+                cmds, _ = compile_desktop_steps(
+                    steps, width=self.screen_width, height=self.screen_height
+                )
+            except QuotaExhaustedError:
+                raise
+            except Exception as exc:
+                self._logger.debug("Fast hybrid content fallback to VLM: %s", exc)
+                return None
+            label = f"[Fast hybrid] {plan.get('description') or 'Generated content pasted'}"
+            self._record_fast_path_turn(
+                instruction=instruction,
+                cur_png=cur_png,
+                cur_img=cur_img,
+                steps=steps,
+                cmds=cmds,
+                note=str(plan.get("description") or "Fast hybrid content paste"),
+                mechanical=False,
+            )
+            self.stats["fast_path_hybrid_hits"] += 1
+            self._trace(
+                "fast_path_hybrid",
+                {
+                    "mode": plan.get("mode"),
+                    "description": plan.get("description"),
+                    "chars": len(generated),
+                    "actions": cmds,
+                },
+            )
+            return label, cmds
+
+        return None
+
+    def _record_fast_path_turn(
+        self,
+        *,
+        instruction: str,
+        cur_png: bytes,
+        cur_img: Any,
+        steps: list[dict[str, Any]],
+        cmds: list[str],
+        note: str,
+        mechanical: bool,
+    ) -> None:
+        """Initialize coherent message history for a Turn-0 fast-path execution."""
+        sw, sh = cur_img.size
+        self.instruction = instruction
+        self.messages.append({"role": "system", "content": SYSTEM_PROMPT_LINUX_GUI})
+        header_lines = [f"Instruction:\n{instruction}"]
+        if self.task_current_date:
+            header_lines.insert(0, f"Current date: {self.task_current_date}")
+        header_lines.append(
+            f"Screen resolution: {sw}x{sh} (use 0..1000 global coordinates from yellow ticks). "
+            f"Efficiency target: <=60 steps (hard cap: {self.max_steps} steps)."
+        )
+        self.messages.append(
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "\n\n".join(header_lines)}],
+            }
+        )
+        tc_id = f"fast_{self.step_count + 1}"
+        self.messages.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": tc_id,
+                        "type": "function",
+                        "function": {
+                            "name": "desktop",
+                            "arguments": json.dumps(
+                                {"current_screen_facts": "", "note": note[:80], "steps": steps},
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ],
+            }
+        )
+        self.messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "content": (
+                    f"Dispatched {len(cmds)} fast-path GUI action(s): {self._summarize_steps_short(steps)}. "
+                    "Inspect the next screenshot to verify completion before finishing."
+                ),
+            }
+        )
+        self._prev_png = cur_png
+        self._prev_img = cur_img
+        self.step_count += 1
+        self._force_full_next = True
+        self._last_action_mutated = True
+        self._last_action_mechanical = mechanical
+
+    def _resolve_ai_prompts_in_steps(
+        self,
+        steps: Any,
+        *,
+        observed_facts: str = "",
+    ) -> Any:
+        """Resolve optional `ai_prompt` fields in `type` / `fill_fields` via fast text-only calls.
+
+        Runs ONE lean text-only LLM call (`reasoning_effort="none"`, 0 images, 0 tools) per
+        `ai_prompt` right before strict `pyautogui` compilation. Leaves steps untouched when
+        no `ai_prompt` is present.
+        """
+        if not isinstance(steps, list):
+            return steps
+
+        has_ai_prompt = False
+        for s in steps:
+            if not isinstance(s, dict):
+                continue
+            act = str(s.get("action", "")).lower()
+            if act == "type" and s.get("ai_prompt") and not s.get("text"):
+                has_ai_prompt = True
+                break
+            if act == "fill_fields" and isinstance(s.get("fields"), list):
+                if any(isinstance(f, dict) and f.get("ai_prompt") and not f.get("text") for f in s["fields"]):
+                    has_ai_prompt = True
+                    break
+        if not has_ai_prompt:
+            return steps
+
+        ctx_parts: list[str] = []
+        if self.instruction:
+            ctx_parts.append(f"Task instruction: {self.instruction[:900]}")
+        if observed_facts:
+            ctx_parts.append(f"Visible screen facts: {observed_facts[:600]}")
+        if self.memory:
+            ctx_parts.append(f"Saved facts: {json.dumps(self.memory, ensure_ascii=False)[:600]}")
+        context = "\n".join(ctx_parts)
+
+        resolved: list[Any] = []
+        gen_count = 0
+        max_ai_prompts_per_turn = 4
+
+        for s in steps:
+            if not isinstance(s, dict):
+                resolved.append(s)
+                continue
+            act = str(s.get("action", "")).lower()
+            if act == "type" and s.get("ai_prompt") and not s.get("text"):
+                gen_count += 1
+                if gen_count > max_ai_prompts_per_turn:
+                    raise ActionCompilationError(
+                        f"At most {max_ai_prompts_per_turn} ai_prompt fields allowed per desktop batch"
+                    )
+                try:
+                    generated = generate_ai_fill_text(
+                        str(s["ai_prompt"]),
+                        self._call_llm,
+                        self.model,
+                        context=context,
+                    )
+                except QuotaExhaustedError:
+                    raise
+                except Exception as exc:
+                    raise ActionCompilationError(f"ai_prompt generation failed: {exc}") from exc
+                self.stats["fast_content_calls"] += 1
+                ns = dict(s)
+                ns.pop("ai_prompt", None)
+                ns["text"] = generated
+                resolved.append(ns)
+            elif act == "fill_fields" and isinstance(s.get("fields"), list):
+                new_fields: list[Any] = []
+                for fld in s["fields"]:
+                    if isinstance(fld, dict) and fld.get("ai_prompt") and not fld.get("text"):
+                        gen_count += 1
+                        if gen_count > max_ai_prompts_per_turn:
+                            raise ActionCompilationError(
+                                f"At most {max_ai_prompts_per_turn} ai_prompt fields allowed per desktop batch"
+                            )
+                        try:
+                            generated = generate_ai_fill_text(
+                                str(fld["ai_prompt"]),
+                                self._call_llm,
+                                self.model,
+                                context=context,
+                            )
+                        except QuotaExhaustedError:
+                            raise
+                        except Exception as exc:
+                            raise ActionCompilationError(f"fill_fields ai_prompt generation failed: {exc}") from exc
+                        self.stats["fast_content_calls"] += 1
+                        nf = dict(fld)
+                        nf.pop("ai_prompt", None)
+                        nf["text"] = generated
+                        new_fields.append(nf)
+                    else:
+                        new_fields.append(fld)
+                ns = dict(s)
+                ns["fields"] = new_fields
+                resolved.append(ns)
+            else:
+                resolved.append(s)
+
+        if gen_count > 0:
+            self._trace("fast_content_fill", {"generated_fields": gen_count})
+        return resolved
+
     def predict(self, instruction: str, obs: dict[str, Any]) -> tuple[str, list[str]]:
         """Decide the next OSWorld pyautogui action burst strictly from `obs["screenshot"]`."""
         cur_png = obs.get("screenshot")
@@ -995,6 +1286,12 @@ class ZipOSWorldAgent:
         self.screen_width, self.screen_height = sw, sh
 
         user_response = obs.get("user_response")
+
+        # Turn-0 Precision-First Fast Path (Tier A zero-LLM / Tier B hybrid fast-content)
+        if not self.messages and not user_response and self.enable_fast_path:
+            fast_hit = self._try_fast_path(instruction, cur_png, cur_img, obs)
+            if fast_hit is not None:
+                return fast_hit
 
         # Fast-path: check if a wait-time speculative branch matched the real screen (~50ms, 0 API calls!)
         if self.messages and not user_response and self._spec_future is not None:
@@ -1372,9 +1669,13 @@ class ZipOSWorldAgent:
                         )
                         continue
                     steps = args.get("steps")
+                    observed_raw = str(args.get("current_screen_facts") or args.get("observed") or "").strip()
                     try:
+                        resolved_steps = self._resolve_ai_prompts_in_steps(
+                            steps, observed_facts=observed_raw
+                        )
                         cmds, deduped = compile_desktop_steps(
-                            steps,
+                            resolved_steps,
                             width=self.screen_width,
                             height=self.screen_height,
                         )
@@ -1388,6 +1689,7 @@ class ZipOSWorldAgent:
                             }
                         )
                         continue
+                    steps = resolved_steps
 
                     # Track mutation, mechanical-reflex & click coordinates for next obs
                     self._last_action_mutated = any(

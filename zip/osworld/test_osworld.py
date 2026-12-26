@@ -27,7 +27,9 @@ from osworld import (  # noqa: E402
     HostOCR,
     ZipOSWorldAgent,
     annotate_coordinate_grid,
+    build_fast_content_steps,
     build_gui_tools,
+    classify_fast_path,
     compact_trajectory,
     compile_desktop_step,
     compile_desktop_steps,
@@ -35,6 +37,9 @@ from osworld import (  # noqa: E402
     crop_roi_with_grid,
     encode_full_frame,
     frame_diff_ratio,
+    generate_ai_fill_text,
+    generate_fast_content,
+    is_safe_fast_candidate,
     local_patch_diff_ratio,
     norm_to_px,
     normalize_key,
@@ -2047,6 +2052,636 @@ class TestAgentEndToEndMock(unittest.TestCase):
             self.assertIn("Zip OSWorld 2.1 Forensic Batch Report", report_text)
             self.assertIn("tasks/001", report_text)
             self.assertIn("75.00%", report_text)
+
+
+class TestFastPathAndCompoundPrimitives(unittest.TestCase):
+    def test_zero_miscategorization_matrix_osworld_tasks_always_return_none(self) -> None:
+        # 36 real OSWorld-style multi-step, app/file-specific, destructive, conditional, and
+        # existing test instructions MUST ALL return None (0% false positives!).
+        negative_cases = [
+            # Chrome multi-step / destructive / download
+            "Open Chrome, go to https://shopping.example.com, and sort products by price low to high.",
+            "Go to https://example.com and log in with my saved credentials.",
+            "Go to https://example.com/report.pdf",
+            "Go to https://example.com/archive.zip",
+            "Download https://example.com/data.csv",
+            "Clear all browser cookies and browsing history in Chrome.",
+            "Bookmark the current page into the Research folder.",
+            "Switch to the second tab and close it.",
+            "Close the current tab",
+            "Scroll down until you find the pricing section.",
+            "Click the Submit button at the bottom of the form.",
+            # LibreOffice Calc / Writer / Impress
+            "In LibreOffice Calc, calculate the sum of column B in cell B20 and save the file.",
+            "Bold the header row and apply currency format to cells C2:C15.",
+            "Open budget.xlsx, filter rows where Status is Paid, then export as PDF.",
+            "In LibreOffice Writer, change the document font to Arial 12pt and center the title.",
+            "Add a new slide to deck.pptx with title Q4 Summary and save.",
+            "Select all text in the document and replace foo with bar.",
+            "Select all files on the Desktop",
+            # GIMP
+            "Open /home/user/Desktop/photo.png in GIMP, crop it to 800x600, and export as JPEG.",
+            "Rotate the image 90 degrees clockwise and increase brightness.",
+            # Thunderbird / Email / messaging (NEVER auto-send or guess recipient/app!)
+            "Send an email to alice@example.com with subject Invoice and attach ~/Desktop/invoice.pdf.",
+            "Reply to Bob's latest email in Thunderbird saying I confirm the meeting.",
+            "Draft an email to bob@company.com about the schedule change.",
+            "Draft a reply and send it immediately.",
+            "Forward the last email from Sarah to team@example.com.",
+            "Draft a quick reply to Alice saying thanks",
+            "Draft a brief reply to my boss",
+            "Draft a short message in Mattermost saying hello",
+            "Write a short note in OwnCloud about today",
+            # VS Code / coding / OS config / multi-app / multi-sentence
+            "Open VS Code, fix the bug in app.py, and run pytest.",
+            "Write a Python script to parse data.csv and output summary.json.",
+            "Change the Ubuntu system theme to dark mode and hide the dock.",
+            "Create a folder named Archive on the Desktop and move all PDFs from Downloads to Archive.",
+            "Copy the table from report.docx into LibreOffice Calc.",
+            "Find every occurrence of TODO in ~/project/main.py.",
+            "Undo the last change. Then save the document.",
+            "Can you scroll down to check the total?",
+            # Existing test suite instructions (must NEVER be miscategorized!)
+            "Save hello to save.txt",
+            "Do task",
+            "Fill forms",
+            "Fill form",
+            "Edit missing file",
+            "Review slides",
+            "Export file",
+            "Book appointments in Chrome",
+            "Analyze files",
+        ]
+        for instr in negative_cases:
+            with self.subTest(instruction=instr):
+                self.assertIsNone(
+                    classify_fast_path(instr),
+                    f"False positive fast-path match on OSWorld/unsafe instruction: {instr!r}",
+                )
+
+        # Verify is_safe_fast_candidate explicitly rejects file paths, conditionals, multi-step, and destructive verbs
+        for unsafe in (
+            "Scroll down and click next",
+            "Move file from ~/Downloads to ~/Desktop",
+            "Delete the selected text",
+            "Save the current document",
+            "Open /etc/hosts",
+            "Zoom in if the chart is blurry",
+            "Undo\nRedo",
+        ):
+            self.assertFalse(is_safe_fast_candidate(unsafe), f"Expected unsafe candidate: {unsafe!r}")
+
+        # Exact safe exemptions pass is_safe_fast_candidate without opening up multi-word false positives
+        self.assertTrue(is_safe_fast_candidate("select all"))
+        self.assertTrue(is_safe_fast_candidate("next track"))
+        self.assertTrue(is_safe_fast_candidate("play/pause"))
+        self.assertTrue(is_safe_fast_candidate("go to https://example.com/docs"))
+
+    def test_tier_a_zero_llm_commands_compile_and_run_in_zero_api_calls(self) -> None:
+        tier_a_cases = [
+            ("scroll down", "vscroll(-10)"),
+            ("scroll up", "vscroll(10)"),
+            ("zoom in", "pyautogui.hotkey('ctrl', '+')"),
+            ("zoom out", "pyautogui.hotkey('ctrl', '-')"),
+            ("go back", "pyautogui.hotkey('alt', 'left')"),
+            ("reload the page", "pyautogui.hotkey('ctrl', 'r')"),
+            ("open a new tab", "pyautogui.hotkey('ctrl', 't')"),
+            ("switch to the next tab", "pyautogui.hotkey('ctrl', 'tab')"),
+            ("undo", "pyautogui.hotkey('ctrl', 'z')"),
+            ("copy", "pyautogui.hotkey('ctrl', 'c')"),
+            ("select all", "pyautogui.hotkey('ctrl', 'a')"),
+            ("play/pause", "pyautogui.press('playpause')"),
+            ("next track", "pyautogui.press('nexttrack')"),
+            ("mute audio", "pyautogui.press('volumemute')"),
+            ("snap window left", "pyautogui.hotkey('win', 'left')"),
+            ("maximize window", "pyautogui.hotkey('alt', 'f10')"),
+            ("go to https://example.com/dashboard", "pyautogui.hotkey('ctrl', 'l')"),
+        ]
+        # Every entry in _TIER_A_EXACT must pass is_safe_fast_candidate and compile cleanly!
+        from osworld.fast_path import _TIER_A_EXACT
+
+        for cmd_key in _TIER_A_EXACT:
+            with self.subTest(tier_a_exact=cmd_key):
+                self.assertTrue(is_safe_fast_candidate(cmd_key), f"Dead Tier A entry: {cmd_key!r}")
+                p = classify_fast_path(cmd_key)
+                self.assertIsNotNone(p)
+                assert p is not None
+                self.assertEqual(p["kind"], "zero_llm")
+                compiled_cmds, _ = compile_desktop_steps(p["steps"])
+                compile(compiled_cmds[0], f"<exact_{cmd_key}>", "exec")
+
+        for instr, expected_snippet in tier_a_cases:
+            with self.subTest(instruction=instr):
+                plan = classify_fast_path(instr)
+                self.assertIsNotNone(plan)
+                assert plan is not None
+                self.assertEqual(plan["kind"], "zero_llm")
+                self.assertTrue(plan["confirm_next_obs"])
+                cmds, _ = compile_desktop_steps(plan["steps"])
+                self.assertEqual(len(cmds), 1)
+                compile(cmds[0], f"<tier_a_{instr}>", "exec")
+                self.assertIn(expected_snippet, cmds[0])
+
+        # End-to-end ZipOSWorldAgent: Turn 0 executes Tier A in 0 LLM calls, NEVER emits DONE blindly,
+        # then Turn 1 lets the full VLM visually confirm state before finishing!
+        llm_calls: list[dict[str, Any]] = []
+
+        def fake_confirm_client(body: dict[str, Any]) -> dict[str, Any]:
+            llm_calls.append(body)
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"conf_{len(llm_calls)}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "finish",
+                                        "arguments": json.dumps(
+                                            {"status": "done", "summary": "Page navigated cleanly."}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            enable_verify_before_done=False,
+            enable_fast_path=True,
+            client_fn=fake_confirm_client,
+            ocr_engine=_FakeOCR([]),
+        )
+        png0 = _make_png(1920, 1080, bg=(20, 20, 20))
+        png1 = _make_png(1920, 1080, bg=(240, 240, 240))
+
+        resp0, acts0 = agent.predict("go to https://example.com", {"screenshot": png0})
+        self.assertEqual(len(llm_calls), 0)
+        self.assertEqual(agent.stats["api_calls"], 0)
+        self.assertEqual(agent.stats["fast_path_zero_llm_hits"], 1)
+        self.assertEqual(len(acts0), 1)
+        self.assertNotEqual(acts0, ["DONE"])
+        self.assertIn("[Fast path]", resp0)
+        self.assertIn("pyautogui.hotkey('ctrl', 'l')", acts0[0])
+        self.assertIn("https://example.com", acts0[0])
+        compile(acts0[0], "<tier_a_agent_url>", "exec")
+
+        # Turn 1: post-action observation routes to full VLM to confirm completion
+        resp1, acts1 = agent.predict("go to https://example.com", {"screenshot": png1})
+        self.assertEqual(len(llm_calls), 1)
+        self.assertEqual(acts1, ["DONE"])
+        self.assertIn("Page navigated", resp1)
+
+        # Opt-out flag enable_fast_path=False routes Turn 0 straight to VLM
+        opt_out_calls: list[dict[str, Any]] = []
+        agent_off = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            enable_verify_before_done=False,
+            enable_fast_path=False,
+            client_fn=lambda b: opt_out_calls.append(b) or fake_confirm_client(b),
+            ocr_engine=_FakeOCR([]),
+        )
+        _, acts_off = agent_off.predict("scroll down", {"screenshot": png0})
+        self.assertEqual(len(opt_out_calls), 1)
+        self.assertEqual(agent_off.stats["fast_path_zero_llm_hits"], 0)
+        self.assertEqual(acts_off, ["DONE"])
+
+    def test_tier_b_hybrid_fast_content_and_safe_selection_fallback(self) -> None:
+        # 1. Pure single-target active-input composition runs 1 lean text-only reasoning_effort='none' call
+        #    (0 images, 0 tools) and compiles to strict pyautogui paste without emitting DONE blindly!
+        captured: list[dict[str, Any]] = []
+
+        def fake_fast_llm(body: dict[str, Any]) -> dict[str, Any]:
+            captured.append(body)
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Hi, I am running about 10 minutes behind schedule and will join shortly.",
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 55, "completion_tokens": 16},
+            }
+
+        instr = "Draft a short polite reply here saying I will be 10 minutes late"
+        plan = classify_fast_path(instr)
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(plan["kind"], "hybrid_content")
+        self.assertEqual(plan["mode"], "compose_active")
+        self.assertFalse(plan["requires_source_text"])
+
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            enable_fast_path=True,
+            client_fn=fake_fast_llm,
+            ocr_engine=_FakeOCR([]),
+        )
+        resp, acts = agent.predict(instr, {"screenshot": _make_png(1920, 1080)})
+        self.assertEqual(len(captured), 1)
+        req = captured[0]
+        self.assertEqual(req["reasoning_effort"], "none")
+        self.assertNotIn("tools", req)
+        for m in req["messages"]:
+            self.assertIsInstance(m["content"], str)
+            self.assertNotIn("image_url", m["content"])
+        self.assertEqual(agent.stats["fast_path_hybrid_hits"], 1)
+        self.assertEqual(agent.stats["fast_content_calls"], 1)
+        self.assertIn("[Fast hybrid]", resp)
+        self.assertEqual(len(acts), 1)
+        self.assertNotEqual(acts, ["DONE"])
+        compile(acts[0], "<tier_b_paste>", "exec")
+        self.assertIn("running about 10 minutes behind", acts[0])
+        self.assertIn("pyautogui.hotkey('ctrl', 'v')", acts[0])
+
+        # 2. Inline transform ("fix grammar: ...") generates clean replacement text in 1 text-only call
+        inline_plan = classify_fast_path("Fix grammar: She dont like apples")
+        self.assertIsNotNone(inline_plan)
+        assert inline_plan is not None
+        self.assertEqual(inline_plan["kind"], "hybrid_content")
+        self.assertEqual(inline_plan["mode"], "transform_inline")
+        fixed = generate_fast_content(
+            inline_plan,
+            lambda _b: {"choices": [{"message": {"content": "```\nShe doesn't like apples.\n```"}}]},
+            "test-model",
+        )
+        self.assertEqual(fixed, "She doesn't like apples.")
+        steps = build_fast_content_steps(inline_plan, fixed)
+        self.assertEqual(steps, [{"action": "type", "text": "She doesn't like apples."}])
+
+        # 3. Selection transform requires source_text: works when supplied, raises without source_text,
+        #    and ZipOSWorldAgent safely falls back to the full VLM loop when obs has only screenshot!
+        sel_plan = classify_fast_path("Fix the grammar of the selected text")
+        self.assertIsNotNone(sel_plan)
+        assert sel_plan is not None
+        self.assertEqual(sel_plan["kind"], "hybrid_content")
+        self.assertTrue(sel_plan["requires_source_text"])
+        with self.assertRaises(ValueError):
+            generate_fast_content(sel_plan, fake_fast_llm, "test-model")
+        sel_out = generate_fast_content(
+            sel_plan,
+            lambda _b: {"choices": [{"message": {"content": "Their report is ready."}}]},
+            "test-model",
+            source_text="There report are ready.",
+        )
+        self.assertEqual(sel_out, "Their report is ready.")
+
+        vlm_fallback_calls: list[dict[str, Any]] = []
+
+        def fake_vlm_fallback(body: dict[str, Any]) -> dict[str, Any]:
+            vlm_fallback_calls.append(body)
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "fb_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "Selected text visible",
+                                                "note": "Copy selection",
+                                                "steps": [{"action": "press", "text": "ctrl+c"}],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        agent_fb = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_vlm_fallback,
+            ocr_engine=_FakeOCR([]),
+        )
+        _, acts_fb = agent_fb.predict("Fix the grammar of the selected text", {"screenshot": _make_png(640, 360)})
+        self.assertEqual(agent_fb.stats["fast_path_hybrid_hits"], 0)
+        self.assertEqual(len(vlm_fallback_calls), 1)
+        # Confirmed it ran the full VLM loop with tools & screenshot!
+        self.assertIn("tools", vlm_fallback_calls[0])
+        self.assertIn("pyautogui.hotkey('ctrl', 'c')", acts_fb[0])
+
+    def test_open_url_fill_fields_and_type_save_compound_gui_primitives(self) -> None:
+        # 1. open_url compiles strictly to pyautogui Ctrl+L -> URL paste -> Enter + adaptive settle wait
+        url_cmds, _ = compile_desktop_steps(
+            [{"action": "open_url", "url": "https://docs.python.org/3/library/unittest.html", "new_tab": True}]
+        )
+        self.assertEqual(len(url_cmds), 1)
+        compile(url_cmds[0], "<open_url_batch>", "exec")
+        self.assertIn("pyautogui.hotkey('ctrl', 't')", url_cmds[0])
+        self.assertIn("pyautogui.hotkey('ctrl', 'l')", url_cmds[0])
+        self.assertIn("time.sleep(0.06)", url_cmds[0])
+        self.assertIn("_zw['pre'] = _zw['snap'](); pyautogui.press('enter')", url_cmds[0])
+        self.assertIn("_zw['wait'](2.200, 12, 4, 0.08)", url_cmds[0])
+
+        # open_url rejects javascript: and newlines in strict GUI-only mode
+        with self.assertRaises(ActionCompilationError):
+            compile_desktop_step({"action": "open_url", "url": "javascript:alert(1)"})
+        with self.assertRaises(ActionCompilationError):
+            compile_desktop_step({"action": "open_url", "url": "https://example.com\nrm -rf /"})
+
+        # 2. fill_fields collapses 4-field form + submit into ONE env.step() with X11 focus-steal guard
+        ff_cmds, _ = compile_desktop_steps(
+            [
+                {
+                    "action": "fill_fields",
+                    "fields": [
+                        {"x": 300, "y": 200, "text": "alice@example.com", "replace": True, "tab_after": True},
+                        {"text": "Quarterly Budget Review", "tab_after": True},
+                        {"text": "Please review the attached Q3 numbers before Friday.", "tab_after": 2},
+                        {"x": 300, "y": 500, "text": "Approved", "submit": True},
+                    ],
+                },
+                {"action": "click", "x": 600, "y": 700},
+            ]
+        )
+        self.assertEqual(len(ff_cmds), 1)
+        compile(ff_cmds[0], "<fill_fields_batch>", "exec")
+        self.assertIn("pyautogui.click(x=576, y=216)", ff_cmds[0])
+        self.assertIn("_zw['fw'] = _zw['focus_win']()", ff_cmds[0])
+        self.assertIn("_zw['check_focus']()", ff_cmds[0])
+        self.assertIn("pyautogui.hotkey('ctrl', 'a')", ff_cmds[0])
+        self.assertIn("pyautogui.press('tab')", ff_cmds[0])
+        self.assertIn("presses=2", ff_cmds[0])
+        # Trailing click after fill_fields is also protected by _zw.get('ok', True)
+        self.assertIn("if _zw.get('ok', True) else None", ff_cmds[0])
+
+        # Live runtime simulation of fill_fields focus-steal guard:
+        # When X11 focus changes from window 101 -> 202 after Field 0, Field 1 + trailing click MUST abort!
+        sim_cmds, _ = compile_desktop_steps(
+            [
+                {
+                    "action": "fill_fields",
+                    "fields": [
+                        {"x": 200, "y": 200, "text": "first", "tab_after": True},
+                        {"text": "second", "save": True},
+                    ],
+                },
+                {"action": "click", "x": 600, "y": 700},
+            ]
+        )
+        compile(sim_cmds[0], "<fill_fields_sim>", "exec")
+        # Patch _focus_win inside the compiled script string cleanly by pre-seeding a fake pyautogui & time
+        events: list[str] = []
+
+        class _FakePyAutoGUI:
+            PAUSE = 0.0
+
+            def click(self, x: int = 0, y: int = 0, **_kw: Any) -> None:
+                events.append(f"click({x},{y})")
+
+            def press(self, key: str, **_kw: Any) -> None:
+                events.append(f"press({key})")
+
+            def hotkey(self, *keys: str) -> None:
+                events.append("hotkey(" + "+".join(keys) + ")")
+
+            def write(self, text: str, **_kw: Any) -> None:
+                events.append(f"write({text})")
+
+        class _FakeTime:
+            def sleep(self, _s: float) -> None:
+                pass
+
+        # Simulate focus-steal by injecting deterministic focus_win sequence right after _zw init
+        injected_cmd = sim_cmds[0].replace(
+            "_zw['fw'] = _zw['focus_win']()",
+            "_wseq = iter([101, 202]); _zw['_focus_win'] = lambda: next(_wseq); _zw['focus_win'] = _zw['_focus_win']; _zw['fw'] = _zw['focus_win']()",
+        )
+        # Also force pure-pyautogui fallback path in _compile_type_text by stubbing shutil.which -> None
+        ns_sim: dict[str, Any] = {
+            "pyautogui": _FakePyAutoGUI(),
+            "time": _FakeTime(),
+            "__import__": lambda name, *a, **kw: (
+                type("_FakeShutil", (), {"which": staticmethod(lambda _x: None)})()
+                if name == "shutil"
+                else __import__(name, *a, **kw)
+            ),
+        }
+        exec(injected_cmd, ns_sim)
+        self.assertIn("write(first)", events)
+        self.assertIn("press(tab)", events)
+        self.assertNotIn("write(second)", events)
+        self.assertNotIn("hotkey(ctrl+s)", events)
+        self.assertFalse(any(e.startswith("click(1151,") for e in events))
+        self.assertFalse(ns_sim["_zw"]["ok"])
+
+        # Validation errors on fill_fields
+        with self.assertRaises(ActionCompilationError):
+            compile_desktop_step({"action": "fill_fields", "fields": []})
+        with self.assertRaises(ActionCompilationError):
+            compile_desktop_step({"action": "fill_fields", "fields": [{"text": "x"}] * 13})
+        with self.assertRaises(ActionCompilationError):
+            compile_desktop_step({"action": "fill_fields", "fields": [{"x": 100, "text": "missing y"}]})
+        with self.assertRaises(ActionCompilationError):
+            compile_desktop_step({"action": "fill_fields", "fields": [{"x": 100, "y": 100}]})
+
+        # 3. type(..., save=True) presses Ctrl+S in the same single step
+        save_cmds, _ = compile_desktop_steps(
+            [{"action": "type", "x": 400, "y": 300, "text": "Hello OSWorld 2.1", "replace": True, "save": True}]
+        )
+        self.assertEqual(len(save_cmds), 1)
+        compile(save_cmds[0], "<type_save>", "exec")
+        self.assertIn("pyautogui.click(x=768, y=324)", save_cmds[0])
+        self.assertIn("pyautogui.hotkey('ctrl', 'a')", save_cmds[0])
+        self.assertIn("pyautogui.hotkey('ctrl', 's')", save_cmds[0])
+
+        # 4. Verify build_gui_tools() keeps exact 6 tool names while exposing new desktop schema fields
+        tools = build_gui_tools()
+        self.assertEqual(
+            {t["function"]["name"] for t in tools},
+            {"desktop", "vision", "memory", "reason", "finish", "ask_user"},
+        )
+        desktop_step_props = tools[0]["function"]["parameters"]["properties"]["steps"]["items"]["properties"]
+        self.assertIn("open_url", desktop_step_props["action"]["enum"])
+        self.assertIn("fill_fields", desktop_step_props["action"]["enum"])
+        self.assertIn("url", desktop_step_props)
+        self.assertIn("fields", desktop_step_props)
+        self.assertIn("save", desktop_step_props)
+        self.assertIn("ai_prompt", desktop_step_props)
+
+    def test_vlm_ai_prompt_fast_fill_in_desktop_type_and_fill_fields(self) -> None:
+        # Verify the main VLM can delegate long text generation via ai_prompt inside BOTH
+        # desktop(fill_fields) and desktop(type, save=True): resolved via 1 lean text-only
+        # reasoning_effort='none' call (0 images, 0 tools) and compiled to 1 atomic pyautogui step!
+        all_requests: list[dict[str, Any]] = []
+        vlm_turns = [
+            # Turn 0: VLM emits fill_fields with To, Subject, and Body(ai_prompt + save=True)
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "vlm_ff_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "Thunderbird compose window open",
+                                                "note": "Fill To, Subject, and draft body",
+                                                "steps": [
+                                                    {
+                                                        "action": "fill_fields",
+                                                        "fields": [
+                                                            {"x": 250, "y": 180, "text": "dr.smith@uni.edu", "tab_after": True},
+                                                            {"text": "Lab Tour Follow-Up", "tab_after": True},
+                                                            {
+                                                                "ai_prompt": "Write a brief 2-sentence thank-you email body for the robotics lab tour.",
+                                                                "save": True,
+                                                            },
+                                                        ],
+                                                    }
+                                                ],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            },
+            # Turn 1: VLM emits type(ai_prompt, save=True) for a second editor buffer
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "vlm_ty_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "desktop",
+                                        "arguments": json.dumps(
+                                            {
+                                                "current_screen_facts": "README editor focused",
+                                                "note": "Draft summary and save",
+                                                "steps": [
+                                                    {
+                                                        "action": "type",
+                                                        "x": 500,
+                                                        "y": 400,
+                                                        "ai_prompt": "Write a 1-sentence summary of the robotics lab tour.",
+                                                        "save": True,
+                                                    }
+                                                ],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            },
+        ]
+
+        def fake_router(body: dict[str, Any]) -> dict[str, Any]:
+            all_requests.append(body)
+            # Fast text-only ai_prompt sub-calls have NO tools and NO images!
+            if "tools" not in body:
+                return {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "Dear Dr. Smith, thank you for hosting the insightful robotics lab tour today. I look forward to staying in touch.",
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 24},
+                }
+            return vlm_turns.pop(0)
+
+        agent = ZipOSWorldAgent(
+            model="test-model",
+            api_key="test-key",
+            enable_macro_planner=False,
+            enable_ocr_digests=False,
+            client_fn=fake_router,
+            ocr_engine=_FakeOCR([]),
+        )
+        png0 = _make_png(1920, 1080, bg=(25, 25, 25))
+        png1 = _make_png(1920, 1080, bg=(25, 25, 25), box=(200, 200, 1200, 700))
+
+        # Turn 0: fill_fields with ai_prompt
+        _, acts0 = agent.predict("Draft a thank-you email in Thunderbird to dr.smith@uni.edu", {"screenshot": png0})
+        self.assertEqual(len(acts0), 1)
+        compile(acts0[0], "<vlm_ai_fill_fields>", "exec")
+        self.assertIn("dr.smith@uni.edu", acts0[0])
+        self.assertIn("Lab Tour Follow-Up", acts0[0])
+        self.assertIn("Dear Dr. Smith", acts0[0])
+        # Field 2 runs inside the focus-guarded exec(...) string, so ctrl+s appears escaped inside exec(...)
+        self.assertIn("pyautogui.hotkey(\\'ctrl\\', \\'s\\')", acts0[0])
+        self.assertIn("_zw['check_focus']()", acts0[0])
+        self.assertEqual(agent.stats["fast_content_calls"], 1)
+
+        # Verify the fast sub-call used reasoning_effort='none', 0 tools, 0 images, and included task context
+        fast_reqs = [r for r in all_requests if "tools" not in r]
+        self.assertEqual(len(fast_reqs), 1)
+        self.assertEqual(fast_reqs[0]["reasoning_effort"], "none")
+        for m in fast_reqs[0]["messages"]:
+            self.assertIsInstance(m["content"], str)
+            self.assertNotIn("image_url", m["content"])
+        self.assertIn("Thunderbird compose window open", fast_reqs[0]["messages"][1]["content"])
+
+        # Turn 1: type with ai_prompt + save=True
+        _, acts1 = agent.predict("Draft a thank-you email in Thunderbird to dr.smith@uni.edu", {"screenshot": png1})
+        self.assertEqual(len(acts1), 1)
+        compile(acts1[0], "<vlm_ai_type_save>", "exec")
+        self.assertIn("pyautogui.click(x=960, y=432)", acts1[0])
+        self.assertIn("Dear Dr. Smith", acts1[0])
+        self.assertIn("pyautogui.hotkey('ctrl', 's')", acts1[0])
+        self.assertEqual(agent.stats["fast_content_calls"], 2)
+
+        # Direct helper test: generate_ai_fill_text strips markdown fences cleanly
+        cleaned = generate_ai_fill_text(
+            "Write a greeting",
+            lambda _b: {"choices": [{"message": {"content": "```text\nHello team!\n```"}}]},
+            "test-model",
+            context="Greeting for team",
+        )
+        self.assertEqual(cleaned, "Hello team!")
 
 
 if __name__ == "__main__":

@@ -947,7 +947,7 @@ extension CaptureTarget {
       width: destBounds.width, height: max(200, destBounds.height - topPad))
 
     let place = (m["place"] as? String ?? "").lowercased()
-    var wantFrame: CGRect
+    let wantFrame: CGRect
     if let x = (m["x"] as? NSNumber)?.doubleValue,
       let y = (m["y"] as? NSNumber)?.doubleValue,
       let w = (m["w"] as? NSNumber)?.doubleValue ?? (m["width"] as? NSNumber)?.doubleValue,
@@ -956,23 +956,7 @@ extension CaptureTarget {
     {
       wantFrame = CGRect(x: x, y: y, width: w, height: h)
     } else {
-      switch place {
-      case "full", "maximize", "fill":
-        wantFrame = usable
-      case "left":
-        wantFrame = CGRect(x: usable.minX, y: usable.minY, width: floor(usable.width / 2), height: usable.height)
-      case "right":
-        let half = floor(usable.width / 2)
-        wantFrame = CGRect(x: usable.minX + half, y: usable.minY, width: usable.width - half, height: usable.height)
-      case "center":
-        let w = min(target.bounds.width > 120 ? target.bounds.width : usable.width * 0.75, usable.width - 40)
-        let h = min(target.bounds.height > 120 ? target.bounds.height : usable.height * 0.8, usable.height - 40)
-        wantFrame = CGRect(x: usable.midX - w / 2, y: usable.midY - h / 2, width: w, height: h)
-      default:
-        let w = min(target.bounds.width > 120 ? target.bounds.width : usable.width * 0.8, usable.width - 20)
-        let h = min(target.bounds.height > 120 ? target.bounds.height : usable.height * 0.85, usable.height - 20)
-        wantFrame = CGRect(x: usable.midX - w / 2, y: usable.midY - h / 2, width: w, height: h)
-      }
+      wantFrame = SystemControl.quadrantFrame(place: place, usable: usable, current: target.bounds)
     }
 
     if let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated {
@@ -1275,22 +1259,30 @@ extension Provider {
     guard body["model"] as? String == model.rawValue, !key.isEmpty,
       let messages = body["messages"] as? [Packet]
     else { throw Problem.malformed }
-    let tools = body["tools"] as? [Packet]
-    if let tools {
-      guard !tools.isEmpty,
-        tools.allSatisfy({
+    let rawTools = body["tools"]
+    let tools: [Packet]?
+    if rawTools == nil || rawTools is NSNull {
+      tools = nil
+    } else if let list = rawTools as? [Packet] {
+      if list.isEmpty {
+        tools = nil
+      } else {
+        guard list.allSatisfy({
           allowedTools.contains(($0["function"] as? Packet)?["name"] as? String ?? "")
-        })
-      else { throw Problem.malformed }
+        }) else { throw Problem.malformed }
+        tools = list
+      }
+    } else {
+      throw Problem.malformed
     }
     var effort: String? = body["reasoning_effort"] as? String ?? "none"
     var data: Packet = [
       "model": model.rawValue, "messages": messages,
-      "max_tokens": min(12288, max(1, body["max_tokens"] as? Int ?? 900)),
+      "max_tokens": min(12288, max(1, (body["max_tokens"] as? NSNumber)?.intValue ?? 900)),
       "stream": true, "stream_options": ["include_usage": true], "prompt_cache_key": cacheKey,
     ]
     if let tools { data["tools"] = tools }
-    if let temp = body["temperature"] as? Double { data["temperature"] = temp }
+    if let temp = (body["temperature"] as? NSNumber)?.doubleValue { data["temperature"] = temp }
     var attempt = 0
     while true {
       try Task.checkCancellation()

@@ -22,7 +22,7 @@ SYSTEM_PROMPT_LINUX_GUI = """You are Zip, operating an Ubuntu Linux desktop stri
 - **Choose the right execution mode on Turn 1 (target 15–60 turns total, NEVER 300+):**
   - **Mode A — Open Web Apps, Portals, Webmail & GUI Forms (Direct-GUI-First):** Operate the visible browser/GUI directly using **5–24 step mega-batches** (`[click(f1), type(v1), click(f2), type(v2), click(cb1), click(cb2), click(Submit)]`) and native file dialogs (`Ctrl+L` → paste full path → `Enter`). NEVER spend 6 separate turns clicking 6 visible checkboxes, seats, or form fields on the same screen! For HTML `<select>` dropdowns in Chrome, click the box and use keyboard prefix typing or `down`/`up` + `enter` (works reliably even when X11 hides native dropdown popups). **NEVER** open Terminal to inspect Chrome cache/profiles/IndexedDB/cookies, read `*.js`/`index.html` frontend bundles, reverse-engineer private REST `/api/` endpoints, or drive open web apps via `curl`/`requests`/CDP/Playwright scripts — use Terminal on a web task **ONLY** as a 1–2 turn local-file helper (summarizing local PDFs/CSVs or stitching 4+ local images into a contact sheet), then `alt+tab` straight back to Chrome!
   - **Mode B — Local Files, Office, Code & Data (Write-Once Comprehensive Script):** Open a maximized zoomed-out Terminal in ONE burst (`[press("ctrl+alt+t"), press("alt+f10"), press("ctrl+-", count=2), type(recon_script, submit=true)]`), run ONE comprehensive 30–60 line discovery+analysis script (let Python parse, filter, and print a compact summary table — NEVER dump 500 raw lines across 40 paginated screenshots or write 50 tiny 8-line micro-peek scripts!), then write ONE complete solver+verifier script that updates the EXACT target paths in-place and self-checks all constraints.
-- **Mega-Batch aggressively & use guarded visual chaining (up to 24 steps in ONE `desktop` call):** Every `desktop(steps=[...])` burst runs in ONE VM turn (~0.8s VM + ~1.2s API = ~2.0s). Collapse every visible multi-field form, multi-checkbox selection, navigation chain, or guarded UI sequence (`[click(menu), wait_settled(1200), click_text("Export", ms=2500), wait_text("Save", ms=2500), type("out.pdf", submit=true)]` — aborts safely on miss!) into ONE turn.
+- **Mega-Batch aggressively & use high-speed compound GUI primitives (up to 24 steps in ONE `desktop` call):** Every `desktop(steps=[...])` burst runs in ONE VM turn (~0.8s VM + ~1.2s API = ~2.0s). Use `open_url(url, new_tab?)` to navigate in ONE step (`Ctrl+L` → instant URL paste → `Enter` + adaptive settle), `fill_fields(fields=[{x?, y?, text|ai_prompt, replace?, tab_after?, submit?, save?}])` to click/tab through multi-field forms, email compose fields (To/Subject/Body), dialogs, or spreadsheet cells atomically with focus-steal protection, `type(..., save=true)` to edit + save (`Ctrl+S`) in ONE step, and `ai_prompt` on `type`/`fill_fields` to delegate long prose/email/letter generation to a fast text-only sub-call (~350ms, zero screenshot tokens) pasted cleanly into the target field. Collapse visible multi-checkbox selections, navigation chains, or guarded UI sequences (`[click(menu), wait_settled(1200), click_text("Export", ms=2500), wait_text("Save", ms=2500), type("out.pdf", submit=true)]` — aborts safely on miss!) into ONE turn.
 - **Visual batching with labeled contact sheets & zero-step ROI:** Whenever you must inspect 4+ local images, scanned receipts/documents, slides, or video frames, NEVER open them one-by-one or write repeated narrow-crop scripts: run ONE short Python/PIL script to stitch them into 1–2 dense labeled `1920×1080` grid contact-sheet PNGs (3×3 to 6×6 tiles with filename/page/timestamp stamped boldly above each tile), open the sheet once, and use zero-step `vision(action="roi", ...)` for crisp zoomed reads on any dense tile, small tab, or table column!
 - **Dual-process speed (`next_effort`):** Default reasoning is `"low"` (~1.2s, fast + accurate for planning mega-batches and verifying constraints). Set `next_effort="none"` ONLY when the NEXT turn is pure mechanical follow-through (waiting, scrolling, dismissing a simple popup, switching windows, clicking one already-confirmed button); use `"medium"` only for genuinely dense calculations or hard debugging.
 - **High-density maximized Terminal (`10×` fewer reading steps):** Whenever you open or use a Terminal window, maximize it immediately (`alt+f10`) and zoom out the font (`ctrl+-` twice) so ~65 lines × 200 columns (~13,000+ chars) fit crisply on ONE `1920×1080` screenshot. Strip blank lines and pack short lists into 2–3 columns or compact `key=val` rows (`| pr -t -w 200 -2`) so you read an entire output in 1–2 screenshots instead of 20 pagination turns. Never `sed`-patch Python scripts — paste clean complete scripts via heredoc (instant ~80ms paste).
@@ -124,6 +124,20 @@ _STROKE_SCHEMA: dict[str, Any] = {
     "required": ["type"],
 }
 
+_FILL_FIELD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "x": _num(),
+        "y": _num(),
+        "text": _str("Literal text to enter into this field."),
+        "ai_prompt": _str("Optional prompt for fast single-shot text-only AI content generation (~350ms, no screenshot) when text is omitted."),
+        "replace": _bool("If true, sends Ctrl+A + Backspace before typing."),
+        "tab_after": _bool("If true, presses Tab after entering text to advance to the next field."),
+        "submit": _bool("If true, presses Enter after entering text."),
+        "save": _bool("If true, presses Ctrl+S after entering text."),
+    },
+}
+
 _DESKTOP_STEP_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -142,6 +156,8 @@ _DESKTOP_STEP_SCHEMA: dict[str, Any] = {
                 "drag",
                 "draw",
                 "type",
+                "open_url",
+                "fill_fields",
                 "press",
                 "key_hold",
                 "key_repeat",
@@ -163,13 +179,24 @@ _DESKTOP_STEP_SCHEMA: dict[str, Any] = {
             "description": 'Modifier keys held during the action, e.g. ["ctrl"], ["shift"], ["alt"].',
         },
         "text": _str('type: text to enter. press: key or chord such as "ctrl+s", "enter", "alt+tab". wait_text/click_text: visible on-screen label substring to wait for / click via pure-pixel OCR (aborts remaining batch safely if absent).'),
+        "url": _str("open_url: target URL to navigate to via Ctrl+L -> fast entry -> Enter + adaptive settle."),
+        "new_tab": _bool("open_url: if true, presses Ctrl+T to open a new tab before navigating."),
+        "ai_prompt": _str("type: optional prompt for fast single-shot text-only AI content generation (~350ms, no screenshot) pasted cleanly when text is omitted."),
+        "fields": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 12,
+            "items": _FILL_FIELD_SCHEMA,
+            "description": "fill_fields: 1 to 12 form/dialog/email/spreadsheet fields to fill atomically in ONE step.",
+        },
         "keys": {
             "type": "array",
             "items": _str(),
             "description": 'Alternative list of keys for press/key_hold/key_repeat, e.g. ["ctrl", "shift", "s"].',
         },
         "replace": _bool("type: if true, sends Ctrl+A + Backspace before typing."),
-        "submit": _bool("type: if true, presses Enter after typing."),
+        "submit": _bool("type/fill_fields: if true, presses Enter after typing."),
+        "save": _bool("type/fill_fields: if true, presses Ctrl+S after typing to save in ONE step."),
         "points": {
             "type": "array",
             "items": {"type": "array", "items": _num()},
